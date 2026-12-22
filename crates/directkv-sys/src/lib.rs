@@ -1,0 +1,581 @@
+//! Safe Rust FFI bindings to `directkv-sys` C++17 hardware acceleration layer:
+//! - 3-way hardware SSE4.2 CRC32C, AVX-512 fused copy+CRC, and GF(2) CRC32C bridging
+//! - Linux NUMA `mbind`, `MADV_HUGEPAGE`, `mlock`, and POSIX SHM-RDMA memory regions
+//! - Raw Linux `io_uring` (`O_DIRECT` + batched SQE/CQE) NVMe async I/O engine
+//! - Dynamic `libibverbs.so.1` hardware RDMA Verbs probe and MR registration
+
+use std::ffi::{CStr, CString};
+use std::io;
+use std::os::raw::{c_char, c_int, c_void};
+use std::ptr;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DkvMemRegion {
+    pub ptr: *mut c_void,
+    pub len: usize,
+    pub shm_fd: c_int,
+    pub numa_node: c_int,
+    pub is_hugepage: c_int,
+    pub is_locked: c_int,
+}
+
+impl Default for DkvMemRegion {
+    fn default() -> Self {
+        Self {
+            ptr: ptr::null_mut(),
+            len: 0,
+            shm_fd: -1,
+            numa_node: -1,
+            is_hugepage: 0,
+            is_locked: 0,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct DkvUring {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DkvIoReq {
+    pub user_data: u64,
+    pub fd: i32,
+    pub len: u32,
+    pub offset: u64,
+    pub buf: *mut c_void,
+    pub is_write: u8,
+    pub pad: [u8; 7],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DkvIoCqe {
+    pub user_data: u64,
+    pub res: i32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DkvRdmaDeviceInfo {
+    pub name: [c_char; 64],
+    pub node_guid: u64,
+    pub transport_type: i32,
+    pub available: i32,
+}
+
+impl Default for DkvRdmaDeviceInfo {
+    fn default() -> Self {
+        Self {
+            name: [0; 64],
+            node_guid: 0,
+            transport_type: 0,
+            available: 0,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct DkvIbContext {
+    _private: [u8; 0],
+}
+
+extern "C" {
+    fn dkv_crc32c_hw(init_crc: u32, data: *const u8, len: usize) -> u32;
+    fn dkv_crc32c_ref(init_crc: u32, data: *const u8, len: usize) -> u32;
+    fn dkv_memcpy_crc32c(dst: *mut u8, src: *const u8, len: usize, non_temporal: c_int) -> u32;
+    fn dkv_crc32c_combine(crc_a: u32, crc_b: u32, len_b: usize) -> u32;
+    fn dkv_crc32c_bridge_chunks(sub_crcs: *const u32, sub_lens: *const usize, count: usize) -> u32;
+    fn dkv_fast_memcpy(dst: *mut u8, src: *const u8, len: usize, non_temporal: c_int);
+
+    fn dkv_alloc_ddr_arena(len: usize, numa_node: c_int, try_mlock: c_int, out: *mut DkvMemRegion) -> c_int;
+    fn dkv_create_shm_arena(
+        shm_name: *const c_char,
+        len: usize,
+        numa_node: c_int,
+        try_mlock: c_int,
+        out: *mut DkvMemRegion,
+    ) -> c_int;
+    fn dkv_attach_shm_arena(
+        shm_name: *const c_char,
+        len: usize,
+        writable: c_int,
+        out: *mut DkvMemRegion,
+    ) -> c_int;
+    fn dkv_free_mem_region(reg: *mut DkvMemRegion, unlink_name: *const c_char);
+    fn dkv_pin_thread_cpu(cpu_id: c_int) -> c_int;
+    fn dkv_numa_node_count() -> c_int;
+
+    fn dkv_uring_create(entries: u32) -> *mut DkvUring;
+    fn dkv_uring_destroy(ring: *mut DkvUring);
+    fn dkv_open_direct_file(path: *const c_char, prealloc_bytes: u64, out_is_direct: *mut c_int) -> c_int;
+    fn dkv_uring_submit_and_wait(
+        ring: *mut DkvUring,
+        reqs: *const DkvIoReq,
+        num_reqs: u32,
+        out_cqes: *mut DkvIoCqe,
+        max_cqes: u32,
+        min_complete: u32,
+    ) -> c_int;
+
+    fn dkv_rdma_probe_devices(out_devs: *mut DkvRdmaDeviceInfo, max_devs: c_int) -> c_int;
+    fn dkv_rdma_open_and_reg(
+        dev_index: c_int,
+        addr: *mut c_void,
+        len: usize,
+        out_lkey: *mut u32,
+        out_rkey: *mut u32,
+    ) -> *mut DkvIbContext;
+    fn dkv_rdma_close(ctx: *mut DkvIbContext);
+}
+
+// ============================================================================
+// Safe Wrappers: CRC32C & CRC Bridging
+// ============================================================================
+
+#[inline]
+pub fn crc32c_hw(data: &[u8]) -> u32 {
+    unsafe { dkv_crc32c_hw(0, data.as_ptr(), data.len()) }
+}
+
+#[inline]
+pub fn crc32c_hw_extend(init_crc: u32, data: &[u8]) -> u32 {
+    unsafe { dkv_crc32c_hw(init_crc, data.as_ptr(), data.len()) }
+}
+
+#[inline]
+pub fn crc32c_ref(data: &[u8]) -> u32 {
+    unsafe { dkv_crc32c_ref(0, data.as_ptr(), data.len()) }
+}
+
+/// Fused AVX-512 copy + hardware CRC32C in one memory pass.
+#[inline]
+pub fn memcpy_crc32c(dst: &mut [u8], src: &[u8], non_temporal: bool) -> u32 {
+    assert_eq!(dst.len(), src.len());
+    unsafe {
+        dkv_memcpy_crc32c(
+            dst.as_mut_ptr(),
+            src.as_ptr(),
+            src.len(),
+            if non_temporal { 1 } else { 0 },
+        )
+    }
+}
+
+/// Raw-pointer fused copy + CRC32C (for zero-copy RDMA/SHM arena reads).
+///
+/// # Safety
+/// `dst` and `src` must be valid for `len` bytes and non-overlapping.
+#[inline]
+pub unsafe fn memcpy_crc32c_raw(dst: *mut u8, src: *const u8, len: usize, non_temporal: bool) -> u32 {
+    dkv_memcpy_crc32c(dst, src, len, if non_temporal { 1 } else { 0 })
+}
+
+#[inline]
+pub fn fast_memcpy(dst: &mut [u8], src: &[u8], non_temporal: bool) {
+    assert_eq!(dst.len(), src.len());
+    unsafe {
+        dkv_fast_memcpy(
+            dst.as_mut_ptr(),
+            src.as_ptr(),
+            src.len(),
+            if non_temporal { 1 } else { 0 },
+        );
+    }
+}
+
+/// Algebraic GF(2) CRC32C bridge: `CRC32C(A || B)` from `CRC32C(A)`, `CRC32C(B)`, `len(B)`.
+#[inline]
+pub fn crc32c_combine(crc_a: u32, crc_b: u32, len_b: usize) -> u32 {
+    unsafe { dkv_crc32c_combine(crc_a, crc_b, len_b) }
+}
+
+/// Bridge multiple sub-chunk CRCs into a single whole-block CRC32C without touching payload bytes.
+#[inline]
+pub fn crc32c_bridge_chunks(sub_crcs: &[u32], sub_lens: &[usize]) -> u32 {
+    assert_eq!(sub_crcs.len(), sub_lens.len());
+    unsafe { dkv_crc32c_bridge_chunks(sub_crcs.as_ptr(), sub_lens.as_ptr(), sub_crcs.len()) }
+}
+
+// ============================================================================
+// Safe Wrappers: NUMA / Hugepage / SHM-RDMA Memory Arena
+// ============================================================================
+
+pub struct OwnedMemRegion {
+    raw: DkvMemRegion,
+    unlink_name: Option<CString>,
+}
+
+// Raw mmap/SHM base pointer is thread-safe to share across threads when synchronized
+// via atomics/seqlocks inside `directkv-core`.
+unsafe impl Send for OwnedMemRegion {}
+unsafe impl Sync for OwnedMemRegion {}
+
+impl OwnedMemRegion {
+    pub fn alloc_ddr(len: usize, numa_node: Option<i32>, try_mlock: bool) -> io::Result<Self> {
+        let mut raw = DkvMemRegion::default();
+        let rc = unsafe {
+            dkv_alloc_ddr_arena(
+                len,
+                numa_node.unwrap_or(-1),
+                if try_mlock { 1 } else { 0 },
+                &mut raw,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(-rc));
+        }
+        Ok(Self {
+            raw,
+            unlink_name: None,
+        })
+    }
+
+    pub fn create_shm(
+        shm_name: &str,
+        len: usize,
+        numa_node: Option<i32>,
+        try_mlock: bool,
+    ) -> io::Result<Self> {
+        let cname = CString::new(shm_name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid shm_name"))?;
+        let mut raw = DkvMemRegion::default();
+        let rc = unsafe {
+            dkv_create_shm_arena(
+                cname.as_ptr(),
+                len,
+                numa_node.unwrap_or(-1),
+                if try_mlock { 1 } else { 0 },
+                &mut raw,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(-rc));
+        }
+        Ok(Self {
+            raw,
+            unlink_name: Some(cname),
+        })
+    }
+
+    pub fn attach_shm(shm_name: &str, len: usize, writable: bool) -> io::Result<Self> {
+        let cname = CString::new(shm_name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid shm_name"))?;
+        let mut raw = DkvMemRegion::default();
+        let rc = unsafe {
+            dkv_attach_shm_arena(
+                cname.as_ptr(),
+                len,
+                if writable { 1 } else { 0 },
+                &mut raw,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(-rc));
+        }
+        Ok(Self {
+            raw,
+            unlink_name: None, // Client never unlinks server's SHM
+        })
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.raw.ptr as *const u8
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&self) -> *mut u8 {
+        self.raw.ptr as *mut u8
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.raw.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.raw.len == 0
+    }
+
+    #[inline]
+    pub fn is_hugepage(&self) -> bool {
+        self.raw.is_hugepage != 0
+    }
+
+    #[inline]
+    pub fn is_locked(&self) -> bool {
+        self.raw.is_locked != 0
+    }
+
+    #[inline]
+    pub fn numa_node(&self) -> i32 {
+        self.raw.numa_node
+    }
+}
+
+impl Drop for OwnedMemRegion {
+    fn drop(&mut self) {
+        let unlink_ptr = self
+            .unlink_name
+            .as_ref()
+            .map(|c| c.as_ptr())
+            .unwrap_or(ptr::null());
+        unsafe { dkv_free_mem_region(&mut self.raw, unlink_ptr) };
+    }
+}
+
+pub fn pin_thread_cpu(cpu_id: usize) -> io::Result<()> {
+    let rc = unsafe { dkv_pin_thread_cpu(cpu_id as c_int) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(-rc))
+    }
+}
+
+pub fn numa_node_count() -> usize {
+    (unsafe { dkv_numa_node_count() }).max(1) as usize
+}
+
+// ============================================================================
+// Safe Wrappers: Linux io_uring Direct NVMe Engine
+// ============================================================================
+
+pub struct IoUringEngine {
+    raw: *mut DkvUring,
+}
+
+unsafe impl Send for IoUringEngine {}
+
+impl IoUringEngine {
+    pub fn new(entries: u32) -> io::Result<Self> {
+        let raw = unsafe { dkv_uring_create(entries) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { raw })
+    }
+
+    pub fn open_direct_file(path: &str, prealloc_bytes: u64) -> io::Result<(i32, bool)> {
+        let cpath = CString::new(path)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
+        let mut is_direct: c_int = 0;
+        let fd = unsafe { dkv_open_direct_file(cpath.as_ptr(), prealloc_bytes, &mut is_direct) };
+        if fd < 0 {
+            return Err(io::Error::from_raw_os_error(-fd));
+        }
+        Ok((fd, is_direct != 0))
+    }
+
+    pub fn submit_and_wait(
+        &mut self,
+        reqs: &[DkvIoReq],
+        out_cqes: &mut [DkvIoCqe],
+        min_complete: u32,
+    ) -> io::Result<usize> {
+        let rc = unsafe {
+            dkv_uring_submit_and_wait(
+                self.raw,
+                reqs.as_ptr(),
+                reqs.len() as u32,
+                out_cqes.as_mut_ptr(),
+                out_cqes.len() as u32,
+                min_complete,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::from_raw_os_error(-rc));
+        }
+        Ok(rc as usize)
+    }
+}
+
+impl Drop for IoUringEngine {
+    fn drop(&mut self) {
+        unsafe { dkv_uring_destroy(self.raw) };
+    }
+}
+
+// ============================================================================
+// Safe Wrappers: Dynamic libibverbs RDMA Verbs Probe
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct RdmaDevice {
+    pub name: String,
+    pub node_guid: u64,
+    pub transport_type: i32,
+}
+
+pub fn probe_rdma_devices() -> io::Result<Vec<RdmaDevice>> {
+    let mut infos = [DkvRdmaDeviceInfo::default(); 16];
+    let rc = unsafe { dkv_rdma_probe_devices(infos.as_mut_ptr(), infos.len() as c_int) };
+    if rc < 0 {
+        return Err(io::Error::from_raw_os_error(-rc));
+    }
+    let n = (rc as usize).min(infos.len());
+    let mut out = Vec::with_capacity(n);
+    for info in &infos[..n] {
+        let cname = unsafe { CStr::from_ptr(info.name.as_ptr()) };
+        out.push(RdmaDevice {
+            name: cname.to_string_lossy().into_owned(),
+            node_guid: info.node_guid,
+            transport_type: info.transport_type,
+        });
+    }
+    Ok(out)
+}
+
+pub struct IbMrRegistration {
+    raw: *mut DkvIbContext,
+    pub lkey: u32,
+    pub rkey: u32,
+}
+
+unsafe impl Send for IbMrRegistration {}
+unsafe impl Sync for IbMrRegistration {}
+
+impl IbMrRegistration {
+    /// Attempt to open hardware RDMA HCA and register `[addr, addr+len)` as a remote-accessible MR.
+    ///
+    /// # Safety
+    /// The caller must guarantee `addr..addr+len` outlives `IbMrRegistration`.
+    pub unsafe fn try_register(dev_index: i32, addr: *mut u8, len: usize) -> Option<Self> {
+        let mut lkey = 0u32;
+        let mut rkey = 0u32;
+        let raw = dkv_rdma_open_and_reg(dev_index, addr as *mut c_void, len, &mut lkey, &mut rkey);
+        if raw.is_null() {
+            None
+        } else {
+            Some(Self { raw, lkey, rkey })
+        }
+    }
+}
+
+impl Drop for IbMrRegistration {
+    fn drop(&mut self) {
+        unsafe { dkv_rdma_close(self.raw) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_crc32c_hw_matches_ref_and_bridge_exact() {
+        let lengths = [0usize, 1, 3, 7, 8, 15, 63, 64, 1000, 4096, 12287, 12288, 12289, 65536, 262144];
+        for &len in &lengths {
+            let data: Vec<u8> = (0..len).map(|i| ((i * 131 + 17) & 0xFF) as u8).collect();
+            let c_ref = crc32c_ref(&data);
+            let c_hw = crc32c_hw(&data);
+            assert_eq!(c_hw, c_ref, "CRC mismatch at len={}", len);
+
+            // Verify fused memcpy + crc32c
+            let mut dst = vec![0u8; len];
+            let c_fused = memcpy_crc32c(&mut dst, &data, false);
+            assert_eq!(c_fused, c_ref, "Fused memcpy_crc32c mismatch at len={}", len);
+            assert_eq!(dst, data);
+        }
+
+        // Verify algebraic CRC32C bridging across arbitrary KV layer slices
+        let total = vec![0u8; 262_144]
+            .into_iter()
+            .enumerate()
+            .map(|(i, _)| ((i.wrapping_mul(251) ^ (i >> 3)) & 0xFF) as u8)
+            .collect::<Vec<_>>();
+        let whole_crc = crc32c_hw(&total);
+
+        let split_sizes = [4096usize, 8192, 16384, 32768, 65536, 135168];
+        let mut sub_crcs = Vec::new();
+        let mut sub_lens = Vec::new();
+        let mut off = 0;
+        for &sz in &split_sizes {
+            sub_crcs.push(crc32c_hw(&total[off..off + sz]));
+            sub_lens.push(sz);
+            off += sz;
+        }
+        assert_eq!(off, total.len());
+        let bridged = crc32c_bridge_chunks(&sub_crcs, &sub_lens);
+        assert_eq!(bridged, whole_crc, "Algebraic CRC32C bridge must equal whole-buffer CRC");
+    }
+
+    #[test]
+    fn test_numa_shm_and_io_uring_direct() {
+        assert!(numa_node_count() >= 1);
+
+        // Allocate NUMA hugepage DDR arena
+        let ddr = OwnedMemRegion::alloc_ddr(4 * 1024 * 1024, Some(0), true).expect("alloc_ddr");
+        assert!(ddr.len() >= 4 * 1024 * 1024);
+
+        // Create & cross-attach POSIX SHM-RDMA arena
+        let shm_name = format!("/dkv_sys_test_{}", std::process::id());
+        let srv = OwnedMemRegion::create_shm(&shm_name, 1024 * 1024, Some(0), true).expect("create_shm");
+        let cli = OwnedMemRegion::attach_shm(&shm_name, 1024 * 1024, false).expect("attach_shm");
+        unsafe {
+            ptr::write_bytes(srv.as_mut_ptr(), 0xA5, 4096);
+            let mut local = vec![0u8; 4096];
+            let c1 = memcpy_crc32c_raw(local.as_mut_ptr(), cli.as_ptr(), 4096, false);
+            assert_eq!(c1, crc32c_hw(&local));
+            assert!(local.iter().all(|&b| b == 0xA5));
+        }
+
+        // Test raw Linux io_uring O_DIRECT write + read
+        let mut ring = IoUringEngine::new(32).expect("io_uring_create");
+        let test_file = format!("/data00/dkv_uring_unit_{}.bin", std::process::id());
+        let (fd, is_direct) = IoUringEngine::open_direct_file(&test_file, 1024 * 1024).expect("open_direct");
+        assert!(is_direct, "NVMe /data00 should support O_DIRECT");
+
+        let wbuf = OwnedMemRegion::alloc_ddr(65536, Some(0), false).unwrap();
+        let rbuf = OwnedMemRegion::alloc_ddr(65536, Some(0), false).unwrap();
+        unsafe {
+            for i in 0..65536usize {
+                *wbuf.as_mut_ptr().add(i) = ((i * 37 + 11) & 0xFF) as u8;
+            }
+        }
+        let wreq = [DkvIoReq {
+            user_data: 1,
+            fd,
+            len: 65536,
+            offset: 0,
+            buf: wbuf.as_mut_ptr() as *mut c_void,
+            is_write: 1,
+            pad: [0; 7],
+        }];
+        let mut cqes = [DkvIoCqe::default(); 4];
+        let n = ring.submit_and_wait(&wreq, &mut cqes, 1).expect("uring write");
+        assert_eq!(n, 1);
+        assert_eq!(cqes[0].res, 65536);
+
+        let rreq = [DkvIoReq {
+            user_data: 2,
+            fd,
+            len: 65536,
+            offset: 0,
+            buf: rbuf.as_mut_ptr() as *mut c_void,
+            is_write: 0,
+            pad: [0; 7],
+        }];
+        let n = ring.submit_and_wait(&rreq, &mut cqes, 1).expect("uring read");
+        assert_eq!(n, 1);
+        assert_eq!(cqes[0].res, 65536);
+
+        unsafe {
+            let ws = std::slice::from_raw_parts(wbuf.as_ptr(), 65536);
+            let rs = std::slice::from_raw_parts(rbuf.as_ptr(), 65536);
+            assert_eq!(crc32c_hw(ws), crc32c_hw(rs));
+            assert_eq!(ws, rs);
+        }
+        unsafe { libc::close(fd) };
+        let _ = std::fs::remove_file(&test_file);
+
+        // Probe libibverbs.so.1 dynamically (should succeed with 0 devices on VM without HCA)
+        let devs = probe_rdma_devices().expect("libibverbs.so.1 probe should succeed");
+        eprintln!("Probed RDMA hardware devices: {:?}", devs);
+    }
+}

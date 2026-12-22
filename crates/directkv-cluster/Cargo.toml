@@ -1,0 +1,8 @@
+[package]
+name = "directkv-cluster"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+directkv-core.workspace = true
+parking_lot.workspace = true

@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/directkv-sys",
+    "crates/directkv-core",
+    "crates/directkv-storage",
+    "crates/directkv-cluster",
+    "crates/directkv-node",
+    "crates/directkv-client",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+libc = "0.2"
+parking_lot = "0.12"
+cc = "1.0"
+directkv-sys = { path = "crates/directkv-sys" }
+directkv-core = { path = "crates/directkv-core" }
+directkv-storage = { path = "crates/directkv-storage" }
+directkv-cluster = { path = "crates/directkv-cluster" }
+directkv-node = { path = "crates/directkv-node" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+debug = false

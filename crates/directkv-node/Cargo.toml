@@ -1,0 +1,12 @@
+[package]
+name = "directkv-node"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+directkv-sys.workspace = true
+directkv-core.workspace = true
+directkv-storage.workspace = true
+directkv-cluster.workspace = true
+parking_lot.workspace = true
+libc.workspace = true

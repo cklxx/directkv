@@ -1,0 +1,157 @@
+//! DirectKV Storage Node: combines NUMA-DDR RDMA Slab + NVMe `io_uring` Tier +
+//! Masterless SWIM Gossip Control Plane + High-Throughput Data Plane Server.
+
+pub mod data_server;
+
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use directkv_cluster::{GossipAgent, GossipConfig};
+use directkv_core::{NodeDescriptor, NodeStatus, SlabConfig};
+use directkv_storage::{NvmeConfig, StorageConfig, StorageEngine};
+use directkv_sys::IbMrRegistration;
+
+use crate::data_server::DataServer;
+
+#[derive(Debug, Clone)]
+pub struct NodeConfig {
+    pub node_id: u32,
+    pub control_addr: SocketAddr,
+    pub data_addr: SocketAddr,
+    pub seeds: Vec<SocketAddr>,
+    pub num_slots: usize,
+    pub max_payload_len: usize,
+    pub subchunk_size: usize,
+    pub numa_node: Option<i32>,
+    pub try_mlock: bool,
+    pub enable_shm_rdma: bool,
+    pub shm_prefix: String,
+    pub nvme_dir: Option<PathBuf>,
+    pub nvme_slots: usize,
+    pub remove_nvme_on_drop: bool,
+}
+
+impl NodeConfig {
+    pub fn local_default(node_id: u32, num_slots: usize, max_payload_len: usize) -> Self {
+        Self {
+            node_id,
+            control_addr: "127.0.0.1:0".parse().unwrap(),
+            data_addr: "127.0.0.1:0".parse().unwrap(),
+            seeds: Vec::new(),
+            num_slots,
+            max_payload_len,
+            subchunk_size: 65_536,
+            numa_node: Some((node_id as i32) % (directkv_sys::numa_node_count() as i32)),
+            try_mlock: true,
+            enable_shm_rdma: true,
+            shm_prefix: format!("dkv_p{}", std::process::id()),
+            nvme_dir: None,
+            nvme_slots: num_slots * 2,
+            remove_nvme_on_drop: true,
+        }
+    }
+}
+
+pub struct DirectKvNode {
+    pub node_id: u32,
+    pub storage: Arc<StorageEngine>,
+    pub data_server: DataServer,
+    pub gossip: GossipAgent,
+    pub descriptor: NodeDescriptor,
+    pub ib_mr: Option<IbMrRegistration>,
+}
+
+impl DirectKvNode {
+    pub fn start(cfg: NodeConfig) -> io::Result<Self> {
+        let shm_name = if cfg.enable_shm_rdma {
+            Some(format!("/{}_n{}", cfg.shm_prefix, cfg.node_id))
+        } else {
+            None
+        };
+
+        let nvme = cfg.nvme_dir.map(|dir| NvmeConfig {
+            path: dir.join(format!("directkv_node_{}.slab", cfg.node_id)),
+            num_slots: cfg.nvme_slots,
+            max_payload_len: cfg.max_payload_len,
+            queue_depth: 64,
+            numa_node: cfg.numa_node,
+            remove_on_drop: cfg.remove_nvme_on_drop,
+        });
+
+        let storage = Arc::new(StorageEngine::open(StorageConfig {
+            slab: SlabConfig {
+                node_id: cfg.node_id,
+                num_slots: cfg.num_slots,
+                max_payload_len: cfg.max_payload_len,
+                subchunk_size: cfg.subchunk_size,
+                numa_node: cfg.numa_node,
+                try_mlock: cfg.try_mlock,
+                shm_name: shm_name.clone(),
+            },
+            nvme,
+            spill_batch_size: 16,
+        })?);
+
+        // Auto-probe real InfiniBand/RoCE HCA and register DDR slab arena as RDMA MR if available
+        let ib_mr = unsafe {
+            IbMrRegistration::try_register(
+                0,
+                storage.slab.base_mut_ptr(),
+                storage.slab.total_len(),
+            )
+        };
+        let rkey = ib_mr.as_ref().map(|m| m.rkey).unwrap_or(storage.slab.rkey);
+
+        let data_server = DataServer::start(cfg.data_addr, storage.clone(), cfg.node_id)?;
+
+        let descriptor = NodeDescriptor {
+            node_id: cfg.node_id,
+            incarnation: 1,
+            status: NodeStatus::Alive,
+            control_addr: cfg.control_addr,
+            data_addr: data_server.local_addr,
+            numa_node: cfg.numa_node.unwrap_or(-1),
+            rkey,
+            arena_len: storage.slab.total_len() as u64,
+            num_slots: storage.slab.num_slots() as u32,
+            slot_stride: storage.slab.slot_stride() as u32,
+            shm_name: shm_name.unwrap_or_default(),
+        };
+
+        let gossip = GossipAgent::start(GossipConfig {
+            self_desc: descriptor.clone(),
+            seeds: cfg.seeds,
+            gossip_interval: Duration::from_millis(60),
+            suspect_timeout: Duration::from_millis(450),
+            dead_timeout: Duration::from_millis(1200),
+        })?;
+
+        let mut final_desc = descriptor;
+        final_desc.control_addr = gossip.local_addr;
+
+        Ok(Self {
+            node_id: cfg.node_id,
+            storage,
+            data_server,
+            gossip,
+            descriptor: final_desc,
+            ib_mr,
+        })
+    }
+
+    pub fn control_addr(&self) -> SocketAddr {
+        self.gossip.local_addr
+    }
+
+    pub fn data_addr(&self) -> SocketAddr {
+        self.data_server.local_addr
+    }
+
+    pub fn shutdown(&self) {
+        self.gossip.shutdown();
+        self.data_server.shutdown();
+    }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "directkv-storage"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+directkv-sys.workspace = true
+directkv-core.workspace = true
+parking_lot.workspace = true
+libc.workspace = true

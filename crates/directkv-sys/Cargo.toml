@@ -1,0 +1,10 @@
+[package]
+name = "directkv-sys"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+libc.workspace = true
+
+[build-dependencies]
+cc.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "directkv-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+directkv-sys.workspace = true
+directkv-core.workspace = true
+directkv-storage.workspace = true
+directkv-cluster.workspace = true
+directkv-node.workspace = true
+parking_lot.workspace = true
+libc.workspace = true

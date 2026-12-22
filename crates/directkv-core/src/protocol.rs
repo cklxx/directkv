@@ -1,0 +1,490 @@
+//! Separated Control-Plane (SWIM Gossip + MR Exchange) and Data-Plane Binary Wire Protocol.
+
+use std::io;
+use std::net::SocketAddr;
+
+use crate::key::BlockKey;
+
+pub const DATA_MAGIC: u32 = 0x444B_5644; // "DKVD"
+pub const CTRL_MAGIC: u32 = 0x444B_5643; // "DKVC"
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeStatus {
+    Alive = 1,
+    Suspect = 2,
+    Dead = 3,
+}
+
+impl NodeStatus {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Alive,
+            2 => Self::Suspect,
+            _ => Self::Dead,
+        }
+    }
+}
+
+/// Complete Control-Plane descriptor of a storage node, disseminated via SWIM Gossip.
+/// Includes BOTH network endpoints AND RDMA/SHM Memory Region descriptors (`rkey`, `shm_name`,
+/// geometry) so clients perform 1-hop one-sided RDMA reads with zero extra metadata hops!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeDescriptor {
+    pub node_id: u32,
+    pub incarnation: u64,
+    pub status: NodeStatus,
+    pub control_addr: SocketAddr,
+    pub data_addr: SocketAddr,
+    pub numa_node: i32,
+    pub rkey: u32,
+    pub arena_len: u64,
+    pub num_slots: u32,
+    pub slot_stride: u32,
+    pub shm_name: String,
+}
+
+impl NodeDescriptor {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.node_id.to_le_bytes());
+        out.extend_from_slice(&self.incarnation.to_le_bytes());
+        out.push(self.status as u8);
+        encode_addr(self.control_addr, out);
+        encode_addr(self.data_addr, out);
+        out.extend_from_slice(&self.numa_node.to_le_bytes());
+        out.extend_from_slice(&self.rkey.to_le_bytes());
+        out.extend_from_slice(&self.arena_len.to_le_bytes());
+        out.extend_from_slice(&self.num_slots.to_le_bytes());
+        out.extend_from_slice(&self.slot_stride.to_le_bytes());
+        let sb = self.shm_name.as_bytes();
+        out.extend_from_slice(&(sb.len() as u16).to_le_bytes());
+        out.extend_from_slice(sb);
+    }
+
+    pub fn decode(buf: &[u8], pos: &mut usize) -> io::Result<Self> {
+        let node_id = read_u32(buf, pos)?;
+        let incarnation = read_u64(buf, pos)?;
+        let status = NodeStatus::from_u8(read_u8(buf, pos)?);
+        let control_addr = decode_addr(buf, pos)?;
+        let data_addr = decode_addr(buf, pos)?;
+        let numa_node = read_i32(buf, pos)?;
+        let rkey = read_u32(buf, pos)?;
+        let arena_len = read_u64(buf, pos)?;
+        let num_slots = read_u32(buf, pos)?;
+        let slot_stride = read_u32(buf, pos)?;
+        let slen = read_u16(buf, pos)? as usize;
+        if *pos + slen > buf.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "shm_name truncated"));
+        }
+        let shm_name = String::from_utf8_lossy(&buf[*pos..*pos + slen]).into_owned();
+        *pos += slen;
+        Ok(Self {
+            node_id,
+            incarnation,
+            status,
+            control_addr,
+            data_addr,
+            numa_node,
+            rkey,
+            arena_len,
+            num_slots,
+            slot_stride,
+            shm_name,
+        })
+    }
+}
+
+/// Decentralized SWIM Control-Plane UDP messages (completely isolated from Data Plane!).
+#[derive(Debug, Clone)]
+pub enum ControlMsg {
+    Ping {
+        from_id: u32,
+        seq: u64,
+        epoch: u64,
+        sender_desc: NodeDescriptor,
+    },
+    Ack {
+        from_id: u32,
+        seq: u64,
+        epoch: u64,
+        members: Vec<NodeDescriptor>,
+    },
+    PingReq {
+        from_id: u32,
+        seq: u64,
+        target_ctrl_addr: SocketAddr,
+    },
+    SnapshotReq {
+        seq: u64,
+    },
+    SnapshotResp {
+        seq: u64,
+        epoch: u64,
+        members: Vec<NodeDescriptor>,
+    },
+}
+
+impl ControlMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(&CTRL_MAGIC.to_le_bytes());
+        match self {
+            ControlMsg::Ping {
+                from_id,
+                seq,
+                epoch,
+                sender_desc,
+            } => {
+                out.push(1);
+                out.extend_from_slice(&from_id.to_le_bytes());
+                out.extend_from_slice(&seq.to_le_bytes());
+                out.extend_from_slice(&epoch.to_le_bytes());
+                sender_desc.encode(&mut out);
+            }
+            ControlMsg::Ack {
+                from_id,
+                seq,
+                epoch,
+                members,
+            } => {
+                out.push(2);
+                out.extend_from_slice(&from_id.to_le_bytes());
+                out.extend_from_slice(&seq.to_le_bytes());
+                out.extend_from_slice(&epoch.to_le_bytes());
+                out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+                for m in members {
+                    m.encode(&mut out);
+                }
+            }
+            ControlMsg::PingReq {
+                from_id,
+                seq,
+                target_ctrl_addr,
+            } => {
+                out.push(3);
+                out.extend_from_slice(&from_id.to_le_bytes());
+                out.extend_from_slice(&seq.to_le_bytes());
+                encode_addr(*target_ctrl_addr, &mut out);
+            }
+            ControlMsg::SnapshotReq { seq } => {
+                out.push(4);
+                out.extend_from_slice(&seq.to_le_bytes());
+            }
+            ControlMsg::SnapshotResp {
+                seq,
+                epoch,
+                members,
+            } => {
+                out.push(5);
+                out.extend_from_slice(&seq.to_le_bytes());
+                out.extend_from_slice(&epoch.to_le_bytes());
+                out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+                for m in members {
+                    m.encode(&mut out);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> io::Result<Self> {
+        let mut pos = 0;
+        let magic = read_u32(buf, &mut pos)?;
+        if magic != CTRL_MAGIC {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad control magic"));
+        }
+        let tag = read_u8(buf, &mut pos)?;
+        match tag {
+            1 => {
+                let from_id = read_u32(buf, &mut pos)?;
+                let seq = read_u64(buf, &mut pos)?;
+                let epoch = read_u64(buf, &mut pos)?;
+                let sender_desc = NodeDescriptor::decode(buf, &mut pos)?;
+                Ok(Self::Ping {
+                    from_id,
+                    seq,
+                    epoch,
+                    sender_desc,
+                })
+            }
+            2 => {
+                let from_id = read_u32(buf, &mut pos)?;
+                let seq = read_u64(buf, &mut pos)?;
+                let epoch = read_u64(buf, &mut pos)?;
+                let n = read_u16(buf, &mut pos)? as usize;
+                let mut members = Vec::with_capacity(n);
+                for _ in 0..n {
+                    members.push(NodeDescriptor::decode(buf, &mut pos)?);
+                }
+                Ok(Self::Ack {
+                    from_id,
+                    seq,
+                    epoch,
+                    members,
+                })
+            }
+            3 => {
+                let from_id = read_u32(buf, &mut pos)?;
+                let seq = read_u64(buf, &mut pos)?;
+                let target_ctrl_addr = decode_addr(buf, &mut pos)?;
+                Ok(Self::PingReq {
+                    from_id,
+                    seq,
+                    target_ctrl_addr,
+                })
+            }
+            4 => {
+                let seq = read_u64(buf, &mut pos)?;
+                Ok(Self::SnapshotReq { seq })
+            }
+            5 => {
+                let seq = read_u64(buf, &mut pos)?;
+                let epoch = read_u64(buf, &mut pos)?;
+                let n = read_u16(buf, &mut pos)? as usize;
+                let mut members = Vec::with_capacity(n);
+                for _ in 0..n {
+                    members.push(NodeDescriptor::decode(buf, &mut pos)?);
+                }
+                Ok(Self::SnapshotResp {
+                    seq,
+                    epoch,
+                    members,
+                })
+            }
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unknown control msg tag")),
+        }
+    }
+}
+
+/// Piggybacked remote slot descriptor returned on Put / Promote / PrefixResolve
+/// so clients immediately perform 1-hop one-sided RDMA reads.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SlotHint {
+    pub node_id: u32,
+    pub slot_idx: u32,
+    pub slot_gen: u64,
+    pub payload_len: u32,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataOp {
+    Put = 1,
+    Get = 2,
+    Delete = 3,
+    PrefixResolve = 4,
+    PromoteHint = 5,
+    Ping = 6,
+}
+
+impl DataOp {
+    #[inline]
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Put),
+            2 => Some(Self::Get),
+            3 => Some(Self::Delete),
+            4 => Some(Self::PrefixResolve),
+            5 => Some(Self::PromoteHint),
+            6 => Some(Self::Ping),
+            _ => None,
+        }
+    }
+}
+
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataStatus {
+    Ok = 0,
+    NotFound = 1,
+    CrcMismatch = 2,
+    EpochStale = 3,
+    StorageErr = 4,
+    BadRequest = 5,
+}
+
+impl DataStatus {
+    #[inline]
+    pub fn from_u16(v: u16) -> Self {
+        match v {
+            0 => Self::Ok,
+            1 => Self::NotFound,
+            2 => Self::CrcMismatch,
+            3 => Self::EpochStale,
+            4 => Self::StorageErr,
+            _ => Self::BadRequest,
+        }
+    }
+}
+
+/// Compact 56-byte Data-Plane Binary Frame Header (zero serialization overhead).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DataFrameHeader {
+    pub magic: u32,
+    pub opcode: u8,
+    pub flags: u8,
+    pub status: u16,
+    pub req_id: u64,
+    pub key_lo: u64,
+    pub key_hi: u64,
+    pub payload_len: u32,
+    pub payload_crc32c: u32,
+    pub hlc_ts: u64,
+    pub slot_idx: u32,
+    pub slot_gen_lo: u32,
+}
+
+pub const DATA_HEADER_LEN: usize = 56;
+const _: () = assert!(std::mem::size_of::<DataFrameHeader>() == DATA_HEADER_LEN);
+
+impl DataFrameHeader {
+    #[inline]
+    pub fn new(op: DataOp, req_id: u64, key: BlockKey, payload_len: u32, payload_crc32c: u32, hlc_ts: u64) -> Self {
+        Self {
+            magic: DATA_MAGIC,
+            opcode: op as u8,
+            flags: 0,
+            status: DataStatus::Ok as u16,
+            req_id,
+            key_lo: key.lo,
+            key_hi: key.hi,
+            payload_len,
+            payload_crc32c,
+            hlc_ts,
+            slot_idx: u32::MAX,
+            slot_gen_lo: 0,
+        }
+    }
+
+    #[inline]
+    pub fn key(&self) -> BlockKey {
+        BlockKey::new(self.key_lo, self.key_hi)
+    }
+
+    #[inline]
+    pub fn to_bytes(&self) -> [u8; DATA_HEADER_LEN] {
+        let mut b = [0u8; DATA_HEADER_LEN];
+        b[0..4].copy_from_slice(&self.magic.to_le_bytes());
+        b[4] = self.opcode;
+        b[5] = self.flags;
+        b[6..8].copy_from_slice(&self.status.to_le_bytes());
+        b[8..16].copy_from_slice(&self.req_id.to_le_bytes());
+        b[16..24].copy_from_slice(&self.key_lo.to_le_bytes());
+        b[24..32].copy_from_slice(&self.key_hi.to_le_bytes());
+        b[32..36].copy_from_slice(&self.payload_len.to_le_bytes());
+        b[36..40].copy_from_slice(&self.payload_crc32c.to_le_bytes());
+        b[40..48].copy_from_slice(&self.hlc_ts.to_le_bytes());
+        b[48..52].copy_from_slice(&self.slot_idx.to_le_bytes());
+        b[52..56].copy_from_slice(&self.slot_gen_lo.to_le_bytes());
+        b
+    }
+
+    #[inline]
+    pub fn from_bytes(b: &[u8; DATA_HEADER_LEN]) -> io::Result<Self> {
+        let magic = u32::from_le_bytes(b[0..4].try_into().unwrap());
+        if magic != DATA_MAGIC {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad data frame magic"));
+        }
+        Ok(Self {
+            magic,
+            opcode: b[4],
+            flags: b[5],
+            status: u16::from_le_bytes(b[6..8].try_into().unwrap()),
+            req_id: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+            key_lo: u64::from_le_bytes(b[16..24].try_into().unwrap()),
+            key_hi: u64::from_le_bytes(b[24..32].try_into().unwrap()),
+            payload_len: u32::from_le_bytes(b[32..36].try_into().unwrap()),
+            payload_crc32c: u32::from_le_bytes(b[36..40].try_into().unwrap()),
+            hlc_ts: u64::from_le_bytes(b[40..48].try_into().unwrap()),
+            slot_idx: u32::from_le_bytes(b[48..52].try_into().unwrap()),
+            slot_gen_lo: u32::from_le_bytes(b[52..56].try_into().unwrap()),
+        })
+    }
+}
+
+fn encode_addr(addr: SocketAddr, out: &mut Vec<u8>) {
+    match addr {
+        SocketAddr::V4(v4) => {
+            out.push(4);
+            out.extend_from_slice(&v4.ip().octets());
+            out.extend_from_slice(&v4.port().to_le_bytes());
+        }
+        SocketAddr::V6(v6) => {
+            out.push(6);
+            out.extend_from_slice(&v6.ip().octets());
+            out.extend_from_slice(&v6.port().to_le_bytes());
+        }
+    }
+}
+
+fn decode_addr(buf: &[u8], pos: &mut usize) -> io::Result<SocketAddr> {
+    let fam = read_u8(buf, pos)?;
+    match fam {
+        4 => {
+            if *pos + 6 > buf.len() {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "ipv4 truncated"));
+            }
+            let ip = std::net::Ipv4Addr::new(buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]);
+            *pos += 4;
+            let port = read_u16(buf, pos)?;
+            Ok(SocketAddr::from((ip, port)))
+        }
+        6 => {
+            if *pos + 18 > buf.len() {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "ipv6 truncated"));
+            }
+            let mut oct = [0u8; 16];
+            oct.copy_from_slice(&buf[*pos..*pos + 16]);
+            *pos += 16;
+            let port = read_u16(buf, pos)?;
+            Ok(SocketAddr::from((std::net::Ipv6Addr::from(oct), port)))
+        }
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "bad ip family")),
+    }
+}
+
+fn read_u8(buf: &[u8], pos: &mut usize) -> io::Result<u8> {
+    if *pos + 1 > buf.len() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "u8"));
+    }
+    let v = buf[*pos];
+    *pos += 1;
+    Ok(v)
+}
+
+fn read_u16(buf: &[u8], pos: &mut usize) -> io::Result<u16> {
+    if *pos + 2 > buf.len() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "u16"));
+    }
+    let v = u16::from_le_bytes(buf[*pos..*pos + 2].try_into().unwrap());
+    *pos += 2;
+    Ok(v)
+}
+
+fn read_u32(buf: &[u8], pos: &mut usize) -> io::Result<u32> {
+    if *pos + 4 > buf.len() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "u32"));
+    }
+    let v = u32::from_le_bytes(buf[*pos..*pos + 4].try_into().unwrap());
+    *pos += 4;
+    Ok(v)
+}
+
+fn read_i32(buf: &[u8], pos: &mut usize) -> io::Result<i32> {
+    if *pos + 4 > buf.len() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "i32"));
+    }
+    let v = i32::from_le_bytes(buf[*pos..*pos + 4].try_into().unwrap());
+    *pos += 4;
+    Ok(v)
+}
+
+fn read_u64(buf: &[u8], pos: &mut usize) -> io::Result<u64> {
+    if *pos + 8 > buf.len() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "u64"));
+    }
+    let v = u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+    *pos += 8;
+    Ok(v)
+}

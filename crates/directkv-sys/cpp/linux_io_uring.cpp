@@ -1,0 +1,264 @@
+#include "directkv_sys.h"
+
+#include <atomic>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <linux/io_uring.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+namespace {
+
+static inline int sys_io_uring_setup(uint32_t entries, struct io_uring_params* p) {
+    return static_cast<int>(syscall(__NR_io_uring_setup, entries, p));
+}
+
+static inline int sys_io_uring_enter(int fd, uint32_t to_submit, uint32_t min_complete, uint32_t flags) {
+    return static_cast<int>(syscall(__NR_io_uring_enter, fd, to_submit, min_complete, flags, nullptr, 0));
+}
+
+} // namespace
+
+struct DkvUring {
+    int      ring_fd = -1;
+    uint32_t sq_entries = 0;
+    uint32_t cq_entries = 0;
+
+    void*    sq_ring_ptr = nullptr;
+    size_t   sq_ring_sz = 0;
+    void*    cq_ring_ptr = nullptr;
+    size_t   cq_ring_sz = 0;
+    bool     single_mmap = false;
+
+    struct io_uring_sqe* sqes = nullptr;
+    size_t   sqes_sz = 0;
+
+    // Pointers into mapped SQ ring
+    uint32_t* sq_head = nullptr;
+    uint32_t* sq_tail = nullptr;
+    uint32_t* sq_mask = nullptr;
+    uint32_t* sq_array = nullptr;
+
+    // Pointers into mapped CQ ring
+    uint32_t* cq_head = nullptr;
+    uint32_t* cq_tail = nullptr;
+    uint32_t* cq_mask = nullptr;
+    struct io_uring_cqe* cqes = nullptr;
+
+    // Pre-allocated per-SQE iovec slot so IORING_OP_READV/WRITEV is zero-alloc
+    struct iovec* iovecs = nullptr;
+};
+
+extern "C" {
+
+DkvUring* dkv_uring_create(uint32_t entries) {
+    if (entries < 4) entries = 4;
+    // Round up to power of 2
+    uint32_t p2 = 1;
+    while (p2 < entries) p2 <<= 1;
+
+    struct io_uring_params params;
+    std::memset(&params, 0, sizeof(params));
+
+    int fd = sys_io_uring_setup(p2, &params);
+    if (fd < 0) {
+        return nullptr;
+    }
+
+    DkvUring* r = new DkvUring();
+    r->ring_fd = fd;
+    r->sq_entries = params.sq_entries;
+    r->cq_entries = params.cq_entries;
+
+    size_t sring_sz = params.sq_off.array + params.sq_entries * sizeof(uint32_t);
+    size_t cring_sz = params.cq_off.cqes + params.cq_entries * sizeof(struct io_uring_cqe);
+
+    if (params.features & IORING_FEAT_SINGLE_MMAP) {
+        if (cring_sz > sring_sz) sring_sz = cring_sz;
+        cring_sz = sring_sz;
+        r->single_mmap = true;
+    }
+
+    r->sq_ring_ptr = mmap(nullptr, sring_sz, PROT_READ | PROT_WRITE,
+                          MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+    if (r->sq_ring_ptr == MAP_FAILED) {
+        close(fd);
+        delete r;
+        return nullptr;
+    }
+    r->sq_ring_sz = sring_sz;
+
+    if (r->single_mmap) {
+        r->cq_ring_ptr = r->sq_ring_ptr;
+        r->cq_ring_sz = cring_sz;
+    } else {
+        r->cq_ring_ptr = mmap(nullptr, cring_sz, PROT_READ | PROT_WRITE,
+                              MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
+        if (r->cq_ring_ptr == MAP_FAILED) {
+            munmap(r->sq_ring_ptr, r->sq_ring_sz);
+            close(fd);
+            delete r;
+            return nullptr;
+        }
+        r->cq_ring_sz = cring_sz;
+    }
+
+    r->sqes_sz = params.sq_entries * sizeof(struct io_uring_sqe);
+    r->sqes = static_cast<struct io_uring_sqe*>(
+        mmap(nullptr, r->sqes_sz, PROT_READ | PROT_WRITE,
+             MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES));
+    if (r->sqes == MAP_FAILED) {
+        if (!r->single_mmap) munmap(r->cq_ring_ptr, r->cq_ring_sz);
+        munmap(r->sq_ring_ptr, r->sq_ring_sz);
+        close(fd);
+        delete r;
+        return nullptr;
+    }
+
+    auto* sq_base = static_cast<uint8_t*>(r->sq_ring_ptr);
+    auto* cq_base = static_cast<uint8_t*>(r->cq_ring_ptr);
+
+    r->sq_head  = reinterpret_cast<uint32_t*>(sq_base + params.sq_off.head);
+    r->sq_tail  = reinterpret_cast<uint32_t*>(sq_base + params.sq_off.tail);
+    r->sq_mask  = reinterpret_cast<uint32_t*>(sq_base + params.sq_off.ring_mask);
+    r->sq_array = reinterpret_cast<uint32_t*>(sq_base + params.sq_off.array);
+
+    r->cq_head  = reinterpret_cast<uint32_t*>(cq_base + params.cq_off.head);
+    r->cq_tail  = reinterpret_cast<uint32_t*>(cq_base + params.cq_off.tail);
+    r->cq_mask  = reinterpret_cast<uint32_t*>(cq_base + params.cq_off.ring_mask);
+    r->cqes     = reinterpret_cast<struct io_uring_cqe*>(cq_base + params.cq_off.cqes);
+
+    r->iovecs = new struct iovec[r->sq_entries];
+    return r;
+}
+
+void dkv_uring_destroy(DkvUring* r) {
+    if (!r) return;
+    delete[] r->iovecs;
+    if (r->sqes) munmap(r->sqes, r->sqes_sz);
+    if (!r->single_mmap && r->cq_ring_ptr) munmap(r->cq_ring_ptr, r->cq_ring_sz);
+    if (r->sq_ring_ptr) munmap(r->sq_ring_ptr, r->sq_ring_sz);
+    if (r->ring_fd >= 0) close(r->ring_fd);
+    delete r;
+}
+
+int dkv_open_direct_file(const char* path, uint64_t prealloc_bytes, int* out_is_direct) {
+    int flags = O_RDWR | O_CREAT | O_DIRECT;
+    int fd = open(path, flags, 0644);
+    int is_direct = 1;
+    if (fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
+        // Fallback if filesystem (e.g., tmpfs) rejects O_DIRECT
+        fd = open(path, O_RDWR | O_CREAT, 0644);
+        is_direct = 0;
+    }
+    if (fd < 0) {
+        return -errno;
+    }
+    if (out_is_direct) *out_is_direct = is_direct;
+
+    if (prealloc_bytes > 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < prealloc_bytes) {
+            if (fallocate(fd, 0, 0, static_cast<off_t>(prealloc_bytes)) != 0) {
+                // Fallback to ftruncate if fallocate unsupported
+                if (ftruncate(fd, static_cast<off_t>(prealloc_bytes)) != 0) {
+                    int e = errno;
+                    close(fd);
+                    return -e;
+                }
+            }
+        }
+    }
+    return fd;
+}
+
+int dkv_uring_submit_and_wait(
+    DkvUring*       r,
+    const DkvIoReq* reqs,
+    uint32_t        num_reqs,
+    DkvIoCqe*       out_cqes,
+    uint32_t        max_cqes,
+    uint32_t        min_complete
+) {
+    if (!r) return -EINVAL;
+    if (num_reqs > r->sq_entries) return -E2BIG;
+
+    const uint32_t smask = *r->sq_mask;
+    uint32_t tail = __atomic_load_n(r->sq_tail, __ATOMIC_RELAXED);
+
+    for (uint32_t i = 0; i < num_reqs; ++i) {
+        uint32_t idx = tail & smask;
+        struct io_uring_sqe* sqe = &r->sqes[idx];
+        std::memset(sqe, 0, sizeof(*sqe));
+
+        r->iovecs[idx].iov_base = reqs[i].buf;
+        r->iovecs[idx].iov_len  = reqs[i].len;
+
+        sqe->opcode    = reqs[i].is_write ? IORING_OP_WRITEV : IORING_OP_READV;
+        sqe->fd        = reqs[i].fd;
+        sqe->off       = reqs[i].offset;
+        sqe->addr      = reinterpret_cast<uint64_t>(&r->iovecs[idx]);
+        sqe->len       = 1;
+        sqe->user_data = reqs[i].user_data;
+
+        r->sq_array[idx] = idx;
+        ++tail;
+    }
+
+    __atomic_store_n(r->sq_tail, tail, __ATOMIC_RELEASE);
+
+    uint32_t flags = (min_complete > 0) ? IORING_ENTER_GETEVENTS : 0;
+    int submitted = 0;
+    while (true) {
+        int ret = sys_io_uring_enter(r->ring_fd, num_reqs - static_cast<uint32_t>(submitted), min_complete, flags);
+        if (ret < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        submitted += ret;
+        if (static_cast<uint32_t>(submitted) >= num_reqs || num_reqs == 0) break;
+    }
+
+    // Reap available CQEs
+    const uint32_t cmask = *r->cq_mask;
+    uint32_t chead = __atomic_load_n(r->cq_head, __ATOMIC_RELAXED);
+    uint32_t ctail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
+
+    uint32_t reaped = 0;
+    while (chead != ctail && reaped < max_cqes) {
+        const struct io_uring_cqe* cqe = &r->cqes[chead & cmask];
+        out_cqes[reaped].user_data = cqe->user_data;
+        out_cqes[reaped].res       = cqe->res;
+        out_cqes[reaped].flags     = cqe->flags;
+        ++chead;
+        ++reaped;
+    }
+
+    // If min_complete > reaped (e.g., partial wake), wait for remainder
+    while (reaped < min_complete && reaped < max_cqes) {
+        __atomic_store_n(r->cq_head, chead, __ATOMIC_RELEASE);
+        int ret = sys_io_uring_enter(r->ring_fd, 0, min_complete - reaped, IORING_ENTER_GETEVENTS);
+        if (ret < 0) {
+            if (errno == EINTR) continue;
+            return -errno;
+        }
+        ctail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
+        while (chead != ctail && reaped < max_cqes) {
+            const struct io_uring_cqe* cqe = &r->cqes[chead & cmask];
+            out_cqes[reaped].user_data = cqe->user_data;
+            out_cqes[reaped].res       = cqe->res;
+            out_cqes[reaped].flags     = cqe->flags;
+            ++chead;
+            ++reaped;
+        }
+    }
+
+    __atomic_store_n(r->cq_head, chead, __ATOMIC_RELEASE);
+    return static_cast<int>(reaped);
+}
+
+} // extern "C"
