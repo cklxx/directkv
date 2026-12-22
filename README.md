@@ -2,39 +2,86 @@
 
 **Masterless, 1-Hop Direct, End-to-End Hardware CRC-Bridged Distributed LLM KV Cache Storage System** (Rust + C++17).
 
-Designed from first principles for LLM KV Cache workloads to eliminate the centralized metadata bottleneck (FoundationDB / Mgmtd / Meta RPCs) and per-I/O server-CPU path of general-purpose distributed filesystems like DeepSeek 3FS.
+Designed from first principles for LLM KV Cache workloads to eliminate the centralized metadata bottleneck (FoundationDB / Mgmtd / Meta RPCs) and per-I/O server-CPU path of general-purpose POSIX distributed filesystems like DeepSeek 3FS.
 
 ## Highlights
 
 - **Zero Master / Control-Data Separation**: Decentralized UDP SWIM Gossip (`directkv-cluster`) converges membership, Cluster Epoch, virtual-node consistent hash rings, and remote RDMA/SHM MR descriptors (`rkey`, `shm_name`, `arena_len`) with zero centralized metadata servers.
-- **True 1-Hop One-Sided Direct Read (0 Server CPU)**: Clients route locally (~15 ns) and execute lock-free 1-sided reads directly against remote NUMA-pinned Hugepage DDR slabs (`directkv-core/src/slab.rs`) protected by **Bookend Seqlocks (`ver_begin == ver_end`) + Salted GF(2) CRC32C Bridging**, with automatic fallback to 8-way associative directory, L2 NVMe promotion, and surviving consistent-hash replicas.
-- **C++17 Hardware Acceleration (`directkv-sys`)**:
+- **True 1-Hop One-Sided Direct Read (0 Server CPU)**: Clients route locally (~15 ns via zero-lock TLS `RoutingSnapshot`) and execute lock-free 1-sided reads directly against remote NUMA-pinned Hugepage DDR slabs (`crates/directkv-core/src/slab.rs`) protected by **Bookend Seqlocks (`ver_begin == ver_end`) + Salted GF(2) CRC32C Bridging**, with automatic fallback to an 8-way associative directory (512B 1-sided read, still 0 server CPU), L2 NVMe promotion, and surviving consistent-hash replicas.
+- **C++17 Hardware Acceleration (`crates/directkv-sys/cpp/`)**:
   - 3-way parallel hardware SSE4.2 CRC32C (**22.11 GB/s** single core)
-  - Single-pass AVX-512 fused `memcpy_crc32c` (**14.64 GB/s** single core)
+  - Single-pass AVX-512 fused `memcpy_crc32c` (**14.64 GB/s** single core; portable scalar/SSE4.2 fallback when AVX-512 is absent)
   - L1D-resident 24 KiB precomputed GF(2) nibble shift table for algebraic **CRC32C Bridging** (`32 × 8 KiB → 256 KiB` in **148.5 ns**, 0 payload bytes touched)
-  - Raw Linux `SYS_io_uring_setup/enter` batched `O_DIRECT` NVMe engine (`linux_io_uring.cpp`)
+  - Raw Linux `SYS_io_uring_setup/enter` batched `O_DIRECT` NVMe engine (`linux_io_uring.cpp`, zero `liburing-dev` dependency)
   - NUMA `mbind` + `MADV_HUGEPAGE` + `mlock` + POSIX SHM-RDMA + dynamic `dlopen("libibverbs.so.1")` HCA probe/MR registration
 - **LLM-Native Primitives**: 128-bit content-addressed `BlockKey`, rolling token `PrefixHasher`, 1-RTT batch `PrefixResolve`, anti-skew hot system-prompt replica spreading, and lossless L1 DDR ↔ L2 NVMe tiering with zero-visibility-gap `in_flight_spills`.
 
 ## Measured Performance (256 KiB KV Blocks, Full End-to-End Hardware CRC32C)
 
-Tested on Intel Xeon Platinum 8457C (192C, 2 NUMA, 2 TiB DDR5, Dual NVMe, Linux 5.4):
+Tested on a single Intel Xeon Platinum 8457C host (192C, 2 NUMA, 2 TiB DDR5, Dual NVMe, Linux 5.4). Note that the 1-hop SHM-RDMA numbers below exercise cross-process POSIX shared-memory one-sided reads on a single multi-NUMA box (multi-node RDMA throughput scales to NIC line rate, e.g., 50–100 GB/s per node on 400GbE/NDR):
 
-| Benchmark | Config | Throughput | Latency (P50 / P99) |
-|---|---|---:|---:|
-| **4-Node 1-Hop SHM-RDMA Read** | 64 threads, **0 Server RPCs** | **569.93 GB/s** (`2.17M blocks/s`) | `18.93 µs / 36.84 µs` |
-| **Hot System-Prompt Anti-Skew** | 32 threads → 1 Key (`RF=2`) | **255.80 GB/s** (`50:50` split) | — |
-| **4-Node 1-Hop TCP Data GET** | 32 threads (Loopback) | **18.54 GB/s** | `398.7 µs / 591.5 µs` |
-| **4-Node 1-Hop TCP Data PUT** | 16 threads (`RF=1`) | **10.48 GB/s** | — |
-| **Dual-NVMe `io_uring` `O_DIRECT` READ** | 4 Shards, `QD=32` + CRC | **7.08 GB/s** | — |
-| **Dual-NVMe `io_uring` `O_DIRECT` WRITE** | 4 Shards, `QD=32` | **6.35 GB/s** | — |
+| Benchmark | Config | Throughput | Latency (P50 / P99) | Source |
+|---|---|---:|---:|---|
+| **C++ 3-Way HW CRC32C** | 1 Core | **22.11 GB/s** | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
+| **C++ Fused AVX-512 `memcpy_crc32c`** | 1 Core | **14.64 GB/s** | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
+| **GF(2) CRC32C Bridge (`32×8KiB→256KiB`)** | 1 Core (0 payload bytes touched) | — | **148.5 ns** | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
+| **4-Node 1-Hop SHM-RDMA Read** | 64 threads, **0 Server RPCs** | **569.93 GB/s** (`2.17M blocks/s`) | `18.93 µs / 36.84 µs` | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
+| **Hot System-Prompt Anti-Skew** | 32 threads → 1 Key (`RF=2`) | **255.80 GB/s** (`50:50` split) | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
+| **4-Node 1-Hop TCP Data GET** | 32 threads (Loopback) | **18.54 GB/s** | `398.7 µs / 591.5 µs` | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
+| **4-Node 1-Hop TCP Data PUT** | 16 threads (`RF=1`) | **10.48 GB/s** | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
+| **Dual-NVMe `io_uring` `O_DIRECT` READ** | 4 Shards, `QD=32` + CRC | **7.08 GB/s** | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
+| **Dual-NVMe `io_uring` `O_DIRECT` WRITE** | 4 Shards, `QD=32` | **6.35 GB/s** | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
+| **Concurrent Torn-Read & Bit-Flip Chaos** | 400 overwrite rounds, **19,011 reads** | **0 torn reads**, **100% 1-bit reject** | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
 
-See [ARCHITECTURE.md](./ARCHITECTURE.md) for full architecture diagrams, 3FS comparison, and proof of tear-free one-sided reads.
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for full architecture diagrams, 3FS comparison, and the proof of tear-free one-sided reads.
 
-## Quickstart
+## Prerequisites
+
+- **OS**: Linux `x86_64` (kernel >= 5.1 for raw `io_uring`; uses `SYS_io_uring_setup/enter` directly with no `liburing-dev` needed)
+- **Toolchain**: Rust stable (`cargo`) + C++17 compiler (`g++` or `clang++`)
+- **CPU**: SSE4.2 (`crc32q`) recommended; AVX-512 auto-enabled via `-march=native` when supported
+- **Optional**: `libibverbs.so.1` (dynamically probed via `dlopen` for real RDMA HCA MR registration)
+
+## Quickstart & How to Reproduce
 
 ```bash
+git clone https://github.com/cklxx/directkv.git
+cd directkv
+
+# 1. Run full workspace unit & integration tests
 cargo test --release --workspace
+
+# 2. Build all binaries (node server + benchmark suites)
 cargo build --release --bins
+
+# 3. Run the end-to-end correctness, chaos (torn-read / failover), and throughput benchmark
+#    Optional: point DIRECTKV_NVME_DIR0 / DIRECTKV_NVME_DIR1 at NVMe mount points (defaults to /tmp)
 ./target/release/directkv-bench
+
+# 4. (High-RAM / Multi-NUMA Linux boxes) Run the 8 GiB cold-DDR L3-busting + 4 KiB IOPS benchmark
+./target/release/directkv-cfs-bench
 ```
+
+### Run a Standalone 3-Node Masterless Cluster Locally
+
+```bash
+./target/release/directkv-node --id 1 --ctrl 127.0.0.1:17001 --data 127.0.0.1:18001 --slots 1024 --block-bytes 262144 --numa 0 --nvme-dir /tmp/dkv-n1 &
+./target/release/directkv-node --id 2 --ctrl 127.0.0.1:17002 --data 127.0.0.1:18002 --seeds 127.0.0.1:17001 --slots 1024 --block-bytes 262144 --numa 0 --nvme-dir /tmp/dkv-n2 &
+./target/release/directkv-node --id 3 --ctrl 127.0.0.1:17003 --data 127.0.0.1:18003 --seeds 127.0.0.1:17001 --slots 1024 --block-bytes 262144 --numa 0 &
+```
+
+## Workspace Layout
+
+```text
+crates/
+├── directkv-sys/      # C++17 FFI: AVX-512 fused memcpy+CRC32C, GF(2) CRC bridge, raw io_uring, NUMA/SHM, dlopen libibverbs
+├── directkv-core/     # BlockKey, PrefixHasher, ConsistentHashRing, lock-free SlabArena (Bookend Seqlock + 8-way DirBucket)
+├── directkv-cluster/  # Masterless UDP SWIM Gossip + Epoch membership convergence
+├── directkv-storage/  # L1 DDR <-> L2 NVMe io_uring tiering with zero-gap in_flight_spills
+├── directkv-node/     # Standalone storage node binary (TCP Put/Promote/PrefixResolve + SHM/RDMA arena)
+└── directkv-client/   # Zero-lock TLS RoutingSnapshot SDK + directkv-bench & directkv-cfs-bench
+```
+
+## License
+
+[MIT](./LICENSE)

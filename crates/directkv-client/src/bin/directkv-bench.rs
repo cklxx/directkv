@@ -739,13 +739,17 @@ fn bench_4node_rdma_and_tcp_cluster() {
 }
 
 fn bench_nvme_io_uring_dual_disk() {
-    println!("--- [5/5] Raw Linux io_uring + O_DIRECT Dual-NVMe (/data00 + /data01) Cold-Tier Benchmark ---");
+    let dir0 = pick_nvme_dir("DIRECTKV_NVME_DIR0", "/data00");
+    let dir1 = pick_nvme_dir("DIRECTKV_NVME_DIR1", "/data01");
+    println!(
+        "--- [5/5] Raw Linux io_uring + O_DIRECT Dual-NVMe ({} + {}) Cold-Tier Benchmark ---",
+        dir0.display(),
+        dir1.display()
+    );
     let pid = std::process::id();
     let block_size = 262_144usize; // 256 KiB
     let blocks_per_shard = 512usize; // 4 shards (2 per NVMe) x 512 x 256 KiB = 512 MiB total!
 
-    let dir0 = pick_nvme_dir("DIRECTKV_NVME_DIR0", "/data00");
-    let dir1 = pick_nvme_dir("DIRECTKV_NVME_DIR1", "/data01");
     let paths = [
         dir0.join(format!("dkv_bench_nvme0a_{}.slab", pid)),
         dir0.join(format!("dkv_bench_nvme0b_{}.slab", pid)),
@@ -826,7 +830,9 @@ fn bench_nvme_io_uring_dual_disk() {
     let dt_r = t_r.elapsed().as_secs_f64();
 
     println!(
-        "  Dual-NVMe (/data00 + /data01, O_DIRECT={}, QD=32, 256 KiB + CRC32C):",
+        "  Dual-NVMe ({} + {}, O_DIRECT={}, QD=32, 256 KiB + CRC32C):",
+        dir0.display(),
+        dir1.display(),
         tiers[0].stats().is_direct
     );
     println!(

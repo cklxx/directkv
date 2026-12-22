@@ -668,7 +668,9 @@ fn bench_dual_nvme_8shard_2gib() {
     let dt_r = t_r.elapsed().as_secs_f64();
 
     println!(
-        "  2x Solidigm D7-P5520 (8 io_uring rings, O_DIRECT={}, QD=32, 2.0 GiB, 256 KiB + CRC32C):",
+        "  Dual-NVMe ({} + {}, 8 io_uring rings, O_DIRECT={}, QD=32, 2.0 GiB, 256 KiB + CRC32C):",
+        dir0.display(),
+        dir1.display(),
         tiers[0].stats().is_direct
     );
     println!(
