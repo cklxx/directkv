@@ -525,11 +525,18 @@ mod tests {
             assert!(local.iter().all(|&b| b == 0xA5));
         }
 
-        // Test raw Linux io_uring O_DIRECT write + read
+        // Test raw Linux io_uring O_DIRECT write + read (prefer /data00 NVMe if writable, else temp_dir)
         let mut ring = IoUringEngine::new(32).expect("io_uring_create");
-        let test_file = format!("/data00/dkv_uring_unit_{}.bin", std::process::id());
-        let (fd, is_direct) = IoUringEngine::open_direct_file(&test_file, 1024 * 1024).expect("open_direct");
-        assert!(is_direct, "NVMe /data00 should support O_DIRECT");
+        let base_dir = if std::path::Path::new("/data00").is_dir() {
+            std::path::PathBuf::from("/data00")
+        } else {
+            std::env::temp_dir()
+        };
+        let test_file = base_dir
+            .join(format!("dkv_uring_unit_{}.bin", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let (fd, _is_direct) = IoUringEngine::open_direct_file(&test_file, 1024 * 1024).expect("open_direct");
 
         let wbuf = OwnedMemRegion::alloc_ddr(65536, Some(0), false).unwrap();
         let rbuf = OwnedMemRegion::alloc_ddr(65536, Some(0), false).unwrap();

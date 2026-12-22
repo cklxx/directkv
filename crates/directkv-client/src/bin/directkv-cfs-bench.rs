@@ -571,12 +571,30 @@ fn bench_dual_nvme_8shard_2gib() {
     let total_shards = shards_per_disk * 2;
     let blocks_per_shard = 1024usize; // 8 shards x 1024 x 256 KiB = 2.0 GiB total!
 
+    let dir0 = std::env::var("DIRECTKV_NVME_DIR0")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| {
+            let p = PathBuf::from("/data00");
+            if p.is_dir() { p } else { std::env::temp_dir() }
+        });
+    let dir1 = std::env::var("DIRECTKV_NVME_DIR1")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| {
+            let p = PathBuf::from("/data01");
+            if p.is_dir() { p } else { std::env::temp_dir() }
+        });
     let mut paths = Vec::with_capacity(total_shards);
     for i in 0..shards_per_disk {
-        paths.push(PathBuf::from(format!("/data00/dkv_cfs_nvme0_{}_{}.slab", pid, i)));
+        paths.push(dir0.join(format!("dkv_cfs_nvme0_{}_{}.slab", pid, i)));
     }
     for i in 0..shards_per_disk {
-        paths.push(PathBuf::from(format!("/data01/dkv_cfs_nvme1_{}_{}.slab", pid, i)));
+        paths.push(dir1.join(format!("dkv_cfs_nvme1_{}_{}.slab", pid, i)));
     }
 
     let tiers: Vec<Arc<NvmeTier>> = paths

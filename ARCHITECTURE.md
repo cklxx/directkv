@@ -128,18 +128,19 @@ flowchart LR
 ## 5. 快速构建与本地多节点运行
 
 ```bash
-cd /home/tiger/projects/directkv
-export CARGO_TARGET_DIR=/data00/directkv-target
+git clone https://github.com/cklxx/directkv.git
+cd directkv
 
 # 1. 运行全仓单元测试与编译
 cargo test --release --workspace
 cargo build --release --bins
 
-# 2. 运行完整验证 + 性能压测套件
-/data00/directkv-target/release/directkv-bench
+# 2. 运行完整验证 + 性能压测套件（可选指定 NVMe 目录 DIRECTKV_NVME_DIR0 / DIRECTKV_NVME_DIR1）
+./target/release/directkv-bench
+./target/release/directkv-cfs-bench
 
 # 3. 手动启动独立多进程无主集群（3 个节点）
-/data00/directkv-target/release/directkv-node --id 1 --ctrl 127.0.0.1:17001 --data 127.0.0.1:18001 --slots 1024 --block-bytes 262144 --numa 0 --nvme-dir /data00/dkv-n1 &
-/data00/directkv-target/release/directkv-node --id 2 --ctrl 127.0.0.1:17002 --data 127.0.0.1:18002 --seeds 127.0.0.1:17001 --slots 1024 --block-bytes 262144 --numa 1 --nvme-dir /data01/dkv-n2 &
-/data00/directkv-target/release/directkv-node --id 3 --ctrl 127.0.0.1:17003 --data 127.0.0.1:18003 --seeds 127.0.0.1:17001 --slots 1024 --block-bytes 262144 --numa 0 &
+./target/release/directkv-node --id 1 --ctrl 127.0.0.1:17001 --data 127.0.0.1:18001 --slots 1024 --block-bytes 262144 --numa 0 --nvme-dir /tmp/dkv-n1 &
+./target/release/directkv-node --id 2 --ctrl 127.0.0.1:17002 --data 127.0.0.1:18002 --seeds 127.0.0.1:17001 --slots 1024 --block-bytes 262144 --numa 1 --nvme-dir /tmp/dkv-n2 &
+./target/release/directkv-node --id 3 --ctrl 127.0.0.1:17003 --data 127.0.0.1:18003 --seeds 127.0.0.1:17001 --slots 1024 --block-bytes 262144 --numa 0 &
 ```
