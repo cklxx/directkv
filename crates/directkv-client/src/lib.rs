@@ -95,8 +95,53 @@ pub struct ClientMetrics {
 
 const HINT_SHARDS: usize = 64;
 
+/// Immutable lock-free routing snapshot shared across all client threads via epoch caching.
+/// Eliminates shared `RwLock` cacheline bouncing across 96–192 cores on the hot data path!
+struct RoutingSnapshot {
+    ring: ConsistentHashRing,
+    /// Fast direct lookup for `node_id < 256` (zero hashing, zero lock).
+    rdma_fast: Vec<Option<Arc<directkv_core::RemoteSlabReader>>>,
+    rdma_overflow: HashMap<u32, Arc<directkv_core::RemoteSlabReader>>,
+}
+
+impl RoutingSnapshot {
+    fn from_ring(ring: ConsistentHashRing, rdma: &ShmRdmaFabric) -> Self {
+        let mut rdma_fast = vec![None; 256];
+        let mut rdma_overflow = HashMap::new();
+        for (&id, desc) in &ring.nodes {
+            if desc.status == NodeStatus::Alive {
+                if let Some(r) = rdma.get_attached(id) {
+                    if (id as usize) < rdma_fast.len() {
+                        rdma_fast[id as usize] = Some(r);
+                    } else {
+                        rdma_overflow.insert(id, r);
+                    }
+                }
+            }
+        }
+        Self {
+            ring,
+            rdma_fast,
+            rdma_overflow,
+        }
+    }
+
+    #[inline]
+    fn get_rdma(&self, node_id: u32) -> Option<&directkv_core::RemoteSlabReader> {
+        let idx = node_id as usize;
+        if idx < self.rdma_fast.len() {
+            self.rdma_fast[idx].as_deref()
+        } else {
+            self.rdma_overflow.get(&node_id).map(|a| a.as_ref())
+        }
+    }
+}
+
 pub struct DirectKvClient {
     pub config: ClientConfig,
+    client_id: u64,
+    topo_epoch: Arc<AtomicU64>,
+    snapshot: Arc<RwLock<Arc<RoutingSnapshot>>>,
     ring: Arc<RwLock<ConsistentHashRing>>,
     rdma: Arc<ShmRdmaFabric>,
     tcp: Arc<TcpPool>,
@@ -109,15 +154,28 @@ pub struct DirectKvClient {
     pub metrics: ClientMetrics,
 }
 
+static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
     static TL_RR: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TL_SNAP: std::cell::RefCell<Option<(u64, u64, Arc<RoutingSnapshot>)>> = const { std::cell::RefCell::new(None) };
+    static TL_NUMA: std::cell::Cell<i32> = const { std::cell::Cell::new(-1) };
+}
+
+/// Set calling thread's NUMA node hint so multi-replica reads prefer NUMA-local DDR slabs.
+pub fn set_thread_numa_hint(numa_node: i32) {
+    TL_NUMA.with(|c| c.set(numa_node));
 }
 
 impl DirectKvClient {
     pub fn connect(config: ClientConfig) -> io::Result<Self> {
+        let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
         let ring = Arc::new(RwLock::new(ConsistentHashRing::new(128)));
         let rdma = Arc::new(ShmRdmaFabric::new());
         let tcp = Arc::new(TcpPool::new(64));
+        let topo_epoch = Arc::new(AtomicU64::new(0));
+        let init_snap = Arc::new(RoutingSnapshot::from_ring(ConsistentHashRing::new(128), &rdma));
+        let snapshot = Arc::new(RwLock::new(init_snap));
         let l0 = if config.l0_cache_bytes > 0 {
             Some(L0ClientCache::new(config.l0_cache_bytes))
         } else {
@@ -125,12 +183,14 @@ impl DirectKvClient {
         };
 
         // Initial masterless bootstrap from ANY reachable seed node
-        refresh_topology_once(&config.seeds, &ring, &rdma)?;
+        refresh_topology_once(&config.seeds, &ring, &rdma, &topo_epoch, &snapshot)?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let seeds_bg = config.seeds.clone();
         let ring_bg = ring.clone();
         let rdma_bg = rdma.clone();
+        let epoch_bg = topo_epoch.clone();
+        let snap_bg = snapshot.clone();
         let stop_bg = shutdown.clone();
         let interval = config.topology_refresh_interval;
 
@@ -142,7 +202,7 @@ impl DirectKvClient {
                     if stop_bg.load(Ordering::Relaxed) {
                         break;
                     }
-                    let _ = refresh_topology_once(&seeds_bg, &ring_bg, &rdma_bg);
+                    let _ = refresh_topology_once(&seeds_bg, &ring_bg, &rdma_bg, &epoch_bg, &snap_bg);
                 }
             })?;
 
@@ -153,6 +213,9 @@ impl DirectKvClient {
 
         Ok(Self {
             config,
+            client_id,
+            topo_epoch,
+            snapshot,
             ring,
             rdma,
             tcp,
@@ -166,7 +229,25 @@ impl DirectKvClient {
     }
 
     pub fn refresh_topology(&self) -> io::Result<usize> {
-        refresh_topology_once(&self.config.seeds, &self.ring, &self.rdma)
+        refresh_topology_once(&self.config.seeds, &self.ring, &self.rdma, &self.topo_epoch, &self.snapshot)
+    }
+
+    #[inline]
+    fn with_snapshot_fast<R>(&self, f: impl FnOnce(&RoutingSnapshot) -> R) -> R {
+        let cur_epoch = self.topo_epoch.load(Ordering::Acquire);
+        TL_SNAP.with(|cell| {
+            let needs_refresh = {
+                let b = cell.borrow();
+                !matches!(*b, Some((cid, ep, _)) if cid == self.client_id && ep == cur_epoch)
+            };
+            if needs_refresh {
+                let fresh = self.snapshot.read().clone();
+                *cell.borrow_mut() = Some((self.client_id, cur_epoch, fresh));
+            }
+            let b = cell.borrow();
+            let (_, _, ref snap) = b.as_ref().unwrap();
+            f(snap)
+        })
     }
 
     pub fn alive_nodes(&self) -> usize {
@@ -303,91 +384,128 @@ impl DirectKvClient {
             }
         }
 
-        // Fast read lock on ring to compute preference list with zero heap allocation
-        let (replicas, start_idx, addrs) = {
-            let ring = self.ring.read();
-            let prefs = ring.preference_list(key, self.config.replication_factor);
-            if prefs.is_empty() {
-                return Err(io::Error::new(io::ErrorKind::NotConnected, "no alive nodes"));
+        // Zero-lock, zero-Arc-refcount-bounce RoutingSnapshot borrowed directly from TLS!
+        enum FastResult {
+            Hit(ClientReadResult),
+            NeedTcp {
+                replicas: directkv_core::SmallReplicaList,
+                start_idx: usize,
+                addrs: [Option<SocketAddr>; directkv_core::ring::MAX_REPLICAS],
+            },
+            NoNodes,
+        }
+
+        let fast = self.with_snapshot_fast(|snap| {
+            let replicas = snap.ring.preference_list(key, self.config.replication_factor);
+            if replicas.is_empty() {
+                return FastResult::NoNodes;
             }
-            let rr = if self.config.spread_hot_reads && prefs.len > 1 {
+
+            // Prefer NUMA-local replica when caller pinned a NUMA hint, else thread-local anti-skew RR
+            let numa_hint = TL_NUMA.with(|c| c.get());
+            let start_idx = if numa_hint >= 0 && replicas.len > 1 {
+                let mut local_idx = None;
+                let offset = TL_RR.with(|cell| {
+                    let v = cell.get();
+                    cell.set(v.wrapping_add(1));
+                    v as usize
+                });
+                for k in 0..replicas.len {
+                    let idx = (offset + k) % replicas.len;
+                    if let Some(desc) = snap.ring.get_node(replicas.ids[idx]) {
+                        if desc.numa_node == numa_hint {
+                            local_idx = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                local_idx.unwrap_or(offset % replicas.len)
+            } else if self.config.spread_hot_reads && replicas.len > 1 {
                 let c = TL_RR.with(|cell| {
                     let v = cell.get();
                     cell.set(v.wrapping_add(1));
                     v
                 });
-                (c as usize) % prefs.len
+                (c as usize) % replicas.len
             } else {
                 0
             };
-            let mut addrs = [None; directkv_core::ring::MAX_REPLICAS];
-            for i in 0..prefs.len {
-                addrs[i] = ring.get_node(prefs.ids[i]).map(|d| d.data_addr);
-            }
-            (prefs, rr, addrs)
-        };
 
-        // 2. Path A: Try 1-Hop One-Sided RDMA Direct Read across replica preference order!
-        if self.config.transport_mode == TransportMode::RdmaDirectFirst {
-            for attempt in 0..replicas.len {
-                let idx = (start_idx + attempt) % replicas.len;
-                let node_id = replicas.ids[idx];
-                if let Some(reader) = self.rdma.get_attached(node_id) {
-                    let hint = self.get_hint(key, node_id);
-                    match reader.read_1hop(key, hint, out_buf) {
-                        SlabReadOutcome::HitPrimaryDirect {
-                            slot_idx,
-                            len,
-                            crc32c,
-                            hlc_ts,
-                            ..
-                        } => {
-                            if attempt > 0 {
-                                self.metrics.replica_failovers.fetch_add(1, Ordering::Relaxed);
-                            }
-                            if hint != Some(slot_idx) {
-                                self.put_hint(key, node_id, slot_idx);
-                            }
-                            if let Some(l0) = &self.l0 {
-                                l0.put(key, out_buf.clone(), crc32c);
-                            }
-                            return Ok(Some(ClientReadResult {
+            // 2. Path A: True 1-Hop One-Sided RDMA Direct Read (0 locks, 0 atomic RMW, 0 server CPU!)
+            if self.config.transport_mode == TransportMode::RdmaDirectFirst {
+                for attempt in 0..replicas.len {
+                    let idx = (start_idx + attempt) % replicas.len;
+                    let node_id = replicas.ids[idx];
+                    if let Some(reader) = snap.get_rdma(node_id) {
+                        match reader.read_1hop(key, None, out_buf) {
+                            SlabReadOutcome::HitPrimaryDirect {
                                 len,
                                 crc32c,
                                 hlc_ts,
-                                served_by_node: node_id,
-                                path: ReadPath::OneHopRdmaPrimaryDirect,
-                            }));
-                        }
-                        SlabReadOutcome::HitAssociativeDir {
-                            slot_idx,
-                            len,
-                            crc32c,
-                            hlc_ts,
-                            ..
-                        } => {
-                            if attempt > 0 {
-                                self.metrics.replica_failovers.fetch_add(1, Ordering::Relaxed);
+                                ..
+                            } => {
+                                if attempt > 0 {
+                                    self.metrics.replica_failovers.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if let Some(l0) = &self.l0 {
+                                    l0.put(key, out_buf.clone(), crc32c);
+                                }
+                                return FastResult::Hit(ClientReadResult {
+                                    len,
+                                    crc32c,
+                                    hlc_ts,
+                                    served_by_node: node_id,
+                                    path: ReadPath::OneHopRdmaPrimaryDirect,
+                                });
                             }
-                            if hint != Some(slot_idx) {
-                                self.put_hint(key, node_id, slot_idx);
-                            }
-                            if let Some(l0) = &self.l0 {
-                                l0.put(key, out_buf.clone(), crc32c);
-                            }
-                            return Ok(Some(ClientReadResult {
+                            SlabReadOutcome::HitAssociativeDir {
                                 len,
                                 crc32c,
                                 hlc_ts,
-                                served_by_node: node_id,
-                                path: ReadPath::OneHopRdmaAssocDir,
-                            }));
+                                ..
+                            } => {
+                                if attempt > 0 {
+                                    self.metrics.replica_failovers.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if let Some(l0) = &self.l0 {
+                                    l0.put(key, out_buf.clone(), crc32c);
+                                }
+                                return FastResult::Hit(ClientReadResult {
+                                    len,
+                                    crc32c,
+                                    hlc_ts,
+                                    served_by_node: node_id,
+                                    path: ReadPath::OneHopRdmaAssocDir,
+                                });
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             }
-        }
+
+            let mut addrs = [None; directkv_core::ring::MAX_REPLICAS];
+            for i in 0..replicas.len {
+                addrs[i] = snap.ring.get_node(replicas.ids[i]).map(|d| d.data_addr);
+            }
+            FastResult::NeedTcp {
+                replicas,
+                start_idx,
+                addrs,
+            }
+        });
+
+        let (replicas, start_idx, addrs) = match fast {
+            FastResult::Hit(r) => return Ok(Some(r)),
+            FastResult::NoNodes => {
+                return Err(io::Error::new(io::ErrorKind::NotConnected, "no alive nodes"))
+            }
+            FastResult::NeedTcp {
+                replicas,
+                start_idx,
+                addrs,
+            } => (replicas, start_idx, addrs),
+        };
 
         // 3. Path B & C: 1-Hop Direct TCP Data Plane Read (also promotes from L2 NVMe `io_uring`!)
         //    with automatic failover across surviving replicas!
@@ -635,6 +753,8 @@ fn refresh_topology_once(
     seeds: &[SocketAddr],
     ring_lock: &RwLock<ConsistentHashRing>,
     rdma: &ShmRdmaFabric,
+    topo_epoch: &AtomicU64,
+    snapshot_lock: &RwLock<Arc<RoutingSnapshot>>,
 ) -> io::Result<usize> {
     let sock = UdpSocket::bind("127.0.0.1:0")?;
     sock.set_read_timeout(Some(Duration::from_millis(150)))?;
@@ -672,7 +792,11 @@ fn refresh_topology_once(
                         rdma.detach(m.node_id);
                     }
                 }
+                let next_ep = topo_epoch.load(Ordering::Relaxed).wrapping_add(1).max(1);
+                let new_snap = Arc::new(RoutingSnapshot::from_ring(new_ring.clone(), rdma));
                 *ring_lock.write() = new_ring;
+                *snapshot_lock.write() = new_snap;
+                topo_epoch.store(next_ep, Ordering::Release);
                 return Ok(alive);
             }
         }
