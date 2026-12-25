@@ -66,6 +66,7 @@ fn spilled_l2_blocks_survive_engine_restart() {
         },
         nvme: Some(NvmeConfig {
             path: slab_path.clone(),
+            extra_dirs: Vec::new(),
             num_slots: 512,
             max_payload_len: maxlen,
             queue_depth: 64,

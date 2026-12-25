@@ -14,7 +14,8 @@ use directkv_core::slab::EvictedBlock;
 use directkv_core::{BlockKey, SlabArena, SlabConfig, SlabPutResult, SlabReadOutcome, SlabStatsSnapshot};
 use parking_lot::{Condvar, Mutex, RwLock};
 
-use crate::nvme_tier::{NvmeBatchItem, NvmeConfig, NvmeStats, NvmeTier};
+use crate::nvme_tier::{NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeStats, NvmeTier};
+use crate::striped::NvmeStripedTier;
 
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
@@ -50,7 +51,7 @@ struct SpillQueue {
 
 pub struct StorageEngine {
     pub slab: Arc<SlabArena>,
-    pub nvme: Option<Arc<NvmeTier>>,
+    pub nvme: Option<Arc<dyn NvmeBackend>>,
     spill_q: Arc<SpillQueue>,
     /// Guarantees ZERO visibility gap between L1 DDR eviction and L2 NVMe `io_uring` commit!
     in_flight_spills: Arc<RwLock<HashMap<BlockKey, EvictedBlock>>>,
@@ -65,8 +66,11 @@ pub struct StorageEngine {
 impl StorageEngine {
     pub fn open(config: StorageConfig) -> io::Result<Self> {
         let slab = Arc::new(SlabArena::create(config.slab)?);
-        let nvme = match config.nvme {
-            Some(ncfg) => Some(Arc::new(NvmeTier::open(ncfg)?)),
+        let nvme: Option<Arc<dyn NvmeBackend>> = match config.nvme {
+            Some(ncfg) if ncfg.extra_dirs.is_empty() => {
+                Some(Arc::new(NvmeTier::open(ncfg)?) as Arc<dyn NvmeBackend>)
+            }
+            Some(ncfg) => Some(Arc::new(NvmeStripedTier::open(ncfg)?) as Arc<dyn NvmeBackend>),
             None => None,
         };
         let spill_q = Arc::new(SpillQueue {

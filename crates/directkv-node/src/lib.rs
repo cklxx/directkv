@@ -29,7 +29,8 @@ pub struct NodeConfig {
     pub try_mlock: bool,
     pub enable_shm_rdma: bool,
     pub shm_prefix: String,
-    pub nvme_dir: Option<PathBuf>,
+    /// One or more NVMe directories; the engine strips blocks across them.
+    pub nvme_dirs: Vec<PathBuf>,
     pub nvme_slots: usize,
     pub remove_nvme_on_drop: bool,
 }
@@ -48,7 +49,7 @@ impl NodeConfig {
             try_mlock: true,
             enable_shm_rdma: true,
             shm_prefix: format!("dkv_p{}", std::process::id()),
-            nvme_dir: None,
+            nvme_dirs: Vec::new(),
             nvme_slots: num_slots * 2,
             remove_nvme_on_drop: true,
         }
@@ -72,15 +73,22 @@ impl DirectKvNode {
             None
         };
 
-        let nvme = cfg.nvme_dir.map(|dir| NvmeConfig {
-            path: dir.join(format!("directkv_node_{}.slab", cfg.node_id)),
-            num_slots: cfg.nvme_slots,
-            max_payload_len: cfg.max_payload_len,
-            queue_depth: 64,
-            numa_node: cfg.numa_node,
-            remove_on_drop: cfg.remove_nvme_on_drop,
-            snapshot_every: 2048,
-        });
+        let nvme = if cfg.nvme_dirs.is_empty() {
+            None
+        } else {
+            let mut dirs = cfg.nvme_dirs.clone();
+            let primary = dirs.remove(0);
+            Some(NvmeConfig {
+                path: primary.join(format!("directkv_node_{}.slab", cfg.node_id)),
+                extra_dirs: dirs,
+                num_slots: cfg.nvme_slots,
+                max_payload_len: cfg.max_payload_len,
+                queue_depth: 64,
+                numa_node: cfg.numa_node,
+                remove_on_drop: cfg.remove_nvme_on_drop,
+                snapshot_every: 2048,
+            })
+        };
 
         let storage = Arc::new(StorageEngine::open(StorageConfig {
             slab: SlabConfig {

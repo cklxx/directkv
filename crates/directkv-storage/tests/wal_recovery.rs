@@ -60,6 +60,7 @@ fn unique_dir(tag: &str) -> (PathBuf, TempDir) {
 fn config(dir: &Path, name: &str, slots: usize, max_payload: usize, remove: bool) -> NvmeConfig {
     NvmeConfig {
         path: dir.join(name),
+        extra_dirs: Vec::new(),
         num_slots: slots,
         max_payload_len: max_payload,
         queue_depth: 64,

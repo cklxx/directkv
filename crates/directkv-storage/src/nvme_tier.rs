@@ -23,7 +23,11 @@ pub const PAYLOAD_OFFSET: usize = DISK_HEADER_OFFSET;
 
 #[derive(Debug, Clone)]
 pub struct NvmeConfig {
+    /// Primary slab file (first NVMe dir).
     pub path: PathBuf,
+    /// Additional NVMe directories; each gets a slab with the same file name.
+    /// Used by [`crate::striped::NvmeStripedTier`] to stripe one node over disks.
+    pub extra_dirs: Vec<PathBuf>,
     pub num_slots: usize,
     pub max_payload_len: usize,
     pub queue_depth: u32,
@@ -31,6 +35,34 @@ pub struct NvmeConfig {
     pub remove_on_drop: bool,
     /// Append-only index records per full-index snapshot; 0 uses the default (2048).
     pub snapshot_every: u64,
+}
+
+/// Common storage surface used by [`crate::engine::StorageEngine`], implemented
+/// by both a single [`NvmeTier`] and a multi-disk [`crate::striped::NvmeStripedTier`].
+pub trait NvmeBackend: Send + Sync {
+    fn write_batch(&self, items: &[NvmeBatchItem<'_>]) -> io::Result<usize>;
+    fn read_one(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<Option<(u32, u64)>>;
+    fn delete(&self, key: BlockKey) -> bool;
+    fn stats(&self) -> NvmeStats;
+    fn contains(&self, key: BlockKey) -> bool;
+}
+
+impl NvmeBackend for NvmeTier {
+    fn write_batch(&self, items: &[NvmeBatchItem<'_>]) -> io::Result<usize> {
+        NvmeTier::write_batch(self, items)
+    }
+    fn read_one(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<Option<(u32, u64)>> {
+        NvmeTier::read_one(self, key, out_buf)
+    }
+    fn delete(&self, key: BlockKey) -> bool {
+        NvmeTier::delete(self, key)
+    }
+    fn stats(&self) -> NvmeStats {
+        NvmeTier::stats(self)
+    }
+    fn contains(&self, key: BlockKey) -> bool {
+        NvmeTier::contains(self, key)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

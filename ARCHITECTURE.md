@@ -91,6 +91,7 @@ flowchart LR
 - **崩溃安全的 L2 索引（重启不丢缓存）**：L2 的 `BlockKey → (disk_slot, payload_len)` 索引除内存外，以**追加式索引日志** `<slab>.idx.log` 持久化在 NVMe slab 旁。每条记录 44 字节（magic/单调 `seq`/key/slot/len/flags），CRC32C 覆盖前 40 字节（复用硬件 CRC 路径），并在数据 `io_uring` 写完成后 `write_all + fsync` 才发布内存索引；显式删除追加 tombstone。每累积 2048 条记录（`NvmeConfig.snapshot_every` 可调）将全量索引写入 `<slab>.idx.snap`（临时文件 fsync + 原子 rename + 父目录 fsync）后截断日志。
 - **启动回放与撕裂尾安全**：打开时先校验并加载快照，再顺序回放 `seq > snapshot.last_seq` 的日志记录；遇到截断的半条/CRC 错误记录即判定为崩溃撕裂尾，截断至最后一条完整记录。槽位复用时回放同样执行“旧 key 索引摘除 + 新 key 占位”，因此重启后索引与 slab 内容一致。
 - **恢复后绝不返回 CRC 失配块**：`read_one`/批量读在 `memcpy_crc32c` 搬运时重新校验载荷 CRC32C 与页头 `payload_crc32c/bridge_whole_crc`，失配即报错（单读）或返回 `None`（批量读），不会把损坏载荷上送；索引只引用已完成写的槽位，撕裂的孤儿槽位不会被索引。
+- **单机多 NVMe 条带化**：`--nvme-dir` 可重复传入或用逗号分隔多个目录；`NvmeStripedTier` 为每个目录持有独立 `NvmeTier`（独立 slab 文件、独立 `io_uring` ring 与 DMA 池）。块按内容键的确定性哈希 `BlockKey::ring_token() % N` 选择磁盘，重启且磁盘集合不变时落盘位置稳定；批量写/读按磁盘分组后用 scoped 线程并发提交到各盘队列，`directkv-cfs-bench` 分别输出每盘与聚合吞吐。`NvmeBackend` trait 让 `StorageEngine` 对单盘/条带后端透明。
 
 ---
 
@@ -107,6 +108,7 @@ flowchart LR
 | **节点 SIGKILL→重启 L2 索引恢复** | 120×64KiB 写入（64 L1 槽），56 块下刷；`kill -9` 后同目录重启，**56/56 块字节级一致恢复**，仍在易失 L1 的 64 块按设计丢失 |
 | **L2 索引日志回放耗时** | 1k/4k/16k 块（64MiB/256MiB/1GiB）冷打开 **2.1/2.1/3.7 ms**；全量载荷 CRC 校验读 112/485/835 ms |
 | **撕裂尾 / CRC 损坏恢复** | 半条与坏 CRC 记录均被截断；载荷篡改后单读报错、批量读返回 `None`，0 块损坏数据上送 |
+| **单机多 NVMe 条带化** | 4 节点各挂 2 盘，182 下刷 / 77 晋升全部 CRC 一致；8192×256KiB 落点 4175:4017（1.04×），聚合 3.46–3.51 W / 6.11–6.25 R GB/s |
 | **主节点强杀故障转移 + Read-Repair** | 强杀主副本 Node 2，SWIM **0.48 s** 检出死亡并无损切换至 Node 3，触发读修复 |
 | **并发读写防撕裂 + CRC 位翻转拦截** | 400 轮高速覆写下并发执行 **19,011 次** 无锁单边读：**0 撕裂读**，注入 1-bit 错误 100% 拒收 |
 | **多进程跨 OS 进程集群端到端验证** | 3 个独立 `directkv-node` OS 进程 259 ms 收敛，客户端跨进程完成 256 KiB 一跳 SHM-RDMA 直读 |
@@ -129,6 +131,7 @@ flowchart LR
 | **Dual-NVMe `io_uring` `O_DIRECT` WRITE（含索引 WAL fsync）** | 4 Shards, QD=32 | **4.8–4.9 GB/s** | ≈18.3–18.7k | — |
 | **Dual-NVMe `io_uring` `O_DIRECT` READ（含索引 WAL）** | 4 Shards, QD=32 + CRC | **6.2–7.3 GB/s** | ≈23.7–27.9k | — |
 | **Dual-NVMe 8-Shard `O_DIRECT`（2 GiB，含 WAL）** | 8 rings, QD=32 | **6.01 GB/s W / 9.64 GB/s R** | 22.9k / 36.8k | — |
+| **单节点双 NVMe 条带化（每盘独立 ring，2 GiB）** | 1 ring/disk, QD=64, 确定性哈希 | **3.46–3.51 W / 6.11–6.25 R GB/s 聚合**（每盘 ≈1.7–1.8 W / 3.0–3.2 R，落点 4175:4017，均衡比 1.04×） | ≈13.2k / 23.3k | — |
 
 ---
 

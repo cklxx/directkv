@@ -16,6 +16,7 @@ Designed from first principles for LLM KV Cache workloads to eliminate the centr
   - NUMA `mbind` + `MADV_HUGEPAGE` + `mlock` + POSIX SHM-RDMA + dynamic `dlopen("libibverbs.so.1")` HCA probe/MR registration
 - **LLM-Native Primitives**: 128-bit content-addressed `BlockKey`, rolling token `PrefixHasher`, 1-RTT batch `PrefixResolve`, anti-skew hot system-prompt replica spreading, and lossless L1 DDR ↔ L2 NVMe tiering with zero-visibility-gap `in_flight_spills`.
 - **Restart-Persistent L2 Index**: the NVMe `BlockKey → slot` index is persisted in a CRC32C-protected append-only log (`<slab>.idx.log`) plus atomically compacted snapshots (`<slab>.idx.snap`), replayed on startup with torn-tail truncation; payload CRCs are re-verified on every recovery read, so a node restart keeps its L2 cache without serving corrupt blocks.
+- **Single-Node Multi-NVMe Striping**: `--nvme-dir` accepts repeated flags or a comma list; one `StorageEngine` deterministically stripes blocks across all NVMe directories with a dedicated `io_uring` queue per disk, and `directkv-cfs-bench` reports per-disk plus aggregate throughput.
 
 ## Measured Performance (256 KiB KV Blocks, Full End-to-End Hardware CRC32C)
 
@@ -35,6 +36,7 @@ Tested on a single Intel Xeon Platinum 8457C host (192C, 2 NUMA, 2 TiB DDR5, Dua
 | **Dual-NVMe 8-Shard `O_DIRECT` (2 GiB)** | 8 rings, `QD=32` + index WAL | **6.01 GB/s W / 9.64 GB/s R** | — | [`directkv-cfs-bench.rs`](crates/directkv-client/src/bin/directkv-cfs-bench.rs) |
 | **L2 Index Replay Recovery** | 1k–16k blocks (64 MiB–1 GiB), cold open | **2.1–3.7 ms** | — | `cargo test bench_recovery_time -- --nocapture` |
 | **Node SIGKILL → Restart L2 Recovery** | 64 KiB blocks, 120 puts, 56 spilled | **56/56 L2 blocks byte-exact** | — | [`engine_restart.rs`](crates/directkv-storage/tests/engine_restart.rs) |
+| **Single-Node 2-NVMe Striping** | 1 ring/disk, `QD=64`, 2 GiB, deterministic hash | **3.5 W / 6.2 R GB/s aggregate** (≈1.7–1.8 W / 3.0–3.2 R per disk, 1.04× balance) | — | [`directkv-cfs-bench.rs`](crates/directkv-client/src/bin/directkv-cfs-bench.rs) |
 | **Concurrent Torn-Read & Bit-Flip Chaos** | 400 overwrite rounds, **19,011 reads** | **0 torn reads**, **100% 1-bit reject** | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for full architecture diagrams, 3FS comparison, and the proof of tear-free one-sided reads.
@@ -109,6 +111,22 @@ recovery timing) run via:
 ```bash
 cargo test --release -p directkv-storage --test wal_recovery --test engine_restart
 ```
+
+### One node using all NVMe disks
+
+`--nvme-dir` is repeatable and also accepts a comma-separated list. Each directory
+gets its own slab file and `io_uring` queue; blocks are placed by a deterministic
+hash of the `BlockKey`:
+
+```bash
+./target/release/directkv-node --id 1 --ctrl 127.0.0.1:17001 --data 127.0.0.1:18001 \
+  --slots 4096 --block-bytes 262144 \
+  --nvme-dir /data00/dkv-n1 --nvme-dir /data01/dkv-n1
+# or: --nvme-dir /data00/dkv-n1,/data01/dkv-n1
+```
+
+`DIRECTKV_NVME_DIR0` / `DIRECTKV_NVME_DIR1` (or `DIRECTKV_NVME_DIRS=a,b`) point the
+benchmarks at the same mounts; the cfs bench prints per-disk and aggregate rates.
 
 ## Workspace Layout
 
