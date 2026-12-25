@@ -79,6 +79,7 @@ impl DirectKvNode {
             queue_depth: 64,
             numa_node: cfg.numa_node,
             remove_on_drop: cfg.remove_nvme_on_drop,
+            snapshot_every: 2048,
         });
 
         let storage = Arc::new(StorageEngine::open(StorageConfig {

@@ -14,7 +14,12 @@ use directkv_core::{BlockKey, CrcBridgeManifest};
 use directkv_sys::{crc32c_hw, memcpy_crc32c_raw, DkvIoCqe, DkvIoReq, IoUringEngine, OwnedMemRegion};
 use parking_lot::{Mutex, RwLock};
 
+use crate::index_log::{self, IndexLog, IndexRecord, SnapshotEntry};
+
 const NVME_SLOT_MAGIC: u32 = 0x4E56_4D45; // "NVME"
+
+/// Payload offset inside each page-aligned slot (header occupies the first 4 KiB).
+pub const PAYLOAD_OFFSET: usize = DISK_HEADER_OFFSET;
 
 #[derive(Debug, Clone)]
 pub struct NvmeConfig {
@@ -24,6 +29,8 @@ pub struct NvmeConfig {
     pub queue_depth: u32,
     pub numa_node: Option<i32>,
     pub remove_on_drop: bool,
+    /// Append-only index records per full-index snapshot; 0 uses the default (2048).
+    pub snapshot_every: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -79,6 +86,7 @@ pub struct NvmeTier {
     worker: Mutex<RingWorker>,
     index: RwLock<HashMap<BlockKey, NvmeIndexEntry>>,
     slot_keys: Mutex<Vec<Option<BlockKey>>>,
+    log: Mutex<IndexLog>,
     next_slot: AtomicU64,
     total_writes: AtomicU64,
     total_reads: AtomicU64,
@@ -88,6 +96,31 @@ pub struct NvmeTier {
 
 unsafe impl Send for NvmeTier {}
 unsafe impl Sync for NvmeTier {}
+
+/// Apply an upsert to the reconstructed index and reverse slot map, evicting
+/// the previous occupant of the reused slot (same logic as live writes).
+fn apply_upsert(
+    index: &mut HashMap<BlockKey, NvmeIndexEntry>,
+    slot_keys: &mut [Option<BlockKey>],
+    key: BlockKey,
+    disk_slot: u32,
+    payload_len: u32,
+) {
+    let slot = disk_slot as usize;
+    if slot >= slot_keys.len() {
+        return;
+    }
+    if let Some(old_key) = slot_keys[slot].replace(key) {
+        if old_key != key {
+            if let Some(existing) = index.get(&old_key) {
+                if existing.disk_slot == disk_slot {
+                    index.remove(&old_key);
+                }
+            }
+        }
+    }
+    index.insert(key, NvmeIndexEntry { disk_slot, payload_len });
+}
 
 impl NvmeTier {
     pub fn open(config: NvmeConfig) -> io::Result<Self> {
@@ -107,8 +140,29 @@ impl NvmeTier {
         let ring = IoUringEngine::new(qd)?;
         let dma_pool = OwnedMemRegion::alloc_ddr(slot_bytes * batch_cap, config.numa_node, false)?;
 
+        // Replay the crash-safe index log + snapshot before serving reads.
+        let (index_log, replayed) = IndexLog::recover(&config.path, config.snapshot_every)?;
+        let mut index = HashMap::with_capacity(replayed.snapshot.len() + replayed.ops.len());
+        let mut slot_keys = vec![None; config.num_slots];
+        for e in &replayed.snapshot {
+            apply_upsert(&mut index, &mut slot_keys, e.key, e.disk_slot, e.payload_len);
+        }
+        for op in &replayed.ops {
+            if op.delete {
+                if let Some(entry) = index.remove(&op.key) {
+                    let s = entry.disk_slot as usize;
+                    if s < slot_keys.len() && slot_keys[s] == Some(op.key) {
+                        slot_keys[s] = None;
+                    }
+                }
+            } else {
+                apply_upsert(&mut index, &mut slot_keys, op.key, op.disk_slot, op.payload_len);
+            }
+        }
+
         Ok(Self {
-            slot_keys: Mutex::new(vec![None; config.num_slots]),
+            log: Mutex::new(index_log),
+            slot_keys: Mutex::new(slot_keys),
             config,
             fd,
             is_direct,
@@ -118,13 +172,23 @@ impl NvmeTier {
                 dma_pool,
                 batch_cap,
             }),
-            index: RwLock::new(HashMap::new()),
+            index: RwLock::new(index),
             next_slot: AtomicU64::new(0),
             total_writes: AtomicU64::new(0),
             total_reads: AtomicU64::new(0),
             total_bytes_written: AtomicU64::new(0),
             total_bytes_read: AtomicU64::new(0),
         })
+    }
+
+    /// On-disk slab path (and its `.idx.log` / `.idx.snap` sidecars).
+    pub fn slab_path(&self) -> &std::path::Path {
+        &self.config.path
+    }
+
+    /// Bytes per slot (4 KiB header + payload rounded to 4 KiB).
+    pub fn slot_bytes(&self) -> usize {
+        self.slot_bytes
     }
 
     pub fn stats(&self) -> NvmeStats {
@@ -207,36 +271,51 @@ impl NvmeTier {
             let mut cqes = vec![DkvIoCqe::default(); reqs.len()];
             let done = guard.ring.submit_and_wait(&reqs, &mut cqes, reqs.len() as u32)?;
             if done < reqs.len() {
-                return Err(io::Error::new(io::ErrorKind::Other, "short io_uring write completion"));
+                return Err(io::Error::other("short io_uring write completion"));
             }
-
-            let mut idx_map = self.index.write();
-            let mut slot_keys = self.slot_keys.lock();
             for cqe in &cqes[..done] {
                 if cqe.res < 0 {
                     return Err(io::Error::from_raw_os_error(-cqe.res));
                 }
-                let i = cqe.user_data as usize;
-                let (disk_slot, key, plen, _crc, _hlc_ts, io_len) = assigned[i];
-                if let Some(old_k) = slot_keys[disk_slot].replace(key) {
-                    if old_k != key {
-                        if let Some(existing) = idx_map.get(&old_k) {
-                            if existing.disk_slot as usize == disk_slot {
-                                idx_map.remove(&old_k);
-                            }
-                        }
-                    }
-                }
-                idx_map.insert(
-                    key,
-                    NvmeIndexEntry {
-                        disk_slot: disk_slot as u32,
-                        payload_len: plen,
-                    },
+            }
+
+            // Data writes are durably complete: persist index records BEFORE
+            // publishing them in memory, so a crash can never expose an
+            // unlogged slot or lose a committed key.
+            let mut records: Vec<IndexRecord> = assigned
+                .iter()
+                .map(|(disk_slot, key, plen, _crc, _hlc_ts, _io_len)| {
+                    IndexRecord::upsert(0, *key, *disk_slot as u32, *plen)
+                })
+                .collect();
+
+            let mut idx_map = self.index.write();
+            let mut log = self.log.lock();
+            log.append_batch(&mut records)?;
+            let mut slot_keys = self.slot_keys.lock();
+            for (i, rec) in records.iter().enumerate() {
+                let io_len = assigned[i].5;
+                apply_upsert(
+                    &mut idx_map,
+                    &mut slot_keys,
+                    rec.key,
+                    rec.disk_slot,
+                    rec.payload_len,
                 );
                 written += 1;
                 self.total_writes.fetch_add(1, Ordering::Relaxed);
                 self.total_bytes_written.fetch_add(io_len as u64, Ordering::Relaxed);
+            }
+            if log.should_compact() {
+                let snap: Vec<SnapshotEntry> = idx_map
+                    .iter()
+                    .map(|(k, e)| SnapshotEntry {
+                        key: *k,
+                        disk_slot: e.disk_slot,
+                        payload_len: e.payload_len,
+                    })
+                    .collect();
+                log.compact(&snap)?;
             }
         }
         Ok(written)
@@ -430,17 +509,38 @@ impl NvmeTier {
         Ok(results)
     }
 
+    /// Persist a deletion tombstone to the index log before removing the key
+    /// from the in-memory maps, so a restart does not resurrect the block.
     pub fn delete(&self, key: BlockKey) -> bool {
-        self.index.write().remove(&key).is_some()
+        let mut idx_map = self.index.write();
+        let entry = match idx_map.get(&key).copied() {
+            Some(e) => e,
+            None => return false,
+        };
+        let mut log = self.log.lock();
+        let mut rec = IndexRecord::delete(0, key);
+        if log.append_batch(std::slice::from_mut(&mut rec)).is_err() {
+            return false;
+        }
+        idx_map.remove(&key);
+        let mut slot_keys = self.slot_keys.lock();
+        let slot = entry.disk_slot as usize;
+        if slot < slot_keys.len() && slot_keys[slot] == Some(key) {
+            slot_keys[slot] = None;
+        }
+        true
     }
 }
 
 impl Drop for NvmeTier {
     fn drop(&mut self) {
+        // Every appended index batch is already fsynced; the log File closes
+        // when the `log` field is dropped after this body.
         if self.fd >= 0 {
             unsafe { libc::close(self.fd) };
         }
         if self.config.remove_on_drop {
+            index_log::remove_sidecars(&self.config.path);
             let _ = std::fs::remove_file(&self.config.path);
         }
     }
