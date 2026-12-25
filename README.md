@@ -15,6 +15,7 @@ Designed from first principles for LLM KV Cache workloads to eliminate the centr
   - Raw Linux `SYS_io_uring_setup/enter` batched `O_DIRECT` NVMe engine (`linux_io_uring.cpp`, zero `liburing-dev` dependency)
   - NUMA `mbind` + `MADV_HUGEPAGE` + `mlock` + POSIX SHM-RDMA + dynamic `dlopen("libibverbs.so.1")` HCA probe/MR registration
 - **LLM-Native Primitives**: 128-bit content-addressed `BlockKey`, rolling token `PrefixHasher`, 1-RTT batch `PrefixResolve`, anti-skew hot system-prompt replica spreading, and lossless L1 DDR ↔ L2 NVMe tiering with zero-visibility-gap `in_flight_spills`.
+- **Restart-Persistent L2 Index**: the NVMe `BlockKey → slot` index is persisted in a CRC32C-protected append-only log (`<slab>.idx.log`) plus atomically compacted snapshots (`<slab>.idx.snap`), replayed on startup with torn-tail truncation; payload CRCs are re-verified on every recovery read, so a node restart keeps its L2 cache without serving corrupt blocks.
 - **Single-Node Multi-NVMe Striping**: `--nvme-dir` accepts repeated flags or a comma list; one `StorageEngine` deterministically stripes blocks across all NVMe directories with a dedicated `io_uring` queue per disk, and `directkv-cfs-bench` reports per-disk plus aggregate throughput.
 
 ## Measured Performance (256 KiB KV Blocks, Full End-to-End Hardware CRC32C)
@@ -30,8 +31,11 @@ Tested on a single Intel Xeon Platinum 8457C host (192C, 2 NUMA, 2 TiB DDR5, Dua
 | **Hot System-Prompt Anti-Skew** | 32 threads → 1 Key (`RF=2`) | **255.80 GB/s** (`50:50` split) | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
 | **4-Node 1-Hop TCP Data GET** | 32 threads (Loopback) | **18.54 GB/s** | `398.7 µs / 591.5 µs` | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
 | **4-Node 1-Hop TCP Data PUT** | 16 threads (`RF=1`) | **10.48 GB/s** | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
-| **Dual-NVMe `io_uring` `O_DIRECT` READ** | 4 Shards, `QD=32` + CRC | **7.08 GB/s** | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
-| **Dual-NVMe `io_uring` `O_DIRECT` WRITE** | 4 Shards, `QD=32` | **6.35 GB/s** | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
+| **Dual-NVMe `io_uring` `O_DIRECT` READ** | 4 Shards, `QD=32` + CRC + index WAL | **6.2–7.3 GB/s** | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
+| **Dual-NVMe `io_uring` `O_DIRECT` WRITE** | 4 Shards, `QD=32` + CRC + index WAL fsync | **4.8–4.9 GB/s** | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
+| **Dual-NVMe 8-Shard `O_DIRECT` (2 GiB)** | 8 rings, `QD=32` + index WAL | **6.01 GB/s W / 9.64 GB/s R** | — | [`directkv-cfs-bench.rs`](crates/directkv-client/src/bin/directkv-cfs-bench.rs) |
+| **L2 Index Replay Recovery** | 1k–16k blocks (64 MiB–1 GiB), cold open | **2.1–3.7 ms** | — | `cargo test bench_recovery_time -- --nocapture` |
+| **Node SIGKILL → Restart L2 Recovery** | 64 KiB blocks, 120 puts, 56 spilled | **56/56 L2 blocks byte-exact** | — | [`engine_restart.rs`](crates/directkv-storage/tests/engine_restart.rs) |
 | **Single-Node 2-NVMe Striping** | 1 ring/disk, `QD=64`, 2 GiB, deterministic hash | **3.5 W / 6.2 R GB/s aggregate** (≈1.7–1.8 W / 3.0–3.2 R per disk, 1.04× balance) | — | [`directkv-cfs-bench.rs`](crates/directkv-client/src/bin/directkv-cfs-bench.rs) |
 | **Concurrent Torn-Read & Bit-Flip Chaos** | 400 overwrite rounds, **19,011 reads** | **0 torn reads**, **100% 1-bit reject** | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
 
@@ -49,7 +53,7 @@ Concrete example — **RTX 3090** (~70 TFLOPS effective FP16 prefill) running **
 |---|---:|---:|---|
 | **RTX 3090 Prefill Recompute** | `~230–350 µs/tok` | `~2.8k – 4.3k tok/s` | Grows linearly with $L$ due to $O(L^2)$ attention |
 | **Single Gen4 NVMe (`3.5 GB/s`)** | `~36.6 µs/tok` | `~27k tok/s` | Plus `~50–150 µs` fixed `io_uring` I/O floor |
-| **Dual Gen4 NVMe (`7.08 GB/s`)** | `~18.1 µs/tok` | `~55k tok/s` | Measured in `directkv-bench` with CRC32C |
+| **Dual Gen4 NVMe (`6.2–7.3 GB/s`)** | `~18–21 µs/tok` | `~48–56k tok/s` | Measured in `directkv-bench` with CRC32C + persistent index WAL |
 | **Host L1 DDR → GPU (PCIe 4.0, `~22 GB/s`)** | `~5.8 µs/tok` | `~170k tok/s` | Primary single-box tier before NVMe spill |
 
 - **Where it actually flips**: Below the GPU's arithmetic-intensity ridge (~150–250 tokens on a 3090, where loading 16 GB FP16 weights at 936 GB/s already costs a ~17 ms floor), recomputing tiny prefixes rides nearly free inside the suffix prefill step. Once shared prefixes pass **~512–1,024 tokens** (even lower for 32B/70B dense models or MLA architectures with tiny KV/token; higher for tiny 1–3B MHA models on slow single NVMe), NVMe/DDR offload wins decisively and the gap widens with context length $L$.
@@ -93,6 +97,19 @@ cargo build --release --bins
 ./target/release/directkv-node --id 1 --ctrl 127.0.0.1:17001 --data 127.0.0.1:18001 --slots 1024 --block-bytes 262144 --numa 0 --nvme-dir /tmp/dkv-n1 &
 ./target/release/directkv-node --id 2 --ctrl 127.0.0.1:17002 --data 127.0.0.1:18002 --seeds 127.0.0.1:17001 --slots 1024 --block-bytes 262144 --numa 0 --nvme-dir /tmp/dkv-n2 &
 ./target/release/directkv-node --id 3 --ctrl 127.0.0.1:17003 --data 127.0.0.1:18003 --seeds 127.0.0.1:17001 --slots 1024 --block-bytes 262144 --numa 0 &
+```
+
+### Restart persistence of the L2 NVMe cache
+
+The node keeps the L2 index next to the slab (`directkv_node_<id>.slab.idx.log`
+and `.idx.snap`). Restarting the same node with the same `--nvme-dir` replays the
+index; blocks spilled to NVMe are served again (and promoted back to L1) without
+re-spill. Blocks still resident only in volatile L1 DDR are not expected to survive.
+Crash tests (kill mid-write, torn log tail, payload CRC corruption, replay and
+recovery timing) run via:
+
+```bash
+cargo test --release -p directkv-storage --test wal_recovery --test engine_restart
 ```
 
 ### One node using all NVMe disks

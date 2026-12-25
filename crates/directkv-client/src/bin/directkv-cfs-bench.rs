@@ -613,6 +613,7 @@ fn bench_dual_nvme_8shard_2gib() {
                     queue_depth: 64,
                     numa_node: Some((i % numa_node_count()) as i32),
                     remove_on_drop: true,
+                    snapshot_every: 2048,
                 })
                 .expect("open nvme shard"),
             )
@@ -744,6 +745,7 @@ fn bench_single_node_striped() {
         queue_depth: 64,
         numa_node: None,
         remove_on_drop: true,
+        snapshot_every: 2048,
     };
     let striped = Arc::new(NvmeStripedTier::open(cfg).expect("open striped tier"));
     let disks = striped.disk_count();

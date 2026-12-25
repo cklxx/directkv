@@ -53,6 +53,7 @@ fn config(d0: &Path, d1: &Path, slots: usize, remove: bool) -> NvmeConfig {
         queue_depth: 64,
         numa_node: None,
         remove_on_drop: remove,
+        snapshot_every: 0,
     }
 }
 
@@ -147,6 +148,7 @@ fn engine_stripes_evicted_blocks_over_both_disks() {
             queue_depth: 64,
             numa_node: None,
             remove_on_drop: true,
+            snapshot_every: 0,
         }),
         spill_batch_size: 16,
     })

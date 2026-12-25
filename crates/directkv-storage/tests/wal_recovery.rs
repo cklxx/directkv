@@ -1,0 +1,396 @@
+//! Crash-recovery tests for the persistent L2 NVMe index log.
+//!
+//! All scratch files live under `/data01/autoprogram/tmp` (or `/data00/...`) on
+//! this host; `std::env::temp_dir()` is only a portable fallback for machines
+//! without those mounts.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use directkv_core::BlockKey;
+use directkv_storage::{
+    encode_record, parse_record, IndexLog, IndexRecord, NvmeBatchItem, NvmeConfig, NvmeTier,
+    SnapshotEntry, INDEX_RECORD_LEN,
+};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn test_root() -> PathBuf {
+    if let Ok(d) = std::env::var("DKV_TEST_TMP") {
+        if !d.is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    for cand in ["/data01/autoprogram/tmp", "/data00/autoprogram/tmp"] {
+        let p = PathBuf::from(cand);
+        if p.parent().map(|x| x.exists()).unwrap_or(false) {
+            let _ = std::fs::create_dir_all(&p);
+            return p;
+        }
+    }
+    std::env::temp_dir()
+}
+
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn unique_dir(tag: &str) -> (PathBuf, TempDir) {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let p = test_root().join(format!(
+        "dkv-wal-{}-{}-{}-{}",
+        std::process::id(),
+        tag,
+        n,
+        nanos
+    ));
+    std::fs::create_dir_all(&p).expect("create temp dir");
+    (p.clone(), TempDir(p))
+}
+
+fn config(dir: &Path, name: &str, slots: usize, max_payload: usize, remove: bool) -> NvmeConfig {
+    NvmeConfig {
+        path: dir.join(name),
+        extra_dirs: Vec::new(),
+        num_slots: slots,
+        max_payload_len: max_payload,
+        queue_depth: 64,
+        numa_node: None,
+        remove_on_drop: remove,
+        snapshot_every: 0,
+    }
+}
+
+fn block_key(i: usize) -> BlockKey {
+    BlockKey::from_bytes(100, format!("wal-recovery-block-{:06}", i).as_bytes())
+}
+
+fn payload_for(i: usize, len: usize) -> Vec<u8> {
+    (0..len).map(|j| ((j.wrapping_mul(13) ^ (i * 29)) & 0xFF) as u8).collect()
+}
+
+fn write_keys(tier: &NvmeTier, keys: &[BlockKey], payload_len: usize, start: usize) {
+    for (ci, chunk) in keys.chunks(16).enumerate() {
+        let base = ci * 16;
+        let items: Vec<(usize, BlockKey, Vec<u8>)> = chunk
+            .iter()
+            .enumerate()
+            .map(|(off, &k)| (base + off, k, payload_for(start + base + off, payload_len)))
+            .collect();
+        let refs: Vec<NvmeBatchItem<'_>> = items
+            .iter()
+            .map(|(gi, k, p)| NvmeBatchItem {
+                key: *k,
+                payload: p,
+                payload_crc32c: 0, // ingress CRC gate skipped; stored CRC is recomputed
+                hlc_ts: (start as u64 + 1) * 1000 + *gi as u64,
+            })
+            .collect();
+        tier.write_batch(&refs).expect("write_batch");
+    }
+}
+
+fn verify_keys(tier: &NvmeTier, keys: &[BlockKey], payload_len: usize, start: usize) {
+    let mut buf = Vec::with_capacity(payload_len);
+    for (i, &k) in keys.iter().enumerate() {
+        let (crc, hlc) = tier
+            .read_one(k, &mut buf)
+            .expect("indexed key must read")
+            .unwrap_or_else(|| panic!("key {:?} missing after replay", k));
+        assert_eq!(buf.len(), payload_len);
+        assert_eq!(buf, payload_for(start + i, payload_len));
+        assert_ne!(crc, 0);
+        assert!(hlc > 0, "hlc_ts must survive in the slot header");
+    }
+}
+
+#[test]
+fn replay_restores_all_keys_and_payloads_after_restart() {
+    let (dir, _guard) = unique_dir("replay");
+    let maxlen = 65_536usize;
+    let n = 48usize;
+    let keys: Vec<BlockKey> = (0..n).map(block_key).collect();
+
+    {
+        let tier = NvmeTier::open(config(&dir, "node.slab", n + 32, maxlen, false)).unwrap();
+        write_keys(&tier, &keys, maxlen, 0);
+    } // drop: closes slab + log; log records were fsynced
+
+    let reopened = NvmeTier::open(config(&dir, "node.slab", n + 32, maxlen, false)).unwrap();
+    assert_eq!(reopened.stats().stored_keys, n);
+    verify_keys(&reopened, &keys, maxlen, 0);
+}
+
+#[test]
+fn torn_log_tail_is_truncated_and_later_keys_are_not_served() {
+    let (dir, _guard) = unique_dir("torn");
+    let maxlen = 65_536usize;
+    let n = 20usize;
+    let keys: Vec<BlockKey> = (0..n).map(block_key).collect();
+    let log_path = dir.join("node.slab.idx.log");
+
+    {
+        let tier = NvmeTier::open(config(&dir, "node.slab", 64, maxlen, false)).unwrap();
+        write_keys(&tier, &keys, maxlen, 0);
+    }
+    let clean_len = std::fs::metadata(&log_path).unwrap().len();
+    assert_eq!(clean_len, (n * 44) as u64);
+
+    // 1) Partial record (crash mid-append): 7 trailing bytes.
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+        f.write_all(&[0x44, 0x4B, 0x56, 0x4C, 0x01, 0x02, 0x03]).unwrap();
+        f.sync_all().unwrap();
+    }
+    let tier = NvmeTier::open(config(&dir, "node.slab", 64, maxlen, false)).unwrap();
+    assert_eq!(tier.stats().stored_keys, n);
+    verify_keys(&tier, &keys, maxlen, 0);
+    assert_eq!(std::fs::metadata(&log_path).unwrap().len(), clean_len);
+
+    // 2) Complete-looking record with a bad CRC: must be treated as torn tail.
+    drop(tier);
+    {
+        use std::io::Write;
+        let mut bad = [0u8; 44];
+        bad[0..4].copy_from_slice(&0x444B_564Cu32.to_le_bytes()); // magic only, CRC wrong
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+        f.write_all(&bad).unwrap();
+        f.sync_all().unwrap();
+    }
+    let tier = NvmeTier::open(config(&dir, "node.slab", 64, maxlen, false)).unwrap();
+    assert_eq!(tier.stats().stored_keys, n);
+    assert!(!tier.contains(BlockKey::new(0xDEAD, 0xBEEF)));
+    assert_eq!(std::fs::metadata(&log_path).unwrap().len(), clean_len);
+}
+
+#[test]
+fn kill_mid_write_orphan_slot_and_restart_remain_consistent() {
+    let (dir, _guard) = unique_dir("kill");
+    let maxlen = 65_536usize;
+    let n = 16usize;
+    let keys: Vec<BlockKey> = (0..n).map(block_key).collect();
+
+    let tier = NvmeTier::open(config(&dir, "node.slab", 128, maxlen, false)).unwrap();
+    write_keys(&tier, &keys, maxlen, 0);
+
+    // Restart: next_slot resets to 0; 8 new keys overwrite slots 0..7,
+    // superseding old keys 0..7 (slot reuse must replay correctly).
+    drop(tier);
+    let tier = NvmeTier::open(config(&dir, "node.slab", 128, maxlen, false)).unwrap();
+    let new_keys: Vec<BlockKey> = (100..108).map(|i| BlockKey::from_bytes(200, format!("new-{}", i).as_bytes())).collect();
+    write_keys(&tier, &new_keys, maxlen, 100);
+
+    // Simulate a kill mid-io_uring write into an unindexed free slot (16):
+    // partial payload bytes with no index record (record is appended only
+    // after IO completion).
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let off = 16 * tier.slot_bytes() + directkv_storage::PAYLOAD_OFFSET;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(tier.slab_path())
+            .unwrap();
+        f.seek(SeekFrom::Start(off as u64)).unwrap();
+        f.write_all(&[0xABu8; 128]).unwrap();
+        f.sync_all().unwrap();
+    }
+    drop(tier);
+
+    let recovered = NvmeTier::open(config(&dir, "node.slab", 128, maxlen, false)).unwrap();
+    // Old keys 0..7 were superseded; keys 8..15 plus new 100..107 survive.
+    assert_eq!(recovered.stats().stored_keys, 16);
+    verify_keys(&recovered, &keys[8..16], maxlen, 8);
+    let mut buf = Vec::new();
+    for (i, k) in new_keys.iter().enumerate() {
+        recovered.read_one(*k, &mut buf).unwrap().expect("new key");
+        assert_eq!(buf, payload_for(100 + i, maxlen));
+    }
+    // Orphan torn slot is not indexed and therefore never served.
+    assert_eq!(recovered.stats().stored_keys, 16);
+}
+
+#[test]
+fn payload_crc_mismatch_after_recovery_is_never_served() {
+    let (dir, _guard) = unique_dir("crc");
+    let maxlen = 65_536usize;
+    let n = 8usize;
+    let keys: Vec<BlockKey> = (0..n).map(block_key).collect();
+
+    {
+        let tier = NvmeTier::open(config(&dir, "node.slab", 64, maxlen, false)).unwrap();
+        write_keys(&tier, &keys, maxlen, 0);
+    }
+
+    // Corrupt one payload byte in slot 3 after clean shutdown.
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let tier = NvmeTier::open(config(&dir, "node.slab", 64, maxlen, false)).unwrap();
+        let slot_bytes = tier.slot_bytes();
+        let path = tier.slab_path().to_path_buf();
+        drop(tier);
+        let off = 3 * slot_bytes + directkv_storage::PAYLOAD_OFFSET + 64;
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.seek(SeekFrom::Start(off as u64)).unwrap();
+        f.write_all(&[0xFF]).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let tier = NvmeTier::open(config(&dir, "node.slab", 64, maxlen, false)).unwrap();
+    assert_eq!(tier.stats().stored_keys, n, "index still lists the slot");
+
+    // Single-read path must reject rather than return corrupt bytes.
+    let mut buf = Vec::new();
+    let err = tier.read_one(keys[3], &mut buf).expect_err("corrupt payload must error");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // Batched path must omit the corrupt block (never return it).
+    let scratch = vec![0u8; maxlen];
+    let locs = tier.read_batch(&[keys[3], keys[4]]).unwrap();
+    assert!(locs[0].is_none());
+    assert!(locs[1].is_some());
+
+    // All other blocks remain readable and CRC-valid.
+    for (i, k) in keys.iter().enumerate() {
+        if i == 3 {
+            continue;
+        }
+        let (crc, _) = tier.read_one(*k, &mut buf).unwrap().expect("good key");
+        assert_eq!(buf, payload_for(i, maxlen));
+        assert_ne!(crc, 0);
+    }
+    let _ = scratch;
+}
+
+#[test]
+fn snapshot_compaction_replays_full_index() {
+    let (dir, _guard) = unique_dir("snap");
+    let maxlen = 65_536usize;
+    let n = 30usize;
+    let keys: Vec<BlockKey> = (0..n).map(block_key).collect();
+
+    let open = || {
+        let mut c = config(&dir, "node.slab", 128, maxlen, false);
+        c.snapshot_every = 8;
+        NvmeTier::open(c).unwrap()
+    };
+    {
+        let tier = open();
+        write_keys(&tier, &keys, maxlen, 0);
+        drop(tier);
+    }
+    let snap = dir.join("node.slab.idx.snap");
+    assert!(snap.is_file(), "compacted snapshot should exist");
+
+    let reopened = open();
+    assert_eq!(reopened.stats().stored_keys, n);
+    verify_keys(&reopened, &keys, maxlen, 0);
+}
+
+/// Recovery-time benchmark for N blocks (prints with `--nocapture`).
+#[test]
+fn bench_recovery_time_for_n_blocks() {
+    let maxlen = 65_536usize;
+    let sizes: Vec<usize> = std::env::var("DKV_RECOVERY_SIZES")
+        .ok()
+        .map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect())
+        .unwrap_or_else(|| vec![256, 1024, 4096]);
+
+    for n in sizes {
+        let (dir, _guard) = unique_dir("bench");
+        let keys: Vec<BlockKey> = (0..n).map(block_key).collect();
+        let t0 = Instant::now();
+        {
+            let tier = NvmeTier::open(config(&dir, "node.slab", n + 64, maxlen, false)).unwrap();
+            write_keys(&tier, &keys, maxlen, 0);
+        }
+        let write_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let tier = NvmeTier::open(config(&dir, "node.slab", n + 64, maxlen, false)).unwrap();
+        let open_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(tier.stats().stored_keys, n);
+
+        // Verify every payload on the recovered index (CRC path included).
+        let mut buf = Vec::with_capacity(maxlen);
+        let tv = Instant::now();
+        for (i, k) in keys.iter().enumerate() {
+            tier.read_one(*k, &mut buf).unwrap().expect("bench key");
+            assert_eq!(buf.len(), maxlen);
+            let _ = i;
+        }
+        let verify_ms = tv.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "RECOVERY_BENCH n={n} blocks={mb:.1} MiB write_ms={write_ms:.1} index_replay_open_ms={open_ms:.2} full_verify_read_ms={verify_ms:.1}",
+            mb = (n as f64 * maxlen as f64) / (1024.0 * 1024.0)
+        );
+    }
+}
+
+#[test]
+fn record_codec_roundtrip_and_crc() {
+    let rec = IndexRecord::upsert(42, BlockKey::new(0x11, 0x22), 7, 1234);
+    let bytes = encode_record(&rec);
+    assert_eq!(bytes.len(), INDEX_RECORD_LEN);
+    let parsed = parse_record(&bytes).expect("valid record");
+    assert_eq!(parsed.seq, 42);
+    assert_eq!(parsed.key, rec.key);
+    assert_eq!(parsed.disk_slot, 7);
+    assert_eq!(parsed.payload_len, 1234);
+    assert!(!parsed.delete);
+
+    let mut bad = bytes;
+    bad[20] ^= 0xFF;
+    assert!(parse_record(&bad).is_none(), "CRC mismatch must be rejected");
+    assert!(parse_record(&bytes[..INDEX_RECORD_LEN - 1]).is_none(), "short record rejected");
+}
+
+#[test]
+fn snapshot_rename_window_skips_stale_log_records() {
+    use std::io::Write;
+    use std::fs::OpenOptions;
+
+    let (dir, _guard) = unique_dir("window");
+    let slab = dir.join("node.slab");
+    let log_path = dir.join("node.slab.idx.log");
+
+    let entries = vec![
+        SnapshotEntry { key: BlockKey::new(1, 0), disk_slot: 0, payload_len: 10 },
+        SnapshotEntry { key: BlockKey::new(2, 0), disk_slot: 1, payload_len: 20 },
+    ];
+    let (mut log, _) = IndexLog::recover(&slab, 0).unwrap();
+    let mut recs = vec![
+        IndexRecord::upsert(0, BlockKey::new(1, 0), 0, 10),
+        IndexRecord::upsert(0, BlockKey::new(2, 0), 1, 20),
+        IndexRecord::upsert(0, BlockKey::new(3, 0), 2, 30),
+        IndexRecord::upsert(0, BlockKey::new(4, 0), 3, 40),
+    ];
+    log.append_batch(&mut recs).unwrap();
+    log.compact(&entries).unwrap();
+    drop(log);
+
+    // Crash between snapshot rename and log truncation: stale seq 1,2 remain.
+    let stale = [
+        encode_record(&IndexRecord::upsert(1, BlockKey::new(1, 0), 0, 10)),
+        encode_record(&IndexRecord::upsert(2, BlockKey::new(2, 0), 1, 20)),
+    ]
+    .concat();
+    let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+    f.write_all(&stale).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+
+    let (_log, replayed) = IndexLog::recover(&slab, 0).unwrap();
+    assert_eq!(replayed.snapshot.len(), 2);
+    assert!(replayed.ops.is_empty(), "stale records at/below snapshot seq skipped");
+    assert_eq!(replayed.last_seq, 4);
+}
