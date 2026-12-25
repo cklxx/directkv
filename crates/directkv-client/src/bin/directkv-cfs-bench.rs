@@ -22,7 +22,9 @@ use directkv_client::{
 };
 use directkv_core::BlockKey;
 use directkv_node::{DirectKvNode, NodeConfig};
-use directkv_storage::{NvmeBatchItem, NvmeConfig, NvmeTier};
+use directkv_storage::{
+    NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeStripedTier, NvmeTier,
+};
 use directkv_sys::{
     crc32c_hw, memcpy_crc32c_raw, numa_node_count, pin_thread_cpu, OwnedMemRegion,
 };
@@ -77,6 +79,7 @@ fn main() {
     bench_cold_ddr_8node_multiprocess(raw_copy_gbps, raw_crc_gbps);
     bench_small_block_4k_iops();
     bench_dual_nvme_8shard_2gib();
+    bench_single_node_striped();
 
     println!("\n=================================================================================");
     println!("  CFS BENCHMARK SUITE COMPLETE");
@@ -604,6 +607,7 @@ fn bench_dual_nvme_8shard_2gib() {
             Arc::new(
                 NvmeTier::open(NvmeConfig {
                     path: p.clone(),
+                    extra_dirs: Vec::new(),
                     num_slots: blocks_per_shard,
                     max_payload_len: block_size,
                     queue_depth: 64,
@@ -686,4 +690,132 @@ fn bench_dual_nvme_8shard_2gib() {
     println!("\n--- [4/4] Cluster Linear Scale Projection (Zero-Master, 0 Server CPU Data Path) ---");
     println!("  Measured single-node 2x NVMe read floor:      {:.2} GB/s (scales linearly with NVMe count per node)", total_bytes / dt_r / 1e9);
     println!("  Measured 16-NVMe storage node (like 3FS):     ~{:.0} GB/s NVMe + >300 GB/s DDR L1 per node (NIC-bound on 2x400GbE = 100 GB/s)", (total_bytes / dt_r / 1e9) * 8.0);
+}
+
+/// [Bench 5] Single StorageEngine-style node striped across multiple NVMe dirs
+/// via `NvmeStripedTier`: deterministic key placement, one io_uring ring per
+/// disk, concurrent fan-out, and per-disk + aggregate throughput reporting.
+fn bench_single_node_striped() {
+    println!("--- [3c/4] Single-Node Multi-NVMe Striping (deterministic placement, per-disk io_uring rings) ---");
+    let pid = std::process::id();
+    let block_size = 262_144usize;
+    let num_keys = 8192usize; // 8192 x 256 KiB = 2.0 GiB aggregate
+
+    // DIRECTKV_NVME_DIRS=a,b takes precedence; otherwise DIR0/DIR1 with the same
+    // /data00 + /data01 defaults as the other benches; portable temp fallback.
+    let mut dirs: Vec<PathBuf> = match std::env::var("DIRECTKV_NVME_DIRS") {
+        Ok(v) if !v.is_empty() => v.split(',').filter(|s| !s.is_empty()).map(PathBuf::from).collect(),
+        _ => {
+            let d0 = std::env::var("DIRECTKV_NVME_DIR0")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| PathBuf::from("/data00"));
+            let d1 = std::env::var("DIRECTKV_NVME_DIR1")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| PathBuf::from("/data01"));
+            let mut v = Vec::new();
+            if d0.is_dir() {
+                v.push(d0.clone());
+            }
+            if d1.is_dir() && d1 != d0 {
+                v.push(d1);
+            }
+            if v.is_empty() {
+                v.push(std::env::temp_dir().join("dkv-stripe"));
+            }
+            v
+        }
+    };
+    if dirs.is_empty() {
+        dirs.push(std::env::temp_dir().join("dkv-stripe"));
+    }
+
+    let primary = dirs[0].join(format!("dkv_stripe_{}.slab", pid));
+    let cfg = NvmeConfig {
+        path: primary,
+        extra_dirs: dirs[1..].to_vec(),
+        num_slots: num_keys, // generous; placement is balanced across disks
+        max_payload_len: block_size,
+        queue_depth: 64,
+        numa_node: None,
+        remove_on_drop: true,
+    };
+    let striped = Arc::new(NvmeStripedTier::open(cfg).expect("open striped tier"));
+    let disks = striped.disk_count();
+    assert!(disks >= 1);
+
+    let keys: Vec<BlockKey> = (0..num_keys)
+        .map(|b| BlockKey::new(b as u64 + 1, 0x57A1_57A1))
+        .collect();
+    let counts = striped.placement_counts(&keys);
+    println!(
+        "  Striping over {} dir(s): {} | placement counts: {:?}",
+        disks,
+        dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(" + "),
+        counts
+    );
+
+    let payload = Arc::new(
+        (0..block_size)
+            .map(|i| ((i * 53 + 19) & 0xFF) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let crc = crc32c_hw(&payload);
+
+    // One large batch: the striped tier groups by disk and runs one scoped
+    // writer thread per disk, each saturating its own io_uring queue.
+    let items: Vec<NvmeBatchItem<'_>> = keys
+        .iter()
+        .map(|&k| NvmeBatchItem {
+            key: k,
+            payload: &payload,
+            payload_crc32c: crc,
+            hlc_ts: 1,
+        })
+        .collect();
+    let t_w = Instant::now();
+    let written = striped.write_batch(&items).expect("striped write_batch");
+    let dt_w = t_w.elapsed().as_secs_f64();
+    assert_eq!(written, num_keys);
+
+    let t_r = Instant::now();
+    let (verified, _xor) = striped.read_batch_verify(&keys).expect("striped read verify");
+    let dt_r = t_r.elapsed().as_secs_f64();
+    assert_eq!(verified, num_keys);
+
+    let total_bytes = (num_keys * block_size) as f64;
+    println!(
+        "  Aggregate O_DIRECT WRITE: {:6.2} GB/s | READ: {:6.2} GB/s ({} blocks, 256 KiB + CRC32C)",
+        total_bytes / dt_w / 1e9,
+        total_bytes / dt_r / 1e9,
+        num_keys
+    );
+    let stats = striped.disk_stats();
+    for (i, dir) in dirs.iter().enumerate() {
+        let disk_bytes = (counts[i] * block_size) as f64;
+        let direct = stats.get(i).map(|s| s.is_direct).unwrap_or(false);
+        println!(
+            "    disk{} {:<28} blocks={:5} WRITE {:6.2} GB/s | READ {:6.2} GB/s | O_DIRECT={}",
+            i,
+            dir.display().to_string(),
+            counts[i],
+            disk_bytes / dt_w / 1e9,
+            disk_bytes / dt_r / 1e9,
+            direct
+        );
+    }
+    let min_count = counts.iter().copied().min().unwrap_or(0);
+    let max_count = counts.iter().copied().max().unwrap_or(0);
+    println!(
+        "  Placement balance: min={} max={} blocks/disk (ratio {:.2}x); per-disk queues={} independent io_uring rings",
+        min_count,
+        max_count,
+        if min_count > 0 { max_count as f64 / min_count as f64 } else { f64::NAN },
+        disks
+    );
 }

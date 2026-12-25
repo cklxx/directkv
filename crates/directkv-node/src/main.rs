@@ -17,7 +17,7 @@ fn main() {
     let mut block_bytes: usize = 262_144;
     let mut numa: Option<i32> = None;
     let mut shm_prefix = String::from("directkv");
-    let mut nvme_dir: Option<PathBuf> = None;
+    let mut nvme_dirs: Vec<PathBuf> = Vec::new();
 
     let mut i = 1;
     while i < args.len() {
@@ -58,7 +58,10 @@ fn main() {
             }
             "--nvme-dir" => {
                 i += 1;
-                nvme_dir = Some(PathBuf::from(&args[i]));
+                // Repeatable flag and/or comma-separated list for multi-disk striping.
+                for dir in args[i].split(',').filter(|s| !s.is_empty()) {
+                    nvme_dirs.push(PathBuf::from(dir));
+                }
             }
             _ => {}
         }
@@ -77,7 +80,7 @@ fn main() {
         try_mlock: true,
         enable_shm_rdma: true,
         shm_prefix,
-        nvme_dir,
+        nvme_dirs,
         nvme_slots: num_slots * 2,
         remove_nvme_on_drop: false,
     };

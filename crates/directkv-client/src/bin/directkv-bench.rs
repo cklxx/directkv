@@ -133,8 +133,19 @@ fn pick_nvme_dir(env_key: &str, default_mount: &str) -> PathBuf {
 fn verify_distributed_cluster_correctness() {
     println!("--- [2/5] Masterless 4-Node Distributed Consistency, NVMe Tier & Chaos Tests ---");
     let pid = std::process::id();
-    let nvme_base = pick_nvme_dir("DIRECTKV_NVME_DIR0", "/data00").join(format!("directkv-test-{}", pid));
-    let _ = std::fs::create_dir_all(&nvme_base);
+    let nvme_base0 = pick_nvme_dir("DIRECTKV_NVME_DIR0", "/data00")
+        .join(format!("directkv-test-{}", pid));
+    let _ = std::fs::create_dir_all(&nvme_base0);
+    // Optional second NVMe mount: when present each node strips across both disks.
+    let nvme_base1 = std::env::var("DIRECTKV_NVME_DIR1")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .map(|r| r.join(format!("directkv-test-{}", pid)));
+    if let Some(b1) = &nvme_base1 {
+        let _ = std::fs::create_dir_all(b1);
+    }
 
     // Start 4 masterless nodes; small L1 DDR (64 slots) so we also prove L1 -> NVMe L2 spill/promote!
     let mut nodes: Vec<Option<DirectKvNode>> = Vec::new();
@@ -144,7 +155,11 @@ fn verify_distributed_cluster_correctness() {
         let mut cfg = NodeConfig::local_default(id, 64, 65_536);
         cfg.shm_prefix = format!("dkv_test_{}", pid);
         cfg.seeds = seed_addrs.clone();
-        cfg.nvme_dir = Some(nvme_base.join(format!("node{}", id)));
+        let mut nvme_dirs = vec![nvme_base0.join(format!("node{}", id))];
+        if let Some(b1) = &nvme_base1 {
+            nvme_dirs.push(b1.join(format!("node{}", id)));
+        }
+        cfg.nvme_dirs = nvme_dirs;
         cfg.nvme_slots = 512;
         cfg.remove_nvme_on_drop = true;
         let node = DirectKvNode::start(cfg).expect("start node");
@@ -371,7 +386,10 @@ fn verify_distributed_cluster_correctness() {
     for n in nodes.into_iter().flatten() {
         n.shutdown();
     }
-    let _ = std::fs::remove_dir_all(&nvme_base);
+    let _ = std::fs::remove_dir_all(&nvme_base0);
+    if let Some(b1) = &nvme_base1 {
+        let _ = std::fs::remove_dir_all(b1);
+    }
 }
 
 fn verify_multiprocess_cluster() {
@@ -764,6 +782,7 @@ fn bench_nvme_io_uring_dual_disk() {
             Arc::new(
                 NvmeTier::open(NvmeConfig {
                     path: p.clone(),
+                    extra_dirs: Vec::new(),
                     num_slots: blocks_per_shard,
                     max_payload_len: block_size,
                     queue_depth: 64,

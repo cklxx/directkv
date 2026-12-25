@@ -15,6 +15,7 @@ Designed from first principles for LLM KV Cache workloads to eliminate the centr
   - Raw Linux `SYS_io_uring_setup/enter` batched `O_DIRECT` NVMe engine (`linux_io_uring.cpp`, zero `liburing-dev` dependency)
   - NUMA `mbind` + `MADV_HUGEPAGE` + `mlock` + POSIX SHM-RDMA + dynamic `dlopen("libibverbs.so.1")` HCA probe/MR registration
 - **LLM-Native Primitives**: 128-bit content-addressed `BlockKey`, rolling token `PrefixHasher`, 1-RTT batch `PrefixResolve`, anti-skew hot system-prompt replica spreading, and lossless L1 DDR ↔ L2 NVMe tiering with zero-visibility-gap `in_flight_spills`.
+- **Single-Node Multi-NVMe Striping**: `--nvme-dir` accepts repeated flags or a comma list; one `StorageEngine` deterministically stripes blocks across all NVMe directories with a dedicated `io_uring` queue per disk, and `directkv-cfs-bench` reports per-disk plus aggregate throughput.
 
 ## Measured Performance (256 KiB KV Blocks, Full End-to-End Hardware CRC32C)
 
@@ -31,6 +32,7 @@ Tested on a single Intel Xeon Platinum 8457C host (192C, 2 NUMA, 2 TiB DDR5, Dua
 | **4-Node 1-Hop TCP Data PUT** | 16 threads (`RF=1`) | **10.48 GB/s** | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
 | **Dual-NVMe `io_uring` `O_DIRECT` READ** | 4 Shards, `QD=32` + CRC | **7.08 GB/s** | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
 | **Dual-NVMe `io_uring` `O_DIRECT` WRITE** | 4 Shards, `QD=32` | **6.35 GB/s** | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
+| **Single-Node 2-NVMe Striping** | 1 ring/disk, `QD=64`, 2 GiB, deterministic hash | **3.5 W / 6.2 R GB/s aggregate** (≈1.7–1.8 W / 3.0–3.2 R per disk, 1.04× balance) | — | [`directkv-cfs-bench.rs`](crates/directkv-client/src/bin/directkv-cfs-bench.rs) |
 | **Concurrent Torn-Read & Bit-Flip Chaos** | 400 overwrite rounds, **19,011 reads** | **0 torn reads**, **100% 1-bit reject** | — | [`directkv-bench.rs`](crates/directkv-client/src/bin/directkv-bench.rs) |
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for full architecture diagrams, 3FS comparison, and the proof of tear-free one-sided reads.
@@ -92,6 +94,22 @@ cargo build --release --bins
 ./target/release/directkv-node --id 2 --ctrl 127.0.0.1:17002 --data 127.0.0.1:18002 --seeds 127.0.0.1:17001 --slots 1024 --block-bytes 262144 --numa 0 --nvme-dir /tmp/dkv-n2 &
 ./target/release/directkv-node --id 3 --ctrl 127.0.0.1:17003 --data 127.0.0.1:18003 --seeds 127.0.0.1:17001 --slots 1024 --block-bytes 262144 --numa 0 &
 ```
+
+### One node using all NVMe disks
+
+`--nvme-dir` is repeatable and also accepts a comma-separated list. Each directory
+gets its own slab file and `io_uring` queue; blocks are placed by a deterministic
+hash of the `BlockKey`:
+
+```bash
+./target/release/directkv-node --id 1 --ctrl 127.0.0.1:17001 --data 127.0.0.1:18001 \
+  --slots 4096 --block-bytes 262144 \
+  --nvme-dir /data00/dkv-n1 --nvme-dir /data01/dkv-n1
+# or: --nvme-dir /data00/dkv-n1,/data01/dkv-n1
+```
+
+`DIRECTKV_NVME_DIR0` / `DIRECTKV_NVME_DIR1` (or `DIRECTKV_NVME_DIRS=a,b`) point the
+benchmarks at the same mounts; the cfs bench prints per-disk and aggregate rates.
 
 ## Workspace Layout
 
