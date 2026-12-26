@@ -468,7 +468,8 @@ impl SlabArena {
 
             // Pick target DataSlot: strongly prefer deterministic `primary_slot` for 1-hop direct RDMA!
             let primary = key.primary_slot(self.config.num_slots);
-            let (chosen_slot, ev) = self.acquire_slot(primary, bucket_idx, w, key, capture_evicted);
+            let (chosen_slot, ev) =
+                self.acquire_slot(primary, bucket_idx, w, key, capture_evicted)?;
             if let Some(ev_blk) = ev {
                 evicted_blocks.push(ev_blk);
             }
@@ -567,7 +568,7 @@ impl SlabArena {
         new_way: usize,
         new_key: BlockKey,
         capture_evicted: bool,
-    ) -> (usize, Option<EvictedBlock>) {
+    ) -> io::Result<(usize, Option<EvictedBlock>)> {
         // Fast path: try deterministic primary slot first if unoccupied!
         {
             let mut own = self.slot_owners[primary].lock();
@@ -577,7 +578,7 @@ impl SlabArena {
                 own.bucket_idx = new_bucket;
                 own.way_idx = new_way;
                 own.clock_ref = true;
-                return (primary, None);
+                return Ok((primary, None));
             }
         }
 
@@ -593,7 +594,7 @@ impl SlabArena {
                 own.bucket_idx = new_bucket;
                 own.way_idx = new_way;
                 own.clock_ref = true;
-                return (idx, None);
+                return Ok((idx, None));
             }
             if own.clock_ref {
                 own.clock_ref = false;
@@ -636,72 +637,99 @@ impl SlabArena {
             own.way_idx = new_way;
             own.clock_ref = true;
             sb.total_evictions.fetch_add(1, Ordering::Relaxed);
-            return (idx, evicted);
+            return Ok((idx, evicted));
         }
 
-        // Guaranteed fallback: evict primary slot. The old directory entry
-        // MUST be invalidated under its bucket stripe before the slot is
-        // reused, otherwise the directory keeps pointing at a slot owned by
-        // the new key. Cross-stripe acquisition is blocking here, but only
-        // after releasing the slot-owner lock: every other cross-stripe
-        // acquisition in this file uses try_lock, so no inverse blocking
-        // order exists. Re-read ownership after acquiring the stripe because
-        // the slot may have been recycled while waiting.
-        let mut stripe_guard: Option<parking_lot::MutexGuard<'_, ()>> = None;
-        let evicted = loop {
-            let (old_key, old_bucket, old_way, occupied) = {
-                let own = self.slot_owners[primary].lock();
-                (own.key, own.bucket_idx, own.way_idx, own.occupied)
-            };
-            if !occupied {
-                break None;
-            }
-            let snapshot = if capture_evicted {
-                self.snapshot_slot_for_eviction(primary, old_key)
-            } else {
-                None
-            };
-            let old_stripe = old_bucket & (LOCK_STRIPES - 1);
-            if old_stripe == (new_bucket & (LOCK_STRIPES - 1)) {
-                // Caller already holds this stripe.
-                let ob = unsafe { &mut *self.bucket_ptr(old_bucket) };
-                if ob.ways[old_way].key_lo == old_key.lo
-                    && ob.ways[old_way].key_hi == old_key.hi
-                {
-                    Self::invalidate_dir_entry(&mut ob.ways[old_way]);
-                }
-                break snapshot;
-            }
+        // Fallback: evict the deterministic primary slot. Cross-stripe
+        // acquisition is try_lock-only so a writer holding its own stripe
+        // can never block waiting on another writer's stripe (no ABBA).
+        let evicted = self.fallback_claim_primary(
+            primary,
+            new_bucket,
+            new_way,
+            new_key,
+            capture_evicted,
+        )?;
+        Ok((primary, evicted))
+    }
 
-            let guard = self.bucket_locks[old_stripe].lock();
-            let (cur_key, cur_bucket, cur_way) = {
-                let own = self.slot_owners[primary].lock();
-                (own.key, own.bucket_idx, own.way_idx)
-            };
-            if cur_key == old_key && cur_bucket == old_bucket && cur_way == old_way {
-                let ob = unsafe { &mut *self.bucket_ptr(old_bucket) };
-                if ob.ways[old_way].key_lo == old_key.lo
-                    && ob.ways[old_way].key_hi == old_key.hi
-                {
-                    Self::invalidate_dir_entry(&mut ob.ways[old_way]);
-                }
-                // Keep the stripe locked until ownership is overwritten.
-                stripe_guard = Some(guard);
-                break snapshot;
+    /// Claim `primary` for `new_key`, invalidating the old directory entry
+    /// first. The caller holds the new key's bucket stripe; the old entry's
+    /// stripe is acquired with `try_lock` only. Returns `WouldBlock` when the
+    /// old stripe is contended or the owner was recycled; in that case no
+    /// slot is reused and no entry is left dangling.
+    fn fallback_claim_primary(
+        &self,
+        primary: usize,
+        new_bucket: usize,
+        new_way: usize,
+        new_key: BlockKey,
+        capture_evicted: bool,
+    ) -> io::Result<Option<EvictedBlock>> {
+        let new_stripe = new_bucket & (LOCK_STRIPES - 1);
+
+        // Free primary slot.
+        {
+            let mut own = self.slot_owners[primary].lock();
+            if !own.occupied {
+                own.occupied = true;
+                own.key = new_key;
+                own.bucket_idx = new_bucket;
+                own.way_idx = new_way;
+                own.clock_ref = true;
+                return Ok(None);
             }
-            // Owner was recycled while waiting for the stripe; retry against
-            // its current entry. `guard` drops at the end of this iteration.
+        }
+
+        // Snapshot identity under the owner lock, then acquire the old bucket
+        // stripe without holding the owner lock.
+        let (old_key, old_bucket, old_way) = {
+            let own = self.slot_owners[primary].lock();
+            (own.key, own.bucket_idx, own.way_idx)
+        };
+        let evicted = if capture_evicted {
+            self.snapshot_slot_for_eviction(primary, old_key)
+        } else {
+            None
         };
 
+        let old_stripe = old_bucket & (LOCK_STRIPES - 1);
+        let _stripe_guard = if old_stripe == new_stripe {
+            None // Caller already holds this stripe.
+        } else {
+            match self.bucket_locks[old_stripe].try_lock() {
+                Some(guard) => Some(guard),
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "slab bucket stripe busy during fallback eviction",
+                    ));
+                }
+            }
+        };
+
+        // Stripe held: re-verify ownership, invalidate the entry, then claim.
         let mut own = self.slot_owners[primary].lock();
+        if own.key != old_key || own.bucket_idx != old_bucket || own.way_idx != old_way {
+            // Recycled while we acquired the stripe; never touch the new entry.
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "slab slot recycled during fallback eviction",
+            ));
+        }
+        let ob = unsafe { &mut *self.bucket_ptr(old_bucket) };
+        if ob.ways[old_way].key_lo == old_key.lo && ob.ways[old_way].key_hi == old_key.hi {
+            Self::invalidate_dir_entry(&mut ob.ways[old_way]);
+        }
         own.occupied = true;
         own.key = new_key;
         own.bucket_idx = new_bucket;
         own.way_idx = new_way;
         own.clock_ref = true;
-        drop(stripe_guard);
-        sb.total_evictions.fetch_add(1, Ordering::Relaxed);
-        (primary, evicted)
+        drop(own);
+        drop(_stripe_guard);
+        self.superblock().total_evictions.fetch_add(1, Ordering::Relaxed);
+        Ok(evicted)
     }
 
     fn snapshot_slot_for_eviction(&self, slot_idx: usize, expected_key: BlockKey) -> Option<EvictedBlock> {
@@ -1137,9 +1165,9 @@ impl RemoteSlabReaderView {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Barrier};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn test_config(num_slots: usize) -> SlabConfig {
         SlabConfig {
@@ -1177,12 +1205,10 @@ mod tests {
         )
     }
 
-    // Regression for fallback eviction (acquire_slot guaranteed path) leaving
-    // the old DirEntry valid after reusing the slot: the stale directory entry
-    // must be invalidated, and deleting the evicted key must not destroy the
-    // value that now occupies the slot.
+    // Contended fallback must fail fast with WouldBlock instead of blocking
+    // on a foreign stripe or reusing a slot without invalidating its entry.
     #[test]
-    fn fallback_eviction_invalidates_old_directory_entry() {
+    fn fallback_contention_returns_wouldblock_and_preserves_entries() {
         let num_slots = 16;
         let arena = Arc::new(SlabArena::create(test_config(num_slots)).expect("create arena"));
         let num_buckets = arena.num_buckets();
@@ -1198,53 +1224,40 @@ mod tests {
         }
 
         let new_key = key_in_bucket(0, num_buckets, "new");
-        let primary = new_key.primary_slot(num_slots);
-        let victim = {
-            let own = arena.slot_owners[primary].lock();
-            assert!(own.occupied, "primary slot must be occupied before fallback");
-            own.key
-        };
 
-        // Hold every bucket stripe except the new key's stripe 0, forcing the
-        // clock sweep's try_lock eviction attempts to skip and reach the
-        // guaranteed fallback.
+        // Hold every stripe except the new key's stripe 0: sweep and fallback
+        // can only try_lock foreign stripes and must report busy, not block.
         let guards: Vec<_> = (1..LOCK_STRIPES)
             .map(|stripe| arena.bucket_locks[stripe].lock())
             .collect();
-        let done = Arc::new(AtomicBool::new(false));
-        let done_worker = done.clone();
-        let worker_arena = arena.clone();
-        let handle = thread::spawn(move || {
-            worker_arena
-                .put(new_key, &payload(99, 256), None, 99, false)
-                .expect("fallback put");
-            done_worker.store(true, Ordering::Release);
-        });
+        let err = arena
+            .put(new_key, &payload(99, 256), None, 99, false)
+            .expect_err("contended fallback must surface WouldBlock");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
 
-        // The sweep is microsecond-fast; wait long enough for the pre-fix code
-        // to finish while the stripes are still held. Fixed code blocks in
-        // fallback until the guards are released below.
-        let deadline = std::time::Instant::now() + Duration::from_millis(500);
-        while !done.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(2));
+        // The failed put must not invalidate any entry or alter payloads.
+        let mut buf = Vec::new();
+        for (i, k) in old_keys.iter().enumerate() {
+            assert!(arena.lookup_hint(*k).is_some(), "entry vanished under busy error");
+            assert!(is_hit(arena.get_into(*k, &mut buf)));
+            assert_eq!(buf, payload(i, 256));
         }
         drop(guards);
-        handle.join().expect("worker");
 
-        assert!(
-            arena.lookup_hint(victim).is_none(),
-            "fallback must invalidate the evicted key's DirEntry"
-        );
+        // Once contention clears, the retry succeeds.
+        arena
+            .put(new_key, &payload(99, 256), None, 99, false)
+            .expect("retry after stripe release");
 
-        // The stale entry would make delete(victim) zero the slot now holding
-        // new_key and destroy its value.
-        assert!(
-            !arena.delete(victim),
-            "evicted key must no longer be directory-visible after fallback"
-        );
-        let mut buf = Vec::new();
-        let outcome = arena.get_into(new_key, &mut buf);
-        assert!(is_hit(outcome), "new value must remain readable after delete(victim)");
+        // No stale directory entry may point at a reused slot: every key the
+        // directory still hints must read byte-exactly.
+        for (i, k) in old_keys.iter().enumerate() {
+            if arena.lookup_hint(*k).is_some() {
+                assert!(is_hit(arena.get_into(*k, &mut buf)));
+                assert_eq!(buf, payload(i, 256));
+            }
+        }
+        assert!(is_hit(arena.get_into(new_key, &mut buf)));
         assert_eq!(buf, payload(99, 256));
     }
 
@@ -1319,5 +1332,134 @@ mod tests {
         let mut buf = Vec::new();
         assert!(is_hit(arena.get_into(key, &mut buf)));
         assert_eq!(buf, data);
+    }
+
+    // Two writers hold opposite bucket stripes and each drives the fallback
+    // eviction of a slot owned by the other's stripe. A blocking cross-stripe
+    // lock would form an ABBA cycle and hang; try_lock must return WouldBlock
+    // promptly and leave both directory entries intact. Runs many rounds.
+    #[test]
+    fn fallback_cross_stripe_contention_is_nonblocking() {
+        const ROUNDS: usize = 50;
+        for round in 0..ROUNDS {
+            let num_slots = 16;
+            let arena = Arc::new(
+                SlabArena::create(test_config(num_slots)).expect("create arena"),
+            );
+            let nb = arena.num_buckets();
+
+            // Fill both stripes 0 and 1 (buckets 0/1, 8 ways each).
+            let mut payloads: Vec<(BlockKey, Vec<u8>)> = Vec::new();
+            for stripe_bucket in 0..2usize {
+                for i in 0..8usize {
+                    let k = key_in_bucket(
+                        stripe_bucket,
+                        nb,
+                        &format!("fb-{stripe_bucket}-{i}"),
+                    );
+                    let data = payload(stripe_bucket * 8 + i, 256);
+                    arena
+                        .put(k, &data, None, (stripe_bucket * 8 + i + 1) as u64, false)
+                        .expect("fill put");
+                    payloads.push((k, data));
+                }
+            }
+
+            // Pick slots cross-owned: p0 owned by stripe 1, p1 by stripe 0.
+            let mut p0 = None;
+            let mut p1 = None;
+            let mut owner0 = BlockKey::ZERO;
+            let mut owner1 = BlockKey::ZERO;
+            for idx in 0..num_slots {
+                let own = arena.slot_owners[idx].lock();
+                if !own.occupied {
+                    continue;
+                }
+                match own.bucket_idx & (LOCK_STRIPES - 1) {
+                    1 if p0.is_none() => {
+                        p0 = Some(idx);
+                        owner0 = own.key;
+                    }
+                    0 if p1.is_none() => {
+                        p1 = Some(idx);
+                        owner1 = own.key;
+                    }
+                    _ => {}
+                }
+            }
+            let p0 = p0.expect("stripe-1-owned slot");
+            let p1 = p1.expect("stripe-0-owned slot");
+
+            let new_a = key_in_bucket(0, nb, &format!("newa-{round}"));
+            let new_b = key_in_bucket(1, nb, &format!("newb-{round}"));
+            let barrier = Arc::new(Barrier::new(2));
+            let done_a = Arc::new(AtomicBool::new(false));
+            let done_b = Arc::new(AtomicBool::new(false));
+
+            let arena_a = arena.clone();
+            let bar_a = barrier.clone();
+            let done_a2 = done_a.clone();
+            let ha = thread::spawn(move || {
+                let _stripe = arena_a.bucket_locks[0].lock();
+                bar_a.wait();
+                let r = arena_a.fallback_claim_primary(p0, 0, 0, new_a, false);
+                done_a2.store(true, Ordering::Release);
+                r
+            });
+            let arena_b = arena.clone();
+            let bar_b = barrier.clone();
+            let done_b2 = done_b.clone();
+            let hb = thread::spawn(move || {
+                let _stripe = arena_b.bucket_locks[1].lock();
+                bar_b.wait();
+                let r = arena_b.fallback_claim_primary(p1, 1, 0, new_b, false);
+                done_b2.store(true, Ordering::Release);
+                r
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !(done_a.load(Ordering::Acquire) && done_b.load(Ordering::Acquire))
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                done_a.load(Ordering::Acquire) && done_b.load(Ordering::Acquire),
+                "round {round}: fallback eviction deadlocked across stripes"
+            );
+
+            let ra = ha.join().expect("thread a");
+            let rb = hb.join().expect("thread b");
+
+            // Either the foreign stripe was still held (WouldBlock, nothing
+            // touched) or the other writer finished first and the claim
+            // succeeded after invalidating the old entry. Both outcomes must
+            // leave no dangling directory entry.
+            let mut buf = Vec::new();
+            match ra {
+                Ok(_) => {
+                    assert!(arena.lookup_hint(owner0).is_none());
+                    assert_eq!(arena.slot_owners[p0].lock().key, new_a);
+                }
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+                    assert!(arena.lookup_hint(owner0).is_some());
+                    assert_eq!(arena.slot_owners[p0].lock().key, owner0);
+                    assert!(is_hit(arena.get_into(owner0, &mut buf)));
+                }
+            }
+            match rb {
+                Ok(_) => {
+                    assert!(arena.lookup_hint(owner1).is_none());
+                    assert_eq!(arena.slot_owners[p1].lock().key, new_b);
+                }
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+                    assert!(arena.lookup_hint(owner1).is_some());
+                    assert_eq!(arena.slot_owners[p1].lock().key, owner1);
+                    assert!(is_hit(arena.get_into(owner1, &mut buf)));
+                }
+            }
+        }
     }
 }

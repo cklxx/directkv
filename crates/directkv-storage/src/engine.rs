@@ -57,6 +57,12 @@ pub struct StorageEngine {
     in_flight_spills: Arc<RwLock<HashMap<BlockKey, EvictedBlock>>>,
     /// Serializes the spiller's NVMe commit against `delete`'s NVMe tombstone
     /// so a late upsert can never land after a delete.
+    ///
+    /// Lock order (both paths identical): `commit_gate` -> `in_flight_spills`
+    /// -> NVMe internal locks (`worker` -> index -> log -> slot_keys). The
+    /// spill queue mutex is always acquired before `commit_gate` and never
+    /// while holding it; slab bucket/owner locks are never held together with
+    /// `commit_gate`, so there is no inverse ordering.
     commit_gate: Arc<Mutex<()>>,
     /// First background spill write failure, surfaced by `flush_spills`.
     spill_error: Arc<Mutex<Option<io::Error>>>,
