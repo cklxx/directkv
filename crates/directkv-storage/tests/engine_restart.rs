@@ -84,7 +84,7 @@ fn spilled_l2_blocks_survive_engine_restart() {
                 .put(*k, &payload(i, maxlen), None, i as u64 + 1)
                 .expect("put");
         }
-        engine.flush_spills();
+        engine.flush_spills().expect("spills must commit before restart");
         let n_spilled = engine.metrics().async_spills;
         assert!(n_spilled > 0, "expected DDR evictions to spill to NVMe");
         n_spilled

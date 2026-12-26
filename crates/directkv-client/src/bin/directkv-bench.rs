@@ -261,7 +261,7 @@ fn verify_distributed_cluster_correctness() {
         spill_keys.push((k, crc));
     }
     for n in nodes.iter().flatten() {
-        n.storage.flush_spills();
+        n.storage.flush_spills().expect("flush spills");
     }
     let total_spilled: u64 = nodes
         .iter()
@@ -836,7 +836,7 @@ fn bench_nvme_io_uring_dual_disk() {
     // Uses 4 concurrent shards (2 per NVMe drive) with zero-alloc scratch buffers!
     let t_r = Instant::now();
     let mut rhandles = Vec::new();
-    for (tier, keys) in tiers.iter().zip(all_keys.into_iter()) {
+    for (tier, keys) in tiers.iter().zip(all_keys) {
         let t = tier.clone();
         rhandles.push(thread::spawn(move || {
             let mut scratch = vec![0u8; block_size];

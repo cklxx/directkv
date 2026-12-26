@@ -18,7 +18,8 @@
 //!   2) `header.key == key && trailer.key == key`
 //!   3) `crc32c(payload) == header.payload_crc32c`
 //!   4) `SaltedSlotCrc(key, ver_b, payload_crc, payload_len) == header.salted_crc32c`
-//! Even under completely reordered PCIe/RDMA DMA bursts, a torn read is detected with 100% certainty.
+//!      Even under completely reordered PCIe/RDMA DMA bursts, a torn read is
+//!      detected with 100% certainty.
 
 use std::io;
 use std::mem::size_of;
@@ -394,6 +395,23 @@ impl SlabArena {
             ));
         }
 
+        // Validate ingress CRC BEFORE taking the bucket lock or evicting any
+        // slot: a rejected write must neither overwrite an existing value nor
+        // discard a captured L1 victim. The fused copy below recomputes the
+        // same CRC for the slot header.
+        if let Some(expected) = expected_crc {
+            let actual = crc32c_hw(payload);
+            if expected != actual {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "CRC32C mismatch on ingress: expected {:#x}, got {:#x}",
+                        expected, actual
+                    ),
+                ));
+            }
+        }
+
         let bucket_idx = key.bucket_index(self.num_buckets);
         let _bguard = self.bucket_locks[bucket_idx & (LOCK_STRIPES - 1)].lock();
 
@@ -479,21 +497,9 @@ impl SlabArena {
         let computed_crc = unsafe {
             memcpy_crc32c_raw(dst_payload_ptr, payload.as_ptr(), payload.len(), non_temporal)
         };
-        if let Some(exp) = expected_crc {
-            if exp != computed_crc {
-                // Roll back cleanly — leave slot invalidated (even_ver with magic=0)
-                header.magic = 0;
-                header.ver_begin.store(even_ver, Ordering::Release);
-                trailer.ver_end.store(even_ver, Ordering::Release);
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("CRC32C mismatch on ingress: expected {:#x}, got {:#x}", exp, computed_crc),
-                ));
-            }
-        }
 
         let salted_crc = SaltedSlotCrc::compute(key, even_ver, computed_crc, payload.len());
-        let subchunks = ((payload.len() + self.config.subchunk_size - 1) / self.config.subchunk_size).max(1);
+        let subchunks = payload.len().div_ceil(self.config.subchunk_size).max(1);
 
         // Populate header + trailer metadata
         header.magic = SLOT_MAGIC;
@@ -633,19 +639,67 @@ impl SlabArena {
             return (idx, evicted);
         }
 
-        // Guaranteed fallback: evict primary slot
-        let mut own = self.slot_owners[primary].lock();
-        let old_key = own.key;
-        let evicted = if capture_evicted && own.occupied {
-            self.snapshot_slot_for_eviction(primary, old_key)
-        } else {
-            None
+        // Guaranteed fallback: evict primary slot. The old directory entry
+        // MUST be invalidated under its bucket stripe before the slot is
+        // reused, otherwise the directory keeps pointing at a slot owned by
+        // the new key. Cross-stripe acquisition is blocking here, but only
+        // after releasing the slot-owner lock: every other cross-stripe
+        // acquisition in this file uses try_lock, so no inverse blocking
+        // order exists. Re-read ownership after acquiring the stripe because
+        // the slot may have been recycled while waiting.
+        let mut stripe_guard: Option<parking_lot::MutexGuard<'_, ()>> = None;
+        let evicted = loop {
+            let (old_key, old_bucket, old_way, occupied) = {
+                let own = self.slot_owners[primary].lock();
+                (own.key, own.bucket_idx, own.way_idx, own.occupied)
+            };
+            if !occupied {
+                break None;
+            }
+            let snapshot = if capture_evicted {
+                self.snapshot_slot_for_eviction(primary, old_key)
+            } else {
+                None
+            };
+            let old_stripe = old_bucket & (LOCK_STRIPES - 1);
+            if old_stripe == (new_bucket & (LOCK_STRIPES - 1)) {
+                // Caller already holds this stripe.
+                let ob = unsafe { &mut *self.bucket_ptr(old_bucket) };
+                if ob.ways[old_way].key_lo == old_key.lo
+                    && ob.ways[old_way].key_hi == old_key.hi
+                {
+                    Self::invalidate_dir_entry(&mut ob.ways[old_way]);
+                }
+                break snapshot;
+            }
+
+            let guard = self.bucket_locks[old_stripe].lock();
+            let (cur_key, cur_bucket, cur_way) = {
+                let own = self.slot_owners[primary].lock();
+                (own.key, own.bucket_idx, own.way_idx)
+            };
+            if cur_key == old_key && cur_bucket == old_bucket && cur_way == old_way {
+                let ob = unsafe { &mut *self.bucket_ptr(old_bucket) };
+                if ob.ways[old_way].key_lo == old_key.lo
+                    && ob.ways[old_way].key_hi == old_key.hi
+                {
+                    Self::invalidate_dir_entry(&mut ob.ways[old_way]);
+                }
+                // Keep the stripe locked until ownership is overwritten.
+                stripe_guard = Some(guard);
+                break snapshot;
+            }
+            // Owner was recycled while waiting for the stripe; retry against
+            // its current entry. `guard` drops at the end of this iteration.
         };
+
+        let mut own = self.slot_owners[primary].lock();
         own.occupied = true;
         own.key = new_key;
         own.bucket_idx = new_bucket;
         own.way_idx = new_way;
         own.clock_ref = true;
+        drop(stripe_guard);
         sb.total_evictions.fetch_add(1, Ordering::Relaxed);
         (primary, evicted)
     }
@@ -1076,5 +1130,194 @@ impl RemoteSlabReaderView {
                 hlc_ts,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    fn test_config(num_slots: usize) -> SlabConfig {
+        SlabConfig {
+            node_id: 1,
+            num_slots,
+            max_payload_len: 4096,
+            subchunk_size: 65_536,
+            numa_node: None,
+            try_mlock: false,
+            shm_name: None,
+        }
+    }
+
+    fn key_in_bucket(bucket: usize, num_buckets: usize, tag: &str) -> BlockKey {
+        for i in 0..4096u32 {
+            let k = BlockKey::from_bytes(77, format!("{tag}-{i}").as_bytes());
+            if k.bucket_index(num_buckets) == bucket {
+                return k;
+            }
+        }
+        panic!("no key hashed to bucket {bucket}");
+    }
+
+    fn payload(seed: usize, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|j| ((j.wrapping_mul(17) ^ (seed * 31)) & 0xFF) as u8)
+            .collect()
+    }
+
+    fn is_hit(outcome: SlabReadOutcome) -> bool {
+        matches!(
+            outcome,
+            SlabReadOutcome::HitPrimaryDirect { .. }
+                | SlabReadOutcome::HitAssociativeDir { .. }
+        )
+    }
+
+    // Regression for fallback eviction (acquire_slot guaranteed path) leaving
+    // the old DirEntry valid after reusing the slot: the stale directory entry
+    // must be invalidated, and deleting the evicted key must not destroy the
+    // value that now occupies the slot.
+    #[test]
+    fn fallback_eviction_invalidates_old_directory_entry() {
+        let num_slots = 16;
+        let arena = Arc::new(SlabArena::create(test_config(num_slots)).expect("create arena"));
+        let num_buckets = arena.num_buckets();
+
+        // Fill every slot with keys that do NOT live in bucket 0 (stripe 0).
+        let old_keys: Vec<BlockKey> = (0..num_slots)
+            .map(|i| key_in_bucket(1 + (i % (num_buckets - 1)), num_buckets, &format!("old-{i}")))
+            .collect();
+        for (i, k) in old_keys.iter().enumerate() {
+            arena
+                .put(*k, &payload(i, 256), None, i as u64 + 1, false)
+                .expect("fill put");
+        }
+
+        let new_key = key_in_bucket(0, num_buckets, "new");
+        let primary = new_key.primary_slot(num_slots);
+        let victim = {
+            let own = arena.slot_owners[primary].lock();
+            assert!(own.occupied, "primary slot must be occupied before fallback");
+            own.key
+        };
+
+        // Hold every bucket stripe except the new key's stripe 0, forcing the
+        // clock sweep's try_lock eviction attempts to skip and reach the
+        // guaranteed fallback.
+        let guards: Vec<_> = (1..LOCK_STRIPES)
+            .map(|stripe| arena.bucket_locks[stripe].lock())
+            .collect();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_worker = done.clone();
+        let worker_arena = arena.clone();
+        let handle = thread::spawn(move || {
+            worker_arena
+                .put(new_key, &payload(99, 256), None, 99, false)
+                .expect("fallback put");
+            done_worker.store(true, Ordering::Release);
+        });
+
+        // The sweep is microsecond-fast; wait long enough for the pre-fix code
+        // to finish while the stripes are still held. Fixed code blocks in
+        // fallback until the guards are released below.
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while !done.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        drop(guards);
+        handle.join().expect("worker");
+
+        assert!(
+            arena.lookup_hint(victim).is_none(),
+            "fallback must invalidate the evicted key's DirEntry"
+        );
+
+        // The stale entry would make delete(victim) zero the slot now holding
+        // new_key and destroy its value.
+        assert!(
+            !arena.delete(victim),
+            "evicted key must no longer be directory-visible after fallback"
+        );
+        let mut buf = Vec::new();
+        let outcome = arena.get_into(new_key, &mut buf);
+        assert!(is_hit(outcome), "new value must remain readable after delete(victim)");
+        assert_eq!(buf, payload(99, 256));
+    }
+
+    // Regression for UPDATE CRC failure zeroing header.magic and destroying
+    // the still-valid previous value in the same slot.
+    #[test]
+    fn crc_mismatch_on_update_preserves_existing_value() {
+        let arena = SlabArena::create(test_config(8)).expect("create arena");
+        let key = BlockKey::from_bytes(7, b"update-crc");
+        let v1 = payload(1, 256);
+        arena.put(key, &v1, Some(crc32c_hw(&v1)), 1, false).expect("initial put");
+
+        let v2 = payload(2, 256);
+        let wrong_crc = crc32c_hw(&v2) ^ 0xFFFF_FFFF;
+        let err = arena
+            .put(key, &v2, Some(wrong_crc), 2, false)
+            .expect_err("bad ingress CRC must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let mut buf = Vec::new();
+        let outcome = arena.get_into(key, &mut buf);
+        assert!(is_hit(outcome), "old value must survive failed UPDATE: {outcome:?}");
+        assert_eq!(buf, v1);
+        assert!(arena.lookup_hint(key).is_some());
+    }
+
+    // Regression for CRC validation happening after victim eviction: the
+    // captured victim block was discarded on the error path (slab) / dropped
+    // via `?` in StorageEngine. CRC must be validated before any eviction.
+    #[test]
+    fn crc_mismatch_on_new_key_does_not_evict_existing_blocks() {
+        let num_slots = 8;
+        let arena = SlabArena::create(test_config(num_slots)).expect("create arena");
+        let keys: Vec<BlockKey> = (0..num_slots)
+            .map(|i| BlockKey::from_bytes(9, format!("evict-{i}").as_bytes()))
+            .collect();
+        for (i, k) in keys.iter().enumerate() {
+            arena
+                .put(*k, &payload(i, 256), None, i as u64 + 1, false)
+                .expect("fill put");
+        }
+
+        let new_key = BlockKey::from_bytes(10, b"bad-crc-new");
+        let bad_payload = payload(77, 256);
+        let err = arena
+            .put(new_key, &bad_payload, Some(0xDEAD_BEEF), 99, false)
+            .expect_err("bad CRC must reject before eviction");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            arena.stats().total_evictions,
+            0,
+            "no eviction may occur before ingress CRC validation"
+        );
+
+        let mut buf = Vec::new();
+        for (i, k) in keys.iter().enumerate() {
+            let outcome = arena.get_into(*k, &mut buf);
+            assert!(is_hit(outcome), "victim key {i} lost after rejected put: {outcome:?}");
+            assert_eq!(buf, payload(i, 256));
+        }
+    }
+
+    // Guard against the pre-check CRC path diverging from the fused copy CRC.
+    #[test]
+    fn valid_expected_crc_still_accepts_put() {
+        let arena = SlabArena::create(test_config(4)).expect("create arena");
+        let key = BlockKey::from_bytes(11, b"crc-ok");
+        let data = payload(3, 1024);
+        arena
+            .put(key, &data, Some(crc32c_hw(&data)), 1, false)
+            .expect("correct CRC accepted");
+        let mut buf = Vec::new();
+        assert!(is_hit(arena.get_into(key, &mut buf)));
+        assert_eq!(buf, data);
     }
 }
