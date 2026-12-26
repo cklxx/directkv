@@ -1,0 +1,233 @@
+{
+  "schema_version": 1,
+  "initiative_id": "directkv-v1",
+  "boundary": {
+    "project_name": "DirectKV",
+    "description": "Masterless 1-Hop Direct Distributed LLM KV Cache Storage System (Rust + C++17 SSE4.2 CRC32C).",
+    "included_categories": [
+      "tracked-source",
+      "tests",
+      "docs",
+      "config",
+      "scripts"
+    ],
+    "exclusions": [
+      {
+        "id": "vcs-metadata",
+        "pattern": ".git/**",
+        "category": "vcs",
+        "reason": "Git internal object store."
+      },
+      {
+        "id": "rust-build-output",
+        "pattern": "**/target/**",
+        "category": "build-cache",
+        "reason": "Cargo build outputs."
+      },
+      {
+        "id": "cargo-lock",
+        "pattern": "**/Cargo.lock",
+        "category": "build-cache",
+        "reason": "Generated lockfile."
+      },
+      {
+        "id": "node-modules",
+        "pattern": "**/node_modules/**",
+        "category": "dependency-cache",
+        "reason": "Third-party packages."
+      },
+      {
+        "id": "python-cache",
+        "pattern": "**/__pycache__/**",
+        "category": "build-cache",
+        "reason": "Python bytecode cache."
+      },
+      {
+        "id": "spawn-state",
+        "pattern": "**/.spawn/**",
+        "category": "runtime-state",
+        "reason": "Ephemeral Spawn agent state."
+      },
+      {
+        "id": "secrets-env",
+        "pattern": "**/*.env",
+        "category": "secrets",
+        "reason": "Environment secrets excluded."
+      },
+      {
+        "id": "secrets-key",
+        "pattern": "**/*.key",
+        "category": "secrets",
+        "reason": "Private keys excluded."
+      },
+      {
+        "id": "transient-logs",
+        "pattern": "**/*.log",
+        "category": "transient",
+        "reason": "Runtime log files."
+      }
+    ]
+  },
+  "intent": [
+    {
+      "id": "intent-zero-master-kv",
+      "statement": "Serve distributed LLM KV cache blocks in 1-hop zero-server-CPU reads with crash-safe NVMe WAL when attached to an LLM inference engine."
+    }
+  ],
+  "features": [
+    {
+      "id": "domain-directkv",
+      "title": "DirectKV Distributed LLM KV Cache",
+      "kind": "domain",
+      "summary": "Masterless SWIM cluster, NUMA hugepage slab, C++17 hardware CRC32C bridge, and NVMe WAL engine.",
+      "files": [],
+      "relations": [
+        {
+          "kind": "contains",
+          "target": "cap-directkv-core-and-cpp"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-directkv-cluster-and-storage"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": []
+      }
+    },
+    {
+      "id": "cap-directkv-core-and-cpp",
+      "title": "DirectKV Core Slabs & C++17 SSE4.2 CRC32C Bridge",
+      "kind": "capability",
+      "parent": "domain-directkv",
+      "summary": "Bookend seqlock slabs, salted GF(2) CRC32C bridging (22.11 GB/s), and key framing.",
+      "chain_tier": "core",
+      "tags": [
+        "storage",
+        "cpp"
+      ],
+      "files": [
+        "crates/directkv-core/Cargo.toml",
+        "crates/directkv-core/src/crc.rs",
+        "crates/directkv-core/src/key.rs",
+        "crates/directkv-core/src/lib.rs",
+        "crates/directkv-core/src/protocol.rs",
+        "crates/directkv-core/src/ring.rs",
+        "crates/directkv-core/src/slab.rs",
+        "crates/directkv-sys/Cargo.toml",
+        "crates/directkv-sys/build.rs",
+        "crates/directkv-sys/cpp/crc_bridge.cpp",
+        "crates/directkv-sys/cpp/directkv_sys.h",
+        "crates/directkv-sys/cpp/linux_io_uring.cpp",
+        "crates/directkv-sys/cpp/numa_mem.cpp",
+        "crates/directkv-sys/cpp/rdma_verbs.cpp",
+        "crates/directkv-sys/src/lib.rs"
+      ],
+      "relations": [],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p directkv-core -p directkv-sys"
+        }
+      },
+      "derives_from": [
+        "intent-zero-master-kv"
+      ],
+      "effect_probe": {
+        "kind": "parked_until_consumer",
+        "consumer": "thinkseek/ummInfer",
+        "reason": "Core + WAL benchmarks verified; intentionally parked until integrated into real long-context inference engine."
+      }
+    },
+    {
+      "id": "cap-directkv-cluster-and-storage",
+      "title": "SWIM Gossip Cluster, Multi-NVMe WAL & Client Benchmarks",
+      "kind": "capability",
+      "parent": "domain-directkv",
+      "summary": "Decentralized SWIM membership, crash-safe L2 multi-NVMe WAL striping, node data server, and client benchmarks.",
+      "chain_tier": "core",
+      "tags": [
+        "storage",
+        "cluster"
+      ],
+      "files": [
+        ".gitignore",
+        "ARCHITECTURE.md",
+        "Cargo.toml",
+        "LICENSE",
+        "README.md",
+        "crates/directkv-client/Cargo.toml",
+        "crates/directkv-client/src/bin/directkv-bench.rs",
+        "crates/directkv-client/src/bin/directkv-cfs-bench.rs",
+        "crates/directkv-client/src/l0_cache.rs",
+        "crates/directkv-client/src/lib.rs",
+        "crates/directkv-client/src/transport.rs",
+        "crates/directkv-cluster/Cargo.toml",
+        "crates/directkv-cluster/src/gossip.rs",
+        "crates/directkv-cluster/src/lib.rs",
+        "crates/directkv-cluster/src/membership.rs",
+        "crates/directkv-node/Cargo.toml",
+        "crates/directkv-node/src/data_server.rs",
+        "crates/directkv-node/src/lib.rs",
+        "crates/directkv-node/src/main.rs",
+        "crates/directkv-storage/Cargo.toml",
+        "crates/directkv-storage/src/engine.rs",
+        "crates/directkv-storage/src/index_log.rs",
+        "crates/directkv-storage/src/lib.rs",
+        "crates/directkv-storage/src/nvme_tier.rs",
+        "crates/directkv-storage/src/striped.rs",
+        "crates/directkv-storage/tests/engine_restart.rs",
+        "crates/directkv-storage/tests/striped.rs",
+        "crates/directkv-storage/tests/wal_recovery.rs",
+        "docs/feature-map/registry.json"
+      ],
+      "relations": [
+        {
+          "kind": "depends_on",
+          "target": "cap-directkv-core-and-cpp"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test"
+        }
+      },
+      "derives_from": [
+        "intent-zero-master-kv"
+      ],
+      "effect_probe": {
+        "kind": "parked_until_consumer",
+        "consumer": "thinkseek/ummInfer",
+        "reason": "Waiting for real upstream inference KV-cache consumer before launching resident cluster daemons."
+      }
+    }
+  ]
+}
