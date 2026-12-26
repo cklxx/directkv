@@ -45,7 +45,7 @@ impl CrcBridgeManifest {
     /// bridge the subchunk CRCs into `whole_crc32c`.
     pub fn from_contiguous(data: &[u8], subchunk_size: usize) -> Self {
         let cs = subchunk_size.max(4096);
-        let mut sub_crcs = Vec::with_capacity((data.len() + cs - 1) / cs);
+        let mut sub_crcs = Vec::with_capacity(data.len().div_ceil(cs));
         let mut sub_lens = Vec::with_capacity(sub_crcs.capacity());
         for chunk in data.chunks(cs) {
             sub_crcs.push(crc32c_hw(chunk));

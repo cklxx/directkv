@@ -351,10 +351,10 @@ impl DirectKvClient {
 
         if acks < required_w {
             return Err(last_err.unwrap_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("write quorum failed: acks={} < W={}", acks, required_w),
-                )
+                io::Error::other(format!(
+                    "write quorum failed: acks={} < W={}",
+                    acks, required_w
+                ))
             }));
         }
 
@@ -385,6 +385,7 @@ impl DirectKvClient {
         }
 
         // Zero-lock, zero-Arc-refcount-bounce RoutingSnapshot borrowed directly from TLS!
+        #[allow(clippy::large_enum_variant)]
         enum FastResult {
             Hit(ClientReadResult),
             NeedTcp {
@@ -485,8 +486,11 @@ impl DirectKvClient {
             }
 
             let mut addrs = [None; directkv_core::ring::MAX_REPLICAS];
-            for i in 0..replicas.len {
-                addrs[i] = snap.ring.get_node(replicas.ids[i]).map(|d| d.data_addr);
+            for (slot, node_id) in addrs
+                .iter_mut()
+                .zip(replicas.ids[..replicas.len].iter())
+            {
+                *slot = snap.ring.get_node(*node_id).map(|d| d.data_addr);
             }
             FastResult::NeedTcp {
                 replicas,
@@ -722,7 +726,7 @@ impl DirectKvClient {
             let batch_keys: Vec<BlockKey> = items.iter().map(|(_, k)| *k).collect();
             let req_id = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
             if let Ok(results) = self.tcp.rpc_prefix_resolve(desc.data_addr, req_id, &batch_keys) {
-                for ((orig_idx, key), res) in items.into_iter().zip(results.into_iter()) {
+                for ((orig_idx, key), res) in items.into_iter().zip(results) {
                     if let Some((slot_idx, _len)) = res {
                         hit_flags[orig_idx] = true;
                         self.put_hint(key, node_id, slot_idx);

@@ -247,7 +247,7 @@ fn bench_cold_ddr_8node_multiprocess(raw_copy_gbps: f64, _raw_crc_gbps: f64) {
 
     let t_pop = Instant::now();
     let pop_threads = 24usize;
-    let chunk_sz = (num_keys + pop_threads - 1) / pop_threads;
+    let chunk_sz = num_keys.div_ceil(pop_threads);
     let mut phandles = Vec::new();
     for t in 0..pop_threads {
         let cli = client.clone();
@@ -657,7 +657,7 @@ fn bench_dual_nvme_8shard_2gib() {
 
     let t_r = Instant::now();
     let mut rhandles = Vec::new();
-    for (tier, keys) in tiers.iter().zip(all_keys.into_iter()) {
+    for (tier, keys) in tiers.iter().zip(all_keys) {
         let t = tier.clone();
         rhandles.push(thread::spawn(move || {
             let mut scratch = vec![0u8; block_size];

@@ -160,7 +160,7 @@ fn engine_stripes_evicted_blocks_over_both_disks() {
     for (i, k) in keys.iter().enumerate() {
         engine.put(*k, &payload(i, maxlen), None, i as u64 + 1).unwrap();
     }
-    engine.flush_spills();
+    engine.flush_spills().expect("spills must commit");
     let m = engine.metrics();
     assert!(m.async_spills > 0);
     let nvme = m.nvme.expect("nvme enabled");

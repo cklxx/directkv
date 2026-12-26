@@ -476,6 +476,7 @@ impl NvmeTier {
     }
 
     /// High-throughput batched NVMe `io_uring` read (saturates NVMe queue depth!).
+    #[allow(clippy::type_complexity)]
     pub fn read_batch(&self, keys: &[BlockKey]) -> io::Result<Vec<Option<(Vec<u8>, u32)>>> {
         let mut results = vec![None; keys.len()];
         let locs: Vec<Option<NvmeIndexEntry>> = {
