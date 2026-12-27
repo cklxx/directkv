@@ -345,7 +345,7 @@ impl StorageEngine {
         Ok(None)
     }
 
-    pub fn delete(&self, key: BlockKey) -> bool {
+    pub fn delete(&self, key: BlockKey) -> io::Result<bool> {
         let d1 = self.slab.delete(key);
         // Serialize with the spiller commit gate: either the upsert commits
         // first and the tombstone below follows it, or we remove the in-flight
@@ -354,14 +354,13 @@ impl StorageEngine {
             let _gate = self.commit_gate.lock();
             let mut inflight = self.in_flight_spills.write();
             let d_inf = inflight.remove(&key).is_some();
-            let d2 = self
-                .nvme
-                .as_ref()
-                .map(|n| n.delete(key))
-                .unwrap_or(false);
+            let d2 = match self.nvme.as_ref() {
+                Some(n) => n.delete(key)?,
+                None => false,
+            };
             (d_inf, d2)
         };
-        d1 || d_inf || d2
+        Ok(d1 || d_inf || d2)
     }
 
     pub fn metrics(&self) -> StorageMetrics {
@@ -403,6 +402,7 @@ mod tests {
         block: bool,
         released: bool,
         fail: bool,
+        fail_delete: bool,
     }
 
     struct FakeBackend {
@@ -421,6 +421,7 @@ mod tests {
                     block,
                     released: false,
                     fail,
+                    fail_delete: false,
                 }),
                 cv: Condvar::new(),
             })
@@ -460,6 +461,10 @@ mod tests {
                 st = g;
             }
             true
+        }
+
+        fn set_fail_delete(&self, fail: bool) {
+            self.state.lock().unwrap().fail_delete = fail;
         }
 
         fn release(&self) {
@@ -510,11 +515,14 @@ mod tests {
             }))
         }
 
-        fn delete(&self, key: BlockKey) -> bool {
+        fn delete(&self, key: BlockKey) -> io::Result<bool> {
             let mut st = self.state.lock().unwrap();
             st.delete_calls += 1;
             self.cv.notify_all();
-            st.store.remove(&key).is_some()
+            if st.fail_delete {
+                return Err(io::Error::other("fake NVMe delete WAL I/O failure"));
+            }
+            Ok(st.store.remove(&key).is_some())
         }
 
         fn stats(&self) -> NvmeStats {
@@ -669,7 +677,7 @@ mod tests {
         // releasing the blocked writer lets the commit finish first.
         let _ = delete_observed;
         fake.release();
-        let deleted = deleter.join().expect("delete thread");
+        let deleted = deleter.join().expect("delete thread").expect("delete ok");
         assert!(deleted, "delete must report the key as present");
 
         let mut buf = Vec::new();
@@ -678,5 +686,23 @@ mod tests {
             gr.is_none(),
             "deleted key must not resurrect via a late spill upsert"
         );
+    }
+
+    // NVMe delete WAL I/O failure must propagate Err even when slab.delete
+    // succeeded, so callers never mistake a failed tombstone for a clean delete.
+    #[test]
+    fn delete_propagates_nvme_io_error_even_when_slab_delete_succeeds() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 4, 4);
+        let key = test_key(7);
+        engine
+            .put(key, &test_payload(7, 256), None, 1)
+            .expect("put into slab");
+
+        fake.set_fail_delete(true);
+        let err = engine
+            .delete(key)
+            .expect_err("NVMe delete I/O error must not be masked by slab.delete");
+        assert!(err.to_string().contains("WAL I/O failure"));
     }
 }

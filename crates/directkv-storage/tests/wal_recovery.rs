@@ -253,9 +253,21 @@ fn payload_crc_mismatch_after_recovery_is_never_served() {
     let err = tier.read_one(keys[3], &mut buf).expect_err("corrupt payload must error");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
-    // Batched path must omit the corrupt block (never return it).
-    let scratch = vec![0u8; maxlen];
-    let locs = tier.read_batch(&[keys[3], keys[4]]).unwrap();
+    // Batched paths must fail-closed with InvalidData on corrupt slots.
+    let err = tier
+        .read_batch(&[keys[3], keys[4]])
+        .expect_err("corrupt payload must fail-closed in read_batch");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    let mut scratch = vec![0u8; maxlen];
+    let err = tier
+        .read_batch_verify(&[keys[3], keys[4]], &mut scratch)
+        .expect_err("corrupt payload must fail-closed in read_batch_verify");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // Genuinely missing keys still return Ok(None) alongside valid keys.
+    let missing = BlockKey::new(0xDEAD_BEEF, 0xCAFE_BABE);
+    let locs = tier.read_batch(&[missing, keys[4]]).unwrap();
     assert!(locs[0].is_none());
     assert!(locs[1].is_some());
 
@@ -268,7 +280,6 @@ fn payload_crc_mismatch_after_recovery_is_never_served() {
         assert_eq!(buf, payload_for(i, maxlen));
         assert_ne!(crc, 0);
     }
-    let _ = scratch;
 }
 
 #[test]
@@ -393,4 +404,122 @@ fn snapshot_rename_window_skips_stale_log_records() {
     assert_eq!(replayed.snapshot.len(), 2);
     assert!(replayed.ops.is_empty(), "stale records at/below snapshot seq skipped");
     assert_eq!(replayed.last_seq, 4);
+}
+
+#[test]
+fn post_commit_compact_failure_does_not_fail_write_batch_and_survives_restart() {
+    let (dir, _guard) = unique_dir("compact-iso");
+    let maxlen = 65_536usize;
+    let keys: Vec<BlockKey> = (0..8).map(block_key).collect();
+    let snap_path = dir.join("node.slab.idx.snap");
+    let log_path = dir.join("node.slab.idx.log");
+
+    // Block snapshot rename with a directory at snap_path (rename -> EISDIR).
+    std::fs::create_dir(&snap_path).unwrap();
+
+    let open = || {
+        let mut c = config(&dir, "node.slab", 64, maxlen, false);
+        c.snapshot_every = 4;
+        NvmeTier::open(c).unwrap()
+    };
+
+    {
+        let tier = open();
+        let payloads: Vec<Vec<u8>> = (0..4).map(|i| payload_for(i, maxlen)).collect();
+        let refs: Vec<NvmeBatchItem<'_>> = keys[..4]
+            .iter()
+            .zip(payloads.iter())
+            .enumerate()
+            .map(|(i, (k, p))| NvmeBatchItem {
+                key: *k,
+                payload: p,
+                payload_crc32c: 0,
+                hlc_ts: 100 + i as u64,
+            })
+            .collect();
+        let written = tier
+            .write_batch(&refs)
+            .expect("post-commit compact failure must not fail committed write_batch");
+        assert_eq!(written, 4);
+        assert_eq!(tier.stats().compact_errors, 1);
+        assert!(!tier.is_poisoned());
+        assert_eq!(
+            std::fs::metadata(&log_path).unwrap().len(),
+            (4 * INDEX_RECORD_LEN) as u64,
+            "WAL must stay intact when compaction fails"
+        );
+    }
+
+    // Reopen recovers all 4 committed keys via the intact WAL.
+    let reopened = open();
+    assert_eq!(reopened.stats().stored_keys, 4);
+    verify_keys(&reopened, &keys[..4], maxlen, 0);
+
+    // Removing the blocker allows subsequent compaction to succeed.
+    std::fs::remove_dir(&snap_path).unwrap();
+    write_keys(&reopened, &keys[4..8], maxlen, 4);
+    assert!(snap_path.is_file(), "compaction should succeed once unblocked");
+    assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
+    drop(reopened);
+
+    // Note: `next_slot` resets to 0 on reopen, so `keys[4..8]` reuse slots 0..3.
+    let after = open();
+    assert_eq!(after.stats().stored_keys, 4);
+    verify_keys(&after, &keys[4..8], maxlen, 4);
+}
+
+#[test]
+fn bridge_whole_crc_corruption_fails_closed_in_all_read_paths() {
+    let (dir, _guard) = unique_dir("bridge-crc");
+    let maxlen = 65_536usize;
+    let keys: Vec<BlockKey> = (0..4).map(block_key).collect();
+
+    let (slot_bytes, slab_path) = {
+        let tier = NvmeTier::open(config(&dir, "node.slab", 32, maxlen, false)).unwrap();
+        write_keys(&tier, &keys, maxlen, 0);
+        (tier.slot_bytes(), tier.slab_path().to_path_buf())
+    };
+
+    // Flip a bit in `bridge_whole_crc` (offset 40 in DiskSlotHeader) of slot 2,
+    // leaving `payload_crc32c` and the payload bytes completely intact.
+    {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let off = (2 * slot_bytes + 40) as u64;
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&slab_path)
+            .unwrap();
+        let mut b = [0u8; 4];
+        f.seek(SeekFrom::Start(off)).unwrap();
+        f.read_exact(&mut b).unwrap();
+        b[0] ^= 0x01;
+        f.seek(SeekFrom::Start(off)).unwrap();
+        f.write_all(&b).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let tier = NvmeTier::open(config(&dir, "node.slab", 32, maxlen, false)).unwrap();
+    let mut buf = Vec::new();
+    let err = tier
+        .read_one(keys[2], &mut buf)
+        .expect_err("read_one must reject bridge_whole_crc corruption");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    let err = tier
+        .read_batch(&[keys[2], keys[3]])
+        .expect_err("read_batch must reject bridge_whole_crc corruption");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    let mut scratch = vec![0u8; maxlen];
+    let err = tier
+        .read_batch_verify(&[keys[2], keys[3]], &mut scratch)
+        .expect_err("read_batch_verify must reject bridge_whole_crc corruption");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // Genuinely missing key + clean key still succeed.
+    let missing = BlockKey::new(0x1234, 0x5678);
+    let batch = tier.read_batch(&[missing, keys[3]]).unwrap();
+    assert!(batch[0].is_none());
+    assert!(batch[1].is_some());
 }
