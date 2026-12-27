@@ -259,6 +259,11 @@ impl NvmeTier {
             return Ok(0);
         }
         let mut guard = self.worker.lock();
+        if self.log.lock().is_poisoned() {
+            return Err(io::Error::other(
+                "index log poisoned after prior I/O failure",
+            ));
+        }
         let cap = guard.batch_cap;
         let mut written = 0usize;
 
@@ -322,6 +327,16 @@ impl NvmeTier {
             for cqe in &cqes[..done] {
                 if cqe.res < 0 {
                     return Err(io::Error::from_raw_os_error(-cqe.res));
+                }
+                let expected = reqs[cqe.user_data as usize].len as usize;
+                if (cqe.res as usize) != expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        format!(
+                            "short io_uring write: expected {} bytes, wrote {}",
+                            expected, cqe.res
+                        ),
+                    ));
                 }
             }
 
@@ -395,18 +410,27 @@ impl NvmeTier {
             let err = if done == 1 { -cqe[0].res } else { libc::EIO };
             return Err(io::Error::from_raw_os_error(err));
         }
+        if (cqe[0].res as usize) != io_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "short io_uring read: expected {} bytes, got {}",
+                    io_len, cqe[0].res
+                ),
+            ));
+        }
 
         let hdr = unsafe { *(buf_ptr as *const DiskSlotHeader) };
         if hdr.magic != NVME_SLOT_MAGIC || hdr.key_lo != key.lo || hdr.key_hi != key.hi {
             return Ok(None);
         }
         let plen = hdr.payload_len as usize;
-        if plen > self.config.max_payload_len {
+        if plen > self.config.max_payload_len || DISK_HEADER_OFFSET + plen > io_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "NVMe payload_len {} exceeds max_payload_len {}",
-                    plen, self.config.max_payload_len
+                    "NVMe payload_len {} exceeds bounds (max={}, io_len={})",
+                    plen, self.config.max_payload_len, io_len
                 ),
             ));
         }
@@ -487,16 +511,25 @@ impl NvmeTier {
                 }
                 let slot_i = cqe.user_data as usize;
                 let (key, io_len) = map_back[slot_i];
+                if (cqe.res as usize) != io_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "short io_uring batch read: expected {} bytes, got {}",
+                            io_len, cqe.res
+                        ),
+                    ));
+                }
                 let buf_ptr = unsafe { guard.dma_pool.as_mut_ptr().add(slot_i * self.slot_bytes) };
                 let hdr = unsafe { *(buf_ptr as *const DiskSlotHeader) };
                 if hdr.magic == NVME_SLOT_MAGIC && hdr.key_lo == key.lo && hdr.key_hi == key.hi {
                     let plen = hdr.payload_len as usize;
-                    if plen > self.config.max_payload_len {
+                    if plen > self.config.max_payload_len || DISK_HEADER_OFFSET + plen > io_len {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!(
-                                "NVMe batch payload_len {} exceeds max_payload_len {}",
-                                plen, self.config.max_payload_len
+                                "NVMe batch payload_len {} exceeds bounds (max={}, io_len={})",
+                                plen, self.config.max_payload_len, io_len
                             ),
                         ));
                     }
@@ -578,16 +611,25 @@ impl NvmeTier {
                 }
                 let slot_i = cqe.user_data as usize;
                 let (orig_idx, key, io_len) = map_back[slot_i];
+                if (cqe.res as usize) != io_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "short io_uring batch read: expected {} bytes, got {}",
+                            io_len, cqe.res
+                        ),
+                    ));
+                }
                 let buf_ptr = unsafe { guard.dma_pool.as_mut_ptr().add(slot_i * self.slot_bytes) };
                 let hdr = unsafe { *(buf_ptr as *const DiskSlotHeader) };
                 if hdr.magic == NVME_SLOT_MAGIC && hdr.key_lo == key.lo && hdr.key_hi == key.hi {
                     let plen = hdr.payload_len as usize;
-                    if plen > self.config.max_payload_len {
+                    if plen > self.config.max_payload_len || DISK_HEADER_OFFSET + plen > io_len {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!(
-                                "NVMe batch payload_len {} exceeds max_payload_len {}",
-                                plen, self.config.max_payload_len
+                                "NVMe batch payload_len {} exceeds bounds (max={}, io_len={})",
+                                plen, self.config.max_payload_len, io_len
                             ),
                         ));
                     }

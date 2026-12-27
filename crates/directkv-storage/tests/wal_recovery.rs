@@ -523,3 +523,79 @@ fn bridge_whole_crc_corruption_fails_closed_in_all_read_paths() {
     assert!(batch[0].is_none());
     assert!(batch[1].is_some());
 }
+
+#[test]
+fn truncated_slab_fails_closed_across_all_read_paths() {
+    let (dir, _guard) = unique_dir("short-read");
+    let maxlen = 65_536usize;
+    let k0 = block_key(0);
+    let k1 = block_key(1);
+    let p0 = payload_for(0, 1024);
+    let p1 = payload_for(1, 16_384);
+
+    let tier = NvmeTier::open(config(&dir, "node.slab", 16, maxlen, false)).unwrap();
+    tier.write_batch(&[
+        NvmeBatchItem {
+            key: k0,
+            payload: &p0,
+            payload_crc32c: 0,
+            hlc_ts: 1,
+        },
+        NvmeBatchItem {
+            key: k1,
+            payload: &p1,
+            payload_crc32c: 0,
+            hlc_ts: 2,
+        },
+    ])
+    .unwrap();
+
+    // Warm dma_pool across all three read paths with valid magic, key, and CRCs.
+    let mut buf = Vec::new();
+    let mut scratch = vec![0u8; maxlen];
+    assert!(tier.read_one(k0, &mut buf).unwrap().is_some());
+    assert_eq!(buf, p0);
+    assert!(tier.read_one(k1, &mut buf).unwrap().is_some());
+    assert_eq!(buf, p1);
+    assert!(tier.read_batch(&[k0, k1]).unwrap().into_iter().all(|x| x.is_some()));
+    assert_eq!(tier.read_batch_verify(&[k0, k1], &mut scratch).unwrap().0, 2);
+
+    // Partial short read (0 < res < io_len) on k1 after truncating slab to 4096 B.
+    let slab_path = tier.slab_path().to_path_buf();
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&slab_path)
+        .unwrap();
+    f.set_len(4096).unwrap();
+    f.sync_all().unwrap();
+
+    assert_eq!(
+        tier.read_one(k1, &mut buf).unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        tier.read_batch(&[k1]).unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        tier.read_batch_verify(&[k1], &mut scratch).unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+
+    // EOF short read (res == 0) after truncating slab to 0 B must never return stale DMA bytes.
+    f.set_len(0).unwrap();
+    f.sync_all().unwrap();
+
+    assert_eq!(
+        tier.read_one(k0, &mut buf).unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        tier.read_batch(&[k0]).unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        tier.read_batch_verify(&[k0], &mut scratch).unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+}
