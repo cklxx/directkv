@@ -120,7 +120,7 @@ fn striped_write_and_verify_reads_routed_to_owner_disk() {
 
     // Delete routes to owner disk; subsequent read misses.
     let victim = keys[0];
-    assert!(tier.delete(victim));
+    assert!(tier.delete(victim).unwrap());
     assert!(!tier.contains(victim));
     assert!(tier.read_one(victim, &mut buf).unwrap().is_none());
     assert_eq!(tier.stats().stored_keys, n - 1);

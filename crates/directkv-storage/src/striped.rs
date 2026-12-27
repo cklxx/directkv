@@ -176,7 +176,7 @@ impl NvmeBackend for NvmeStripedTier {
         self.tiers[self.placement_disk(key)].read_one(key, out_buf)
     }
 
-    fn delete(&self, key: BlockKey) -> bool {
+    fn delete(&self, key: BlockKey) -> io::Result<bool> {
         self.tiers[self.placement_disk(key)].delete(key)
     }
 
@@ -194,6 +194,7 @@ impl NvmeBackend for NvmeStripedTier {
             agg.total_bytes_written += s.total_bytes_written;
             agg.total_bytes_read += s.total_bytes_read;
             agg.stored_keys += s.stored_keys;
+            agg.compact_errors += s.compact_errors;
         }
         agg
     }

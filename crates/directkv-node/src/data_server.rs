@@ -267,12 +267,11 @@ fn handle_connection(
             }
 
             DataOp::Delete => {
-                let deleted = storage.delete(key);
                 let mut resp = DataFrameHeader::new(DataOp::Delete, req.req_id, key, 0, 0, 0);
-                resp.status = if deleted {
-                    DataStatus::Ok as u16
-                } else {
-                    DataStatus::NotFound as u16
+                resp.status = match storage.delete(key) {
+                    Ok(true) => DataStatus::Ok as u16,
+                    Ok(false) => DataStatus::NotFound as u16,
+                    Err(_) => DataStatus::StorageErr as u16,
                 };
                 if stream.write_all(&resp.to_bytes()).is_err() {
                     break;

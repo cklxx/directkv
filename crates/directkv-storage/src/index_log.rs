@@ -28,6 +28,7 @@ const SNAP_HEADER_LEN: usize = 20;
 const SNAP_ENTRY_LEN: usize = 24;
 const SNAP_CRC_LEN: usize = 4;
 pub const DEFAULT_SNAPSHOT_EVERY: u64 = 2048;
+const POISONED_ERR_MSG: &str = "index log poisoned after prior I/O failure";
 
 #[derive(Debug, Clone, Copy)]
 pub struct IndexRecord {
@@ -63,6 +64,14 @@ pub struct ReplayedIndex {
     pub last_seq: u64,
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct IndexLogFaults {
+    pub fail_append_after_partial_bytes: Option<usize>,
+    pub fail_append_sync: bool,
+    pub fail_dir_sync: bool,
+}
+
 pub struct IndexLog {
     file: File,
     snap_path: PathBuf,
@@ -70,6 +79,9 @@ pub struct IndexLog {
     last_seq: u64,
     since_snapshot: u64,
     snapshot_every: u64,
+    poisoned: bool,
+    #[cfg(test)]
+    pub(crate) faults: IndexLogFaults,
 }
 
 fn sidecar_for(slab: &Path, suffix: &str) -> PathBuf {
@@ -219,6 +231,7 @@ impl IndexLog {
         // Truncate a torn tail (partial record or CRC failure at the end).
         if good_len < raw.len() {
             file.set_len(good_len as u64)?;
+            file.sync_all()?;
         }
 
         let log = Self {
@@ -228,25 +241,75 @@ impl IndexLog {
             last_seq,
             since_snapshot: applied,
             snapshot_every: snapshot_threshold(snapshot_every),
+            poisoned: false,
+            #[cfg(test)]
+            faults: IndexLogFaults::default(),
         };
         Ok((log, ReplayedIndex { snapshot, ops, last_seq }))
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.last_seq
     }
 
     pub fn should_compact(&self) -> bool {
         self.since_snapshot >= self.snapshot_every
     }
 
+    fn write_and_sync_append(&mut self, buf: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(partial) = self.faults.fail_append_after_partial_bytes {
+            let n = partial.min(buf.len());
+            if n > 0 {
+                self.file.write_all(&buf[..n])?;
+            }
+            return Err(io::Error::other("injected append write_all failure"));
+        }
+        self.file.write_all(buf)?;
+        #[cfg(test)]
+        if self.faults.fail_append_sync {
+            return Err(io::Error::other("injected append sync_all failure"));
+        }
+        self.file.sync_all()
+    }
+
+    fn sync_parent_dir(&self, parent: &Path) -> io::Result<()> {
+        #[cfg(test)]
+        if self.faults.fail_dir_sync {
+            return Err(io::Error::other("injected parent dir sync_all failure"));
+        }
+        let dir = File::open(parent)?;
+        dir.sync_all()
+    }
+
     /// Assign monotonic sequences, append the batch, and fsync so the index
     /// records survive a process crash / host power loss.
     pub fn append_batch(&mut self, records: &mut [IndexRecord]) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io::Error::other(POISONED_ERR_MSG));
+        }
+        if records.is_empty() {
+            return Ok(());
+        }
+        let orig_len = self.file.metadata()?.len();
+        let mut next_seq = self.last_seq;
         let mut buf = Vec::with_capacity(records.len() * RECORD_LEN);
         for rec in records.iter_mut() {
-            self.last_seq += 1;
-            rec.seq = self.last_seq;
+            next_seq += 1;
+            rec.seq = next_seq;
             buf.extend_from_slice(&encode_record(rec));
         }
-        self.file.write_all(&buf)?;
-        self.file.sync_all()?;
+        if let Err(e) = self.write_and_sync_append(&buf) {
+            let _ = self.file.set_len(orig_len);
+            let _ = self.file.sync_all();
+            self.poisoned = true;
+            return Err(e);
+        }
+        self.last_seq = next_seq;
         self.since_snapshot += records.len() as u64;
         Ok(())
     }
@@ -254,6 +317,9 @@ impl IndexLog {
     /// Atomically write a full-index snapshot and reset the log. Crash-safe:
     /// temp file fsync + rename + parent-directory fsync before log truncation.
     pub fn compact(&mut self, entries: &[SnapshotEntry]) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io::Error::other(POISONED_ERR_MSG));
+        }
         let mut body = Vec::with_capacity(SNAP_HEADER_LEN + entries.len() * SNAP_ENTRY_LEN + 4);
         body.extend_from_slice(&SNAP_MAGIC.to_le_bytes());
         body.extend_from_slice(&SNAP_VERSION.to_le_bytes());
@@ -268,18 +334,26 @@ impl IndexLog {
         let crc = crc32c_hw(&body);
         body.extend_from_slice(&crc.to_le_bytes());
 
-        {
+        let write_tmp = || -> io::Result<()> {
             let mut tmp = File::create(&self.tmp_path)?;
             tmp.write_all(&body)?;
-            tmp.sync_all()?;
+            tmp.sync_all()
+        };
+        if let Err(e) = write_tmp() {
+            let _ = std::fs::remove_file(&self.tmp_path);
+            return Err(e);
         }
-        std::fs::rename(&self.tmp_path, &self.snap_path)?;
-        if let Some(parent) = self.snap_path.parent() {
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
-            }
+        if let Err(e) = std::fs::rename(&self.tmp_path, &self.snap_path) {
+            let _ = std::fs::remove_file(&self.tmp_path);
+            return Err(e);
         }
+        let parent = match self.snap_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        self.sync_parent_dir(parent)?;
         self.file.set_len(0)?;
+        self.file.sync_all()?;
         self.since_snapshot = 0;
         Ok(())
     }
@@ -299,4 +373,153 @@ pub fn remove_sidecars(slab: &Path) {
         slab.with_file_name(format!("{}.idx.snap.tmp", name))
     };
     let _ = std::fs::remove_file(tmp);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_slab(tag: &str) -> (PathBuf, TempDir) {
+        let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "dkv-idxlog-unit-{}-{}-{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        (dir.join("node.slab"), TempDir(dir))
+    }
+
+    #[test]
+    fn compact_parent_dir_fsync_error_preserves_wal_and_is_retryable() {
+        let (slab, _guard) = temp_slab("dir-fsync");
+        let log_path = log_path_for(&slab);
+        let (mut log, _) = IndexLog::recover(&slab, 2).unwrap();
+
+        let mut recs = vec![
+            IndexRecord::upsert(0, BlockKey::new(1, 0), 0, 128),
+            IndexRecord::upsert(0, BlockKey::new(2, 0), 1, 256),
+        ];
+        log.append_batch(&mut recs).unwrap();
+        assert!(log.should_compact());
+        let wal_len_before = std::fs::metadata(&log_path).unwrap().len();
+        assert_eq!(wal_len_before, (2 * RECORD_LEN) as u64);
+
+        let entries = vec![
+            SnapshotEntry { key: BlockKey::new(1, 0), disk_slot: 0, payload_len: 128 },
+            SnapshotEntry { key: BlockKey::new(2, 0), disk_slot: 1, payload_len: 256 },
+        ];
+        log.faults.fail_dir_sync = true;
+        let err = log
+            .compact(&entries)
+            .expect_err("parent dir fsync failure must propagate");
+        assert!(err.to_string().contains("parent dir sync_all"));
+        assert!(!log.is_poisoned(), "compact failure must not poison log");
+        assert!(
+            log.should_compact(),
+            "since_snapshot must stay unchanged so compaction is retryable"
+        );
+        assert_eq!(
+            std::fs::metadata(&log_path).unwrap().len(),
+            wal_len_before,
+            "WAL must not be truncated before parent dir fsync succeeds"
+        );
+
+        // Retry after clearing fault must succeed and truncate WAL.
+        log.faults.fail_dir_sync = false;
+        log.compact(&entries).expect("retryable compact must succeed");
+        assert!(!log.should_compact());
+        assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
+        drop(log);
+
+        let (_reopened, replayed) = IndexLog::recover(&slab, 2).unwrap();
+        assert_eq!(replayed.snapshot.len(), 2);
+        assert!(replayed.ops.is_empty());
+        assert_eq!(replayed.last_seq, 2);
+    }
+
+    #[test]
+    fn append_partial_write_error_preserves_seq_rolls_back_and_poisons_log() {
+        let (slab, _guard) = temp_slab("partial-write");
+        let log_path = log_path_for(&slab);
+        let (mut log, _) = IndexLog::recover(&slab, 100).unwrap();
+
+        let mut good = vec![
+            IndexRecord::upsert(0, BlockKey::new(10, 0), 0, 64),
+            IndexRecord::upsert(0, BlockKey::new(11, 0), 1, 64),
+        ];
+        log.append_batch(&mut good).unwrap();
+        assert_eq!(log.last_seq(), 2);
+        let orig_len = std::fs::metadata(&log_path).unwrap().len();
+        assert_eq!(orig_len, (2 * RECORD_LEN) as u64);
+
+        log.faults.fail_append_after_partial_bytes = Some(13);
+        let mut doomed = vec![
+            IndexRecord::upsert(0, BlockKey::new(12, 0), 2, 64),
+            IndexRecord::upsert(0, BlockKey::new(13, 0), 3, 64),
+        ];
+        log.append_batch(&mut doomed)
+            .expect_err("injected partial write must fail");
+        assert_eq!(log.last_seq(), 2, "last_seq must not advance on error");
+        assert!(log.is_poisoned(), "log must be poisoned after append I/O error");
+        assert_eq!(
+            std::fs::metadata(&log_path).unwrap().len(),
+            orig_len,
+            "partial torn tail must be rolled back to orig_len"
+        );
+
+        // Subsequent mutations fail immediately while poisoned.
+        log.faults.fail_append_after_partial_bytes = None;
+        let mut later = vec![IndexRecord::upsert(0, BlockKey::new(14, 0), 4, 64)];
+        let err = log.append_batch(&mut later).expect_err("poisoned append must fail");
+        assert!(err.to_string().contains("poisoned"));
+        let err = log.compact(&[]).expect_err("poisoned compact must fail");
+        assert!(err.to_string().contains("poisoned"));
+        drop(log);
+
+        // Clean recovery via recover() restores exact pre-error state.
+        let (reopened, replayed) = IndexLog::recover(&slab, 100).unwrap();
+        assert!(!reopened.is_poisoned());
+        assert_eq!(replayed.last_seq, 2);
+        assert_eq!(replayed.ops.len(), 2);
+        assert_eq!(replayed.ops[0].key, BlockKey::new(10, 0));
+        assert_eq!(replayed.ops[1].key, BlockKey::new(11, 0));
+    }
+
+    #[test]
+    fn append_sync_error_preserves_seq_rolls_back_and_poisons_log() {
+        let (slab, _guard) = temp_slab("sync-err");
+        let log_path = log_path_for(&slab);
+        let (mut log, _) = IndexLog::recover(&slab, 100).unwrap();
+
+        let mut good = vec![IndexRecord::upsert(0, BlockKey::new(20, 0), 0, 64)];
+        log.append_batch(&mut good).unwrap();
+        let orig_len = std::fs::metadata(&log_path).unwrap().len();
+
+        log.faults.fail_append_sync = true;
+        let mut doomed = vec![IndexRecord::upsert(0, BlockKey::new(21, 0), 1, 64)];
+        log.append_batch(&mut doomed)
+            .expect_err("injected sync_all error must fail");
+        assert_eq!(log.last_seq(), 1);
+        assert!(log.is_poisoned());
+        assert_eq!(std::fs::metadata(&log_path).unwrap().len(), orig_len);
+        drop(log);
+
+        let (reopened, replayed) = IndexLog::recover(&slab, 100).unwrap();
+        assert!(!reopened.is_poisoned());
+        assert_eq!(replayed.last_seq, 1);
+        assert_eq!(replayed.ops.len(), 1);
+        assert_eq!(replayed.ops[0].key, BlockKey::new(20, 0));
+    }
 }
