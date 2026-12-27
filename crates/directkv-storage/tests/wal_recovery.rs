@@ -560,13 +560,13 @@ fn truncated_slab_fails_closed_across_all_read_paths() {
     assert!(tier.read_batch(&[k0, k1]).unwrap().into_iter().all(|x| x.is_some()));
     assert_eq!(tier.read_batch_verify(&[k0, k1], &mut scratch).unwrap().0, 2);
 
-    // Partial short read (0 < res < io_len) on k1 after truncating slab to 4096 B.
+    // Partial short read (res == 4096 < io_len) on slot-1 key k1 after truncating slab to slot_bytes + 4096 B.
     let slab_path = tier.slab_path().to_path_buf();
     let f = std::fs::OpenOptions::new()
         .write(true)
         .open(&slab_path)
         .unwrap();
-    f.set_len(4096).unwrap();
+    f.set_len(tier.slot_bytes() as u64 + 4096).unwrap();
     f.sync_all().unwrap();
 
     assert_eq!(
