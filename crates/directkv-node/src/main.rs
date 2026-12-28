@@ -1,12 +1,17 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use directkv_node::data_server::DEFAULT_IDLE_TIMEOUT;
 use directkv_node::{DirectKvNode, NodeConfig};
+
+static RUNNING: AtomicBool = AtomicBool::new(true);
+
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    RUNNING.store(false, Ordering::SeqCst);
+}
 
 #[derive(Debug, Clone)]
 struct CliArgs {
@@ -142,9 +147,28 @@ fn main() {
         stats.nvme.is_some(),
     );
 
-    let running = Arc::new(AtomicBool::new(true));
-    while running.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_secs(5));
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_shutdown_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_shutdown_signal as *const () as libc::sighandler_t,
+        );
+    }
+
+    while RUNNING.load(Ordering::Relaxed) {
+        // Poll in short slices so SIGTERM/SIGINT shutdown begins promptly.
+        for _ in 0..50 {
+            if !RUNNING.load(Ordering::Relaxed) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if !RUNNING.load(Ordering::Relaxed) {
+            break;
+        }
         let alive = node.gossip.membership.ring_snapshot().alive_count();
         let m = node.storage.metrics();
         println!(
@@ -159,6 +183,7 @@ fn main() {
             node.data_server.total_requests.load(Ordering::Relaxed),
         );
     }
+    node.shutdown();
 }
 
 #[cfg(test)]

@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex};
 
 use directkv_core::BlockKey;
 
-use crate::nvme_tier::{NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeStats, NvmeTier};
+use crate::nvme_tier::{
+    NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeStats, NvmeTier, SpillWriteResult,
+};
 
 pub struct NvmeStripedTier {
     tiers: Vec<Arc<NvmeTier>>,
@@ -142,6 +144,65 @@ impl NvmeStripedTier {
         }
     }
 
+    /// Fan out an internal spill batch across disks, returning per-item settled
+    /// outcomes so committed keys on healthy disks are released even when
+    /// another disk fails.
+    pub fn write_spill_batch(&self, items: &[NvmeBatchItem<'_>]) -> SpillWriteResult {
+        if self.tiers.len() == 1 {
+            return self.tiers[0].write_spill_batch(items);
+        }
+        let mut groups: Vec<Vec<usize>> = vec![Vec::new(); self.tiers.len()];
+        for (i, item) in items.iter().enumerate() {
+            groups[self.placement_disk(item.key)].push(i);
+        }
+        let settled = Mutex::new(vec![false; items.len()]);
+        let written = AtomicU64::new(0);
+        let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
+        std::thread::scope(|scope| {
+            for (disk, indices) in groups.into_iter().enumerate() {
+                if indices.is_empty() {
+                    continue;
+                }
+                let tier = &self.tiers[disk];
+                let settled = &settled;
+                let written = &written;
+                let first_err = &first_err;
+                scope.spawn(move || {
+                    let batch: Vec<NvmeBatchItem<'_>> = indices
+                        .iter()
+                        .map(|&i| NvmeBatchItem {
+                            key: items[i].key,
+                            payload: items[i].payload,
+                            payload_crc32c: items[i].payload_crc32c,
+                            hlc_ts: items[i].hlc_ts,
+                        })
+                        .collect();
+                    let res = tier.write_spill_batch(&batch);
+                    {
+                        let mut s = settled.lock().unwrap();
+                        for (pos, &orig) in indices.iter().enumerate() {
+                            if res.settled.get(pos).copied().unwrap_or(false) {
+                                s[orig] = true;
+                            }
+                        }
+                    }
+                    written.fetch_add(res.written as u64, Ordering::Relaxed);
+                    if let Some(e) = res.error {
+                        let mut g = first_err.lock().unwrap();
+                        if g.is_none() {
+                            *g = Some(e);
+                        }
+                    }
+                });
+            }
+        });
+        SpillWriteResult {
+            settled: settled.into_inner().unwrap(),
+            written: written.load(Ordering::Relaxed) as usize,
+            error: first_err.into_inner().unwrap(),
+        }
+    }
+
     /// Concurrent per-disk batched verify read with independent scratch buffers.
     pub fn read_batch_verify(&self, keys: &[BlockKey]) -> io::Result<(usize, u64)> {
         let mut groups: Vec<Vec<BlockKey>> = vec![Vec::new(); self.tiers.len()];
@@ -190,6 +251,10 @@ impl NvmeBackend for NvmeStripedTier {
             Ok(())
         })?;
         Ok(written.load(Ordering::Relaxed) as usize)
+    }
+
+    fn write_spill_batch(&self, items: &[NvmeBatchItem<'_>]) -> SpillWriteResult {
+        NvmeStripedTier::write_spill_batch(self, items)
     }
 
     fn read_one(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<Option<(u32, u64)>> {

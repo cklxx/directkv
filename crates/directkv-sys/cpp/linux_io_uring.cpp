@@ -327,25 +327,34 @@ int dkv_uring_submit_and_wait(
     r->pending_cqes += num_reqs;
 
     uint32_t flags = (min_complete > 0) ? IORING_ENTER_GETEVENTS : 0;
-    uint32_t submitted = 0;
+    // Track actual kernel consumption of SQEs via the kernel-updated sq_head;
+    // an EINTR/partial return may have already consumed entries even when
+    // `io_uring_enter` returns 0, so counting `ret` alone could spin or poison.
     int retries = 0;
-    while (submitted < num_reqs) {
-        uint32_t remaining = num_reqs - submitted;
+    for (;;) {
+        uint32_t sq_head_now = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
+        uint32_t remaining = tail - sq_head_now;
+        if (remaining == 0) break;
+        if (remaining > r->sq_entries) remaining = r->sq_entries;
         int ret = sys_io_uring_enter(r->ring_fd, remaining, min_complete, flags);
         if (ret < 0) {
             if (errno == EINTR) {
-                if (++retries >= kMaxEnterRetries) return poison_ring(r, -EIO);
+                uint32_t after = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
+                if (after != sq_head_now) {
+                    retries = 0;
+                } else if (++retries >= kMaxEnterRetries) {
+                    return poison_ring(r, -EIO);
+                }
                 continue;
             }
             return poison_ring(r, -errno);
         }
-        if (ret == 0) {
-            if (++retries >= kMaxEnterRetries) return poison_ring(r, -EIO);
-            continue;
+        uint32_t after = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
+        if (after != sq_head_now || ret > 0) {
+            retries = 0;
+        } else if (++retries >= kMaxEnterRetries) {
+            return poison_ring(r, -EIO);
         }
-        retries = 0;
-        uint32_t got = static_cast<uint32_t>(ret);
-        submitted += (got > remaining) ? remaining : got;
     }
 
     // Reap available CQEs

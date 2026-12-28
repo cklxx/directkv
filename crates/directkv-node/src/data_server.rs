@@ -45,14 +45,6 @@ pub struct DataServer {
 }
 
 impl DataServer {
-    pub fn start(
-        bind_addr: SocketAddr,
-        storage: Arc<StorageEngine>,
-        node_id: u32,
-    ) -> io::Result<Self> {
-        Self::start_with_idle_timeout(bind_addr, storage, node_id, DEFAULT_IDLE_TIMEOUT)
-    }
-
     /// Start the server with an explicit per-connection idle timeout.
     pub fn start_with_idle_timeout(
         bind_addr: SocketAddr,

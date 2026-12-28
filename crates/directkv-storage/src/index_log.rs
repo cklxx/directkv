@@ -183,6 +183,7 @@ pub(crate) struct IndexLogFaults {
     pub fail_append_after_partial_bytes: Option<usize>,
     pub fail_append_sync: bool,
     pub fail_dir_sync: bool,
+    pub fail_snapshot_rename: bool,
 }
 
 pub struct IndexLog {
@@ -329,7 +330,12 @@ pub fn parse_record(buf: &[u8]) -> Option<IndexRecord> {
 
 fn load_snapshot(path: &Path) -> io::Result<Option<(u64, u64, Vec<SnapshotEntry>)>> {
     match std::fs::metadata(path) {
-        Ok(m) if m.is_dir() => return Ok(None),
+        Ok(m) if m.is_dir() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "index snapshot path is a directory",
+            ));
+        }
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -427,10 +433,29 @@ fn snapshot_threshold(snapshot_every: u64) -> u64 {
     }
 }
 
+/// Fsync the parent directory of `path` so a newly created file's directory
+/// entry survives power loss.
+pub(crate) fn sync_parent_dir_for(path: &Path) -> io::Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dir = File::open(parent)?;
+    dir.sync_all()
+}
+
 impl IndexLog {
     /// Open (or create) the log after recovering its prefix. Returns the snapshot
     /// entries and post-snapshot ops that the tier must apply to its maps.
     pub fn recover(slab: &Path, snapshot_every: u64) -> io::Result<(Self, ReplayedIndex)> {
+        Self::recover_inner(slab, snapshot_every, false)
+    }
+
+    fn recover_inner(
+        slab: &Path,
+        snapshot_every: u64,
+        fail_new_log_dir_sync: bool,
+    ) -> io::Result<(Self, ReplayedIndex)> {
         let log_path = log_path_for(slab);
         let snap_path = snapshot_path_for(slab);
         let tmp_path = tmp_path_for(slab);
@@ -440,11 +465,24 @@ impl IndexLog {
             None => (0, 0, Vec::new()),
         };
 
+        let log_existed = match std::fs::metadata(&log_path) {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
             .open(&log_path)?;
+        if !log_existed {
+            if fail_new_log_dir_sync {
+                return Err(io::Error::other(
+                    "injected new log parent dir sync_all failure",
+                ));
+            }
+            sync_parent_dir_for(&log_path)?;
+        }
 
         let mut raw = Vec::new();
         file.read_to_end(&mut raw)?;
@@ -591,6 +629,14 @@ impl IndexLog {
         dir.sync_all()
     }
 
+    fn rename_snapshot(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.faults.fail_snapshot_rename {
+            return Err(io::Error::other("injected snapshot rename failure"));
+        }
+        std::fs::rename(&self.tmp_path, &self.snap_path)
+    }
+
     /// Assign monotonic sequences, append the batch, and fsync so the index
     /// records survive a process crash / host power loss.
     pub fn append_batch(&mut self, records: &mut [IndexRecord]) -> io::Result<()> {
@@ -652,7 +698,7 @@ impl IndexLog {
             let _ = std::fs::remove_file(&self.tmp_path);
             return Err(e);
         }
-        if let Err(e) = std::fs::rename(&self.tmp_path, &self.snap_path) {
+        if let Err(e) = self.rename_snapshot() {
             let _ = std::fs::remove_file(&self.tmp_path);
             return Err(e);
         }
@@ -833,6 +879,32 @@ mod tests {
         assert_eq!(replayed.last_seq, 1);
         assert_eq!(replayed.ops.len(), 1);
         assert_eq!(replayed.ops[0].key, BlockKey::new(20, 0));
+    }
+
+    #[test]
+    fn snapshot_path_is_a_directory_fails_closed() {
+        let (slab, _guard) = temp_slab("snap-dir");
+        std::fs::create_dir(snapshot_path_for(&slab)).unwrap();
+        let err = IndexLog::recover(&slab, 100)
+            .err()
+            .expect("directory at snapshot path must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn new_log_creation_fsyncs_parent_dir_and_propagates_failure() {
+        let (slab, _guard) = temp_slab("new-log-dirsync");
+        let err = IndexLog::recover_inner(&slab, 100, true)
+            .err()
+            .expect("injected new-log parent dir fsync failure must propagate");
+        assert!(err.to_string().contains("injected new log parent dir"));
+        assert!(
+            log_path_for(&slab).exists(),
+            "log file is created before the parent dir fsync"
+        );
+        // A second recover sees an existing log and no longer needs creation sync.
+        let (_log, _replayed) =
+            IndexLog::recover_inner(&slab, 100, true).expect("existing log skips create fsync");
     }
 
     #[test]
