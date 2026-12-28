@@ -53,6 +53,9 @@ impl Shard {
     fn insert(&mut self, key: BlockKey, data: Vec<u8>, crc: u32, hlc_ts: u64) {
         let cost = entry_cost(data.len());
         if self.max_bytes == 0 || cost > self.max_bytes {
+            // An oversized refresh must invalidate any stale cached entry for
+            // this key rather than leaving the older value live.
+            self.remove(key);
             return;
         }
         if let Some(old) = self.map.remove(&key) {
@@ -224,6 +227,30 @@ mod tests {
         assert_eq!(cache.get(key, &mut out), None);
         // Removing a missing key is a no-op.
         cache.remove(key);
+    }
+
+    #[test]
+    fn oversized_refresh_removes_stale_cached_entry() {
+        // Per-shard capacity = 400 bytes; key hashes to shard 0.
+        let cache = L0ClientCache::new(64 * 400);
+        let key = BlockKey { lo: 0, hi: 0xAA };
+        assert_eq!(L0ClientCache::shard_idx(key), 0);
+        cache.put(key, vec![1u8; 64], 11, 1);
+        let mut out = Vec::new();
+        assert_eq!(cache.get(key, &mut out), Some((11, 1)));
+        assert_eq!(out, vec![1u8; 64]);
+
+        // Oversized refresh for the same key exceeds the per-shard capacity
+        // and must invalidate the stale value instead of retaining it.
+        cache.put(key, vec![2u8; 400], 22, 2);
+        assert!(
+            cache.get(key, &mut out).is_none(),
+            "oversized refresh must evict stale cached entry"
+        );
+        let shard = cache.shards[0].read();
+        assert!(shard.map.is_empty());
+        assert_eq!(shard.bytes, 0);
+        assert!(shard.order.is_empty());
     }
 
     #[test]

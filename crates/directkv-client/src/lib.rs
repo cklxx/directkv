@@ -982,6 +982,15 @@ fn bind_udp_for_target(target: &SocketAddr) -> io::Result<UdpSocket> {
 
 static SNAPSHOT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[inline]
+fn topology_status_rank(status: NodeStatus) -> u8 {
+    match status {
+        NodeStatus::Alive => 1,
+        NodeStatus::Suspect => 2,
+        NodeStatus::Dead => 3,
+    }
+}
+
 fn refresh_topology_once(
     seeds: &[SocketAddr],
     ring_lock: &RwLock<ConsistentHashRing>,
@@ -1104,6 +1113,14 @@ fn refresh_topology_once(
         shm_name: String::new(),
     };
     let table = MembershipTable::new(sentinel, Duration::from_secs(60), Duration::from_secs(120));
+    // MembershipTable rejects indirect endpoint/metadata rewrites of an
+    // already-known member, so admit each node's CRDT winner (highest
+    // incarnation, then Dead > Suspect > Alive) first when merging snapshots.
+    collected_members.sort_by(|a, b| {
+        b.incarnation
+            .cmp(&a.incarnation)
+            .then_with(|| topology_status_rank(b.status).cmp(&topology_status_rank(a.status)))
+    });
     table.merge_members(collected_members, None);
     let mut new_ring = table.ring_snapshot();
     new_ring.nodes.remove(&sentinel_id);

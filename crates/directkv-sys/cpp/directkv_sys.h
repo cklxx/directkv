@@ -93,8 +93,9 @@ void      dkv_uring_destroy(DkvUring* ring);
 // Open a file with O_DIRECT | O_RDWR | O_CREAT and optionally preallocate `size_bytes`.
 int dkv_open_direct_file(const char* path, uint64_t prealloc_bytes, int* out_is_direct);
 
-// Submit a batch of async O_DIRECT read/write requests and wait for at least
-// `min_complete` completions. Returns number of CQEs written to `out_cqes`, or < 0 on errno.
+// Submit a batch of async O_DIRECT read/write requests and wait for ALL
+// `num_reqs` completions (`min_complete` must equal `num_reqs`). Returns
+// number of CQEs written to `out_cqes`, or < 0 on errno.
 int dkv_uring_submit_and_wait(
     DkvUring*       ring,
     const DkvIoReq* reqs,

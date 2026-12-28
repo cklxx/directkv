@@ -493,7 +493,13 @@ impl IndexLog {
         }
 
         let mut raw = Vec::new();
-        file.read_to_end(&mut raw)?;
+        if let Err(e) = file.read_to_end(&mut raw) {
+            if !log_existed {
+                drop(file);
+                let _ = std::fs::remove_file(&log_path);
+            }
+            return Err(e);
+        }
 
         let mut ops = Vec::new();
         let mut last_seq = snap_seq;

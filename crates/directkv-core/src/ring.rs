@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use crate::key::{mix64, BlockKey};
 use crate::protocol::{NodeDescriptor, NodeStatus};
 
-pub const DEFAULT_VNODES_PER_NODE: u32 = 128;
 pub const MAX_REPLICAS: usize = 8;
 
 /// Stack-allocated preference list of replica `node_id`s (zero heap allocation on hot path).

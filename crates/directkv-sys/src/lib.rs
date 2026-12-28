@@ -353,8 +353,12 @@ impl IoUringEngine {
         Ok((fd, is_direct != 0))
     }
 
-    /// Submit a batch of async I/O requests and wait for at least `min_complete`
-    /// completions. Returns the number of CQEs written into `out_cqes`.
+    /// Submit a batch of async I/O requests and wait for every request in
+    /// `reqs` to complete. Returns the number of CQEs written into `out_cqes`.
+    ///
+    /// `min_complete` must equal `reqs.len()`: returning before all submitted
+    /// requests complete would leave in-flight kernel DMA referencing caller
+    /// buffers that Rust may free as soon as this call returns.
     ///
     /// # Safety
     /// For every request in `reqs`, `buf` must point to at least `len` writable
@@ -378,10 +382,10 @@ impl IoUringEngine {
                 "reqs length must not exceed out_cqes length",
             ));
         }
-        if min_complete > reqs.len() as u32 {
+        if min_complete != reqs.len() as u32 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "min_complete must not exceed reqs length",
+                "min_complete must equal reqs length to drain all in-flight DMA",
             ));
         }
         if min_complete > out_cqes.len() as u32 {
@@ -693,14 +697,15 @@ mod tests {
             // min_complete > reqs.len()
             let err = ring.submit_and_wait(&[req], &mut cqes, 2).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            // Partial min_complete < reqs.len() must be rejected so caller
+            // buffers can never remain referenced by in-flight kernel DMA.
+            let err = ring.submit_and_wait(&two, &mut cqes, 1).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
             // reqs.len() > out_cqes.len()
             let err = ring.submit_and_wait(&two, &mut one_cqe, 1).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-            // min_complete > out_cqes.len()
+            // min_complete != reqs.len() when reqs is empty.
             let err = ring.submit_and_wait(&empty, &mut cqes, 1).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-            // min_complete > reqs.len() even when out_cqes is large enough
-            let err = ring.submit_and_wait(&[req], &mut cqes, 2).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
             // Valid empty batch.
             assert_eq!(ring.submit_and_wait(&empty, &mut cqes, 0).unwrap(), 0);
@@ -708,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn uring_back_to_back_batches_with_partial_min_complete() {
+    fn uring_back_to_back_batches_require_full_completion() {
         let mut ring = IoUringEngine::new(8).expect("io_uring_create");
         let base_dir = if std::path::Path::new("/data00").is_dir() {
             std::path::PathBuf::from("/data00")
@@ -752,11 +757,14 @@ mod tests {
             },
         ];
         let mut cqes = [DkvIoCqe::default(); 4];
-        // Ask for only 1 completion of a 2-request batch: the 2nd CQE may be left
-        // pending and must be drained before the next batch is submitted.
+        // Partial min_complete is rejected: all submitted buffers must finish
+        // before returning so kernel DMA cannot reference freed caller memory.
         // SAFETY: buffers are live DDR regions and cqes.len() >= wreqs.len().
-        let n = unsafe { ring.submit_and_wait(&wreqs, &mut cqes, 1) }.expect("first write batch");
-        assert!((1..=2).contains(&n));
+        let err = unsafe { ring.submit_and_wait(&wreqs, &mut cqes, 1) }.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // SAFETY: buffers are live DDR regions and cqes.len() >= wreqs.len().
+        let n = unsafe { ring.submit_and_wait(&wreqs, &mut cqes, 2) }.expect("first write batch");
+        assert_eq!(n, 2);
 
         let rreqs = [
             DkvIoReq {
@@ -862,5 +870,34 @@ mod tests {
             .expect_err("existing non-empty truncated slab must still fail closed");
         assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
         let _ = std::fs::remove_file(&trunc);
+    }
+
+    #[test]
+    fn open_direct_file_unlinks_new_slab_on_prealloc_failure() {
+        let base_dir = if std::path::Path::new("/data00").is_dir() {
+            std::path::PathBuf::from("/data00")
+        } else {
+            std::env::temp_dir()
+        };
+        let path = base_dir.join(format!("dkv_prealloc_fail_{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let path_str = path.to_string_lossy().into_owned();
+
+        // u64::MAX overflows off_t, so fallocate/ftruncate fail after the
+        // brand-new file is created; it must be unlinked before returning.
+        let err = IoUringEngine::open_direct_file(&path_str, u64::MAX)
+            .expect_err("overflowing prealloc must fail");
+        assert!(err.raw_os_error().is_some());
+        assert!(
+            !path.exists(),
+            "newly created slab must be unlinked on preallocation failure"
+        );
+
+        // A retry with valid geometry recreates the file cleanly.
+        let (fd, _is_direct) =
+            IoUringEngine::open_direct_file(&path_str, 64 * 1024).expect("retry succeeds");
+        assert!(path.exists());
+        unsafe { libc::close(fd) };
+        let _ = std::fs::remove_file(&path);
     }
 }

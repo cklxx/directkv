@@ -445,8 +445,9 @@ impl StorageEngine {
         self.gc_floor_hlc.load(Ordering::Acquire)
     }
 
-    /// Advance the engine floor and durably persist it through the NVMe
-    /// backend before the caller prunes any key state that relies on it.
+    /// Durably persist the floor through the NVMe backend BEFORE advancing the
+    /// in-memory floor, so a persistence failure leaves memory and tombstones
+    /// intact (callers must not prune any state that relies on it).
     fn raise_gc_floor(&self, hlc: u64) -> io::Result<()> {
         if hlc == 0 {
             return Ok(());
@@ -457,13 +458,14 @@ impl StorageEngine {
                 "gc floor must be strictly below u64::MAX",
             ));
         }
-        let prev = self.gc_floor_hlc.fetch_max(hlc, Ordering::AcqRel);
-        let new_floor = prev.max(hlc);
+        let cur = self.gc_floor_hlc.load(Ordering::Acquire);
+        let new_floor = cur.max(hlc);
         if let Some(backend) = &self.nvme {
             if backend.gc_floor_hlc() < new_floor {
                 backend.advance_gc_floor_hlc(new_floor)?;
             }
         }
+        self.gc_floor_hlc.fetch_max(new_floor, Ordering::AcqRel);
         Ok(())
     }
 
@@ -584,7 +586,9 @@ impl StorageEngine {
         // Batch the durable floor advance: one WAL fsync for the entire pass
         // instead of one fsync per pruned key under the eviction fence.
         if self.raise_gc_floor(max_floor).is_err() {
-            // Cannot safely prune any planned state without a durable floor.
+            // Cannot safely prune any planned state without a durable floor;
+            // keep retrying promptly instead of waiting a full GC interval.
+            self.gc_pending.store(true, Ordering::Release);
             return 0;
         }
         let mut removed = 0usize;
@@ -1028,6 +1032,7 @@ mod tests {
         read_release: bool,
         gc_floor: u64,
         advance_floor_calls: usize,
+        fail_advance_floor: bool,
         read_calls: HashMap<BlockKey, usize>,
     }
 
@@ -1054,6 +1059,7 @@ mod tests {
                     read_release: false,
                     gc_floor: 0,
                     advance_floor_calls: 0,
+                    fail_advance_floor: false,
                     read_calls: HashMap::new(),
                 }),
                 cv: Condvar::new(),
@@ -1149,6 +1155,10 @@ mod tests {
 
         fn advance_floor_calls(&self) -> usize {
             self.state.lock().unwrap().advance_floor_calls
+        }
+
+        fn set_fail_advance_floor(&self, fail: bool) {
+            self.state.lock().unwrap().fail_advance_floor = fail;
         }
     }
 
@@ -1270,6 +1280,9 @@ mod tests {
         fn advance_gc_floor_hlc(&self, floor: u64) -> io::Result<()> {
             let mut st = self.state.lock().unwrap();
             st.advance_floor_calls += 1;
+            if st.fail_advance_floor {
+                return Err(io::Error::other("injected WAL gc_floor persist failure"));
+            }
             if floor > st.gc_floor {
                 st.gc_floor = floor;
             }
@@ -2403,6 +2416,48 @@ mod tests {
         // Stale put at the pruned tombstone HLC is rejected; newer succeeds.
         assert!(!engine.put(key, &payload, None, 200).unwrap().applied);
         assert!(engine.put(key, &payload, None, 201).unwrap().applied);
+    }
+
+    #[test]
+    fn p1_4_gc_floor_persist_failure_does_not_advance_floor_or_prune_tombstones() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 4, 4);
+        let key = test_key(840);
+        let payload = test_payload(840, 256);
+        assert!(engine.put(key, &payload, None, 100).unwrap().applied);
+        assert!(engine.delete(key, 300).unwrap());
+        let states_before = engine.key_state_total();
+        assert!(states_before >= 1);
+
+        // Simulate durable WAL persist failure for the GC floor.
+        fake.set_fail_advance_floor(true);
+        assert_eq!(engine.gc_key_states_with_cap(0), 0);
+        assert_eq!(
+            engine.gc_floor_hlc(),
+            0,
+            "in-memory floor must not advance when durable persist fails"
+        );
+        assert_eq!(fake.gc_floor_hlc(), 0);
+        assert_eq!(
+            engine.key_state_total(),
+            states_before,
+            "tombstones/watermarks must not be pruned on failed floor persist"
+        );
+        assert_eq!(engine.tombstone_ts(key), Some(300));
+        assert!(
+            engine.gc_pending.load(Ordering::Acquire),
+            "failed GC must flag gc_pending for prompt retry"
+        );
+
+        // Retry after persistence recovers must prune and advance both floors.
+        fake.set_fail_advance_floor(false);
+        let removed = engine.gc_key_states_with_cap(0);
+        assert_eq!(removed, states_before);
+        assert_eq!(engine.gc_floor_hlc(), 300);
+        assert_eq!(fake.gc_floor_hlc(), 300);
+        assert_eq!(engine.tombstone_ts(key), None);
+        assert!(engine.not_found_hlc(key) >= 300);
+        assert!(!engine.gc_pending.load(Ordering::Acquire));
     }
 
     #[test]
