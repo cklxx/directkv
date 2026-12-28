@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use directkv_core::protocol::MAX_CONTROL_MEMBERS;
+use directkv_core::protocol::{MAX_CONTROL_MEMBERS, MAX_SHM_NAME_LEN};
 use directkv_core::{ControlMsg, NodeDescriptor, NodeStatus};
 use parking_lot::Mutex;
 
@@ -464,7 +464,9 @@ fn bounded_members_capped(
                 break;
             }
             if !try_push_member(&mut out, &mut size, max, suspects[(start + k) % n].clone()) {
-                break;
+                // One entry that does not fit must not hide later smaller
+                // entries; skip it and keep filling the packet.
+                continue;
             }
             taken += 1;
         }
@@ -481,7 +483,7 @@ fn bounded_members_capped(
                 break;
             }
             if !try_push_member(&mut out, &mut size, max, alive[(start + k) % n].clone()) {
-                break;
+                continue;
             }
             taken += 1;
         }
@@ -514,6 +516,10 @@ fn handle_control_msg(
             if sender_desc.control_addr.port() == 0 || sender_desc.control_addr != src {
                 return;
             }
+            if sender_desc.incarnation == u64::MAX || sender_desc.shm_name.len() > MAX_SHM_NAME_LEN
+            {
+                return;
+            }
             let owner = membership.member_by_control_addr(src);
             if let Some(owner) = &owner {
                 if owner.node_id != from_id {
@@ -524,7 +530,17 @@ fn handle_control_msg(
             if !state.allow_ping_from(src, now, owner.is_some()) {
                 return;
             }
-            let accepted = membership.merge_member(sender_desc, true);
+            // Never let an unrelated control endpoint hijack an existing
+            // Alive/Suspect node's identity. A truly restarted node first
+            // transitions through Dead (or reuses its same control_addr).
+            let allow_merge = match membership.member_by_node_id(from_id) {
+                Some(existing) => {
+                    existing.control_addr == sender_desc.control_addr
+                        || existing.status == NodeStatus::Dead
+                }
+                None => true,
+            };
+            let accepted = allow_merge && membership.merge_member(sender_desc, true);
             if accepted {
                 membership.mark_heard(from_id);
             }
@@ -1562,6 +1578,128 @@ mod tests {
             );
         }
         assert_eq!(seen.len(), 121);
+    }
+
+    #[test]
+    fn unrelated_udp_socket_cannot_hijack_alive_or_suspect_node() {
+        for suspect in [false, true] {
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let table = MembershipTable::new(
+                desc(1, sock.local_addr().unwrap()),
+                Duration::from_millis(400),
+                Duration::from_millis(900),
+            );
+            let victim_addr: SocketAddr = "127.0.0.1:46001".parse().unwrap();
+            let original = desc(2, victim_addr);
+            assert!(table.merge_member(original.clone(), false));
+            if suspect {
+                let mut s = original.clone();
+                s.status = NodeStatus::Suspect;
+                assert!(table.merge_member(s, false));
+            }
+
+            let attacker = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let attacker_addr = attacker.local_addr().unwrap();
+            let mut state = GossipState::new();
+
+            // Even a strictly higher incarnation and arbitrary RDMA/SHM
+            // metadata from an unrelated socket must not move the endpoint.
+            let mut forged = original.clone();
+            forged.control_addr = attacker_addr;
+            forged.data_addr = "127.0.0.1:46002".parse().unwrap();
+            forged.arena_id = 0xBAD;
+            forged.rkey = 0xDEAD;
+            forged.arena_len = 1 << 30;
+            forged.num_slots = 1;
+            forged.slot_stride = 64;
+            forged.numa_node = 3;
+            forged.shm_name = "/hijack".into();
+            forged.incarnation = 7;
+            for incarnation in [7u64, u64::MAX - 1, u64::MAX] {
+                forged.incarnation = incarnation;
+                let msg = ControlMsg::Ping {
+                    from_id: 2,
+                    seq: incarnation,
+                    epoch: 0,
+                    sender_desc: forged.clone(),
+                };
+                handle_control_msg(&sock, &table, attacker_addr, msg, &mut state);
+            }
+
+            let snap = table.ring_snapshot();
+            let kept = snap.get_node(2).expect("victim must remain");
+            assert_eq!(kept.control_addr, original.control_addr);
+            assert_eq!(kept.data_addr, original.data_addr);
+            assert_eq!(kept.arena_id, original.arena_id);
+            assert_eq!(kept.rkey, original.rkey);
+            assert_eq!(kept.arena_len, original.arena_len);
+            assert_eq!(kept.num_slots, original.num_slots);
+            assert_eq!(kept.slot_stride, original.slot_stride);
+            assert_eq!(kept.numa_node, original.numa_node);
+            assert_eq!(kept.shm_name, original.shm_name);
+            assert!(
+                kept.incarnation < u64::MAX,
+                "node incarnation must never be pinned at u64::MAX"
+            );
+            assert_eq!(
+                kept.status,
+                if suspect {
+                    NodeStatus::Suspect
+                } else {
+                    NodeStatus::Alive
+                },
+                "attacker must not alter status"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_shm_name_is_rejected_and_cannot_hide_higher_id_members() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        // Oversized shm_name descriptor is rejected at merge/ingress.
+        let oversized_addr: SocketAddr = "127.0.0.1:47001".parse().unwrap();
+        let mut oversized = desc(9, oversized_addr);
+        oversized.shm_name = "x".repeat(MAX_SHM_NAME_LEN + 1);
+        assert!(!table.merge_member(oversized.clone(), true));
+        let mut state = GossipState::new();
+        let ping = ControlMsg::Ping {
+            from_id: 9,
+            seq: 1,
+            epoch: 0,
+            sender_desc: oversized.clone(),
+        };
+        handle_control_msg(&sock, &table, oversized_addr, ping, &mut state);
+        assert!(table.ring_snapshot().get_node(9).is_none());
+
+        // Fill the datagram budget with max-size valid descriptors, followed
+        // by one that does not fit and then a smaller higher-ID descriptor:
+        // skipping the non-fitting entry must let the higher ID through.
+        for id in 2..=191u32 {
+            let mut d = desc(
+                id,
+                format!("127.0.0.1:{}", 20000 + (id % 20000))
+                    .parse()
+                    .unwrap(),
+            );
+            d.shm_name = "s".repeat(MAX_SHM_NAME_LEN);
+            assert!(table.merge_member(d, false), "member {id} admitted");
+        }
+        let small = desc(192, "127.0.0.1:39192".parse().unwrap());
+        assert!(table.merge_member(small, false));
+        let members = bounded_members(&table);
+        assert!(
+            !members.iter().any(|m| m.node_id == 191),
+            "oversized entry must not fit"
+        );
+        assert!(
+            members.iter().any(|m| m.node_id == 192),
+            "smaller higher-ID member must not be hidden behind a non-fitting entry"
+        );
     }
 
     #[test]

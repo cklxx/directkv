@@ -257,21 +257,25 @@ fn handle_connection(
                     None
                 };
                 let mut resp = DataFrameHeader::new(DataOp::Put, req.req_id, key, 0, 0, req.hlc_ts);
-                match storage.put(key, &rx_payload[..plen], exp_crc, req.hlc_ts) {
-                    Ok(pr) if pr.applied => {
-                        resp.status = DataStatus::Ok as u16;
-                        resp.payload_crc32c = pr.payload_crc32c;
-                        resp.slot_idx = pr.slot_idx;
-                        resp.slot_gen_lo = (pr.slot_gen & 0xFFFF_FFFF) as u32;
-                    }
-                    Ok(_) => {
-                        resp.status = DataStatus::Stale as u16;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                        resp.status = DataStatus::CrcMismatch as u16;
-                    }
-                    Err(_) => {
-                        resp.status = DataStatus::StorageErr as u16;
+                if req.hlc_ts == 0 || req.hlc_ts == u64::MAX {
+                    resp.status = DataStatus::BadRequest as u16;
+                } else {
+                    match storage.put(key, &rx_payload[..plen], exp_crc, req.hlc_ts) {
+                        Ok(pr) if pr.applied => {
+                            resp.status = DataStatus::Ok as u16;
+                            resp.payload_crc32c = pr.payload_crc32c;
+                            resp.slot_idx = pr.slot_idx;
+                            resp.slot_gen_lo = (pr.slot_gen & 0xFFFF_FFFF) as u32;
+                        }
+                        Ok(_) => {
+                            resp.status = DataStatus::Stale as u16;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                            resp.status = DataStatus::CrcMismatch as u16;
+                        }
+                        Err(_) => {
+                            resp.status = DataStatus::StorageErr as u16;
+                        }
                     }
                 }
                 if stream.write_all(&resp.to_bytes()).is_err() {
@@ -297,7 +301,7 @@ fn handle_connection(
                     }
                     Ok(None) => {
                         resp.status = DataStatus::NotFound as u16;
-                        resp.hlc_ts = storage.tombstone_ts(key).unwrap_or(0);
+                        resp.hlc_ts = storage.not_found_hlc(key);
                         if stream.write_all(&resp.to_bytes()).is_err() {
                             break;
                         }
@@ -347,12 +351,16 @@ fn handle_connection(
 
             DataOp::Delete => {
                 let mut resp = DataFrameHeader::new(DataOp::Delete, req.req_id, key, 0, 0, 0);
-                resp.status = match storage.delete(key, req.hlc_ts) {
-                    Ok(true) => DataStatus::Ok as u16,
-                    Ok(false) => DataStatus::NotFound as u16,
-                    Err(_) => DataStatus::StorageErr as u16,
-                };
-                resp.hlc_ts = storage.tombstone_ts(key).unwrap_or(0);
+                if req.hlc_ts == 0 || req.hlc_ts == u64::MAX {
+                    resp.status = DataStatus::BadRequest as u16;
+                } else {
+                    resp.status = match storage.delete(key, req.hlc_ts) {
+                        Ok(true) => DataStatus::Ok as u16,
+                        Ok(false) => DataStatus::NotFound as u16,
+                        Err(_) => DataStatus::StorageErr as u16,
+                    };
+                    resp.hlc_ts = storage.not_found_hlc(key);
+                }
                 if stream.write_all(&resp.to_bytes()).is_err() {
                     break;
                 }
@@ -589,6 +597,53 @@ mod tests {
             client.read_exact(&mut body).unwrap();
         }
         (resp, body)
+    }
+
+    fn send_delete(addr: SocketAddr, key: BlockKey, hlc_ts: u64) -> DataFrameHeader {
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let hdr = DataFrameHeader::new(DataOp::Delete, 1, key, 0, 0, hlc_ts);
+        client.write_all(&hdr.to_bytes()).unwrap();
+        let mut reply = [0u8; DATA_HEADER_LEN];
+        client.read_exact(&mut reply).unwrap();
+        DataFrameHeader::from_bytes(&reply).unwrap()
+    }
+
+    #[test]
+    fn poison_and_zero_hlc_mutations_return_bad_request() {
+        let mut cfg = NodeConfig::local_default(1, 8, 4096);
+        cfg.enable_shm_rdma = false;
+        cfg.try_mlock = false;
+        let node = DirectKvNode::start(cfg).unwrap();
+        let addr = node.data_server.local_addr;
+        let key = BlockKey::from_bytes(78, b"server-hlc-sentinel");
+        let payload = vec![0x5Au8; 128];
+
+        for bad_hlc in [0u64, u64::MAX] {
+            let put_reply = send_put(addr, key, bad_hlc, &payload);
+            assert_eq!(
+                DataStatus::from_u16(put_reply.status),
+                DataStatus::BadRequest,
+                "put hlc={bad_hlc} must be BadRequest"
+            );
+            let del_reply = send_delete(addr, key, bad_hlc);
+            assert_eq!(
+                DataStatus::from_u16(del_reply.status),
+                DataStatus::BadRequest,
+                "delete hlc={bad_hlc} must be BadRequest"
+            );
+        }
+        let (resp, _) = send_get(addr, key);
+        assert_eq!(DataStatus::from_u16(resp.status), DataStatus::NotFound);
+        // Valid mutation still succeeds afterwards.
+        let ok = send_put(addr, key, 10, &payload);
+        assert_eq!(DataStatus::from_u16(ok.status), DataStatus::Ok);
+        let (resp, body) = send_get(addr, key);
+        assert_eq!(DataStatus::from_u16(resp.status), DataStatus::Ok);
+        assert_eq!(body, payload);
+        assert_eq!(resp.hlc_ts, 10);
     }
 
     #[test]

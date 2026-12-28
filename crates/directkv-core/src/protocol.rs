@@ -28,6 +28,14 @@ pub const MIN_DESCRIPTOR_LEN: usize = 61;
 /// Hard cap on the number of descriptors carried in a single control message.
 pub const MAX_CONTROL_MEMBERS: usize = 512;
 
+/// Hard cap on `NodeDescriptor::shm_name` bytes. Bounds descriptor size so a
+/// single oversized entry can never consume a control datagram's member budget.
+pub const MAX_SHM_NAME_LEN: usize = 255;
+
+/// Maximum wire size of an encoded `NodeDescriptor` (IPv6 addresses, max shm_name).
+pub const MAX_DESCRIPTOR_LEN: usize =
+    4 + 8 + 8 + 1 + 19 + 19 + 4 + 4 + 8 + 4 + 4 + 2 + MAX_SHM_NAME_LEN;
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeStatus {
@@ -116,6 +124,12 @@ impl NodeDescriptor {
         let num_slots = read_u32(buf, pos)?;
         let slot_stride = read_u32(buf, pos)?;
         let slen = read_u16(buf, pos)? as usize;
+        if slen > MAX_SHM_NAME_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "descriptor shm_name exceeds maximum length",
+            ));
+        }
         if *pos + slen > buf.len() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -688,6 +702,55 @@ mod tests {
             assert_eq!(desc.encoded_len(), encoded.len());
             assert!(encoded.len() >= MIN_DESCRIPTOR_LEN);
         }
+    }
+
+    #[test]
+    fn decode_rejects_oversized_shm_name_descriptor() {
+        let desc = NodeDescriptor {
+            node_id: 3,
+            arena_id: 1,
+            incarnation: 1,
+            status: NodeStatus::Alive,
+            control_addr: "127.0.0.1:17001".parse().unwrap(),
+            data_addr: "127.0.0.1:18001".parse().unwrap(),
+            numa_node: -1,
+            rkey: 0,
+            arena_len: 4096,
+            num_slots: 4,
+            slot_stride: 1024,
+            shm_name: "x".repeat(MAX_SHM_NAME_LEN + 1),
+        };
+        let msg = ControlMsg::Ping {
+            from_id: 3,
+            seq: 1,
+            epoch: 0,
+            sender_desc: desc,
+        };
+        let err = ControlMsg::decode(&msg.encode()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // A descriptor at the exact maximum still decodes.
+        let ok_desc = NodeDescriptor {
+            node_id: 4,
+            arena_id: 1,
+            incarnation: 1,
+            status: NodeStatus::Alive,
+            control_addr: "127.0.0.1:17001".parse().unwrap(),
+            data_addr: "127.0.0.1:18001".parse().unwrap(),
+            numa_node: -1,
+            rkey: 0,
+            arena_len: 4096,
+            num_slots: 4,
+            slot_stride: 1024,
+            shm_name: "x".repeat(MAX_SHM_NAME_LEN),
+        };
+        let ok = ControlMsg::Ping {
+            from_id: 4,
+            seq: 1,
+            epoch: 0,
+            sender_desc: ok_desc,
+        };
+        assert!(ControlMsg::decode(&ok.encode()).is_ok());
     }
 
     #[test]

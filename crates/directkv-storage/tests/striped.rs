@@ -80,7 +80,7 @@ fn striped_write_and_verify_reads_routed_to_owner_disk() {
             key: *k,
             payload: p,
             payload_crc32c: 0,
-            hlc_ts: i as u64,
+            hlc_ts: i as u64 + 1,
         })
         .collect();
     assert_eq!(tier.write_batch(&items).unwrap(), n);
@@ -99,7 +99,7 @@ fn striped_write_and_verify_reads_routed_to_owner_disk() {
         let (crc, hlc) = tier.read_one(*k, &mut buf).unwrap().expect("routed read");
         assert_eq!(buf, payload(i, 65_536));
         assert_ne!(crc, 0);
-        assert_eq!(hlc, i as u64);
+        assert_eq!(hlc, i as u64 + 1);
     }
 
     // Delete routes to owner disk; subsequent read misses.

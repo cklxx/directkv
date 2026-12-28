@@ -294,6 +294,124 @@ fn stale_put_is_not_counted_as_quorum_ack_or_cached_in_l0() {
 }
 
 #[test]
+fn put_fails_when_any_replica_rejects_stale_even_if_w_acks_met() {
+    let node1 = start_node(1, Vec::new());
+    let seed = node1.control_addr();
+    let node2 = start_node(2, vec![seed]);
+    let nodes = [node1, node2];
+
+    let mut cfg = ClientConfig::new(vec![seed]);
+    cfg.replication_factor = 2;
+    cfg.write_quorum = 1;
+    cfg.read_quorum = 1;
+    cfg.transport_mode = TransportMode::TcpOnly;
+    cfg.l0_cache_bytes = 1024 * 1024;
+    let client = DirectKvClient::connect(cfg).expect("connect");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while client.alive_nodes() < 2 && Instant::now() < deadline {
+        let _ = client.refresh_topology();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(client.alive_nodes(), 2);
+
+    let key = BlockKey::from_bytes(903, b"stale-rf2-w1");
+    let ring = client.ring_snapshot();
+    let replicas = ring.preference_list(key, 2);
+    assert_eq!(replicas.len, 2);
+    let stale_node = nodes
+        .iter()
+        .find(|n| n.node_id == replicas.ids[0])
+        .expect("replica 0");
+    let newer_payload = vec![0x66u8; 512];
+    // Seed only the first replica with a much newer HLC; the second replica
+    // accepts the client put (satisfying W=1), but the stale rejection from
+    // replica 0 must fail the write closed.
+    assert!(
+        stale_node
+            .storage
+            .put(key, &newer_payload, None, u64::MAX - 5)
+            .unwrap()
+            .applied
+    );
+    let err = client
+        .put(key, &vec![0x77u8; 512])
+        .expect_err("stale rejection from any replica must fail the put");
+    assert!(
+        err.to_string().contains("stale") || err.to_string().contains("failed"),
+        "unexpected error: {err}"
+    );
+    let mut probe = Vec::new();
+    let got = stale_node
+        .storage
+        .get(key, &mut probe)
+        .unwrap()
+        .expect("newer");
+    assert_eq!(got.hlc_ts, u64::MAX - 5);
+    assert_eq!(probe, newer_payload);
+    client.shutdown();
+}
+
+#[test]
+fn quorum_read_does_not_resurrect_deleted_key_after_tombstone_gc_pruning() {
+    let node1 = start_node(1, Vec::new());
+    let seed = node1.control_addr();
+    let node2 = start_node(2, vec![seed]);
+    let nodes = [node1, node2];
+
+    let mut cfg = ClientConfig::new(vec![seed]);
+    cfg.replication_factor = 2;
+    cfg.write_quorum = 2;
+    cfg.read_quorum = 2;
+    cfg.transport_mode = TransportMode::TcpOnly;
+    let client = DirectKvClient::connect(cfg).expect("connect");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while client.alive_nodes() < 2 && Instant::now() < deadline {
+        let _ = client.refresh_topology();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(client.alive_nodes(), 2);
+
+    let key = BlockKey::from_bytes(904, b"gc-tombstone-quorum");
+    let old_payload = vec![0x33u8; 512];
+    client.put(key, &old_payload).expect("replicated put");
+
+    let ring = client.ring_snapshot();
+    let replicas = ring.preference_list(key, 2);
+    assert_eq!(replicas.len, 2);
+    let tomb_node = nodes
+        .iter()
+        .find(|n| n.node_id == replicas.ids[0])
+        .expect("replica 0");
+    let stale_node = nodes
+        .iter()
+        .find(|n| n.node_id == replicas.ids[1])
+        .expect("replica 1");
+    let tomb_ts = u64::MAX - 100;
+    // Delete on one replica only, then prune its tombstone key-state via GC.
+    // The other replica still holds the older live value.
+    assert!(tomb_node.storage.delete(key, tomb_ts).unwrap());
+    assert!(tomb_node.storage.gc_key_states_with_cap(0) >= 1);
+    assert_eq!(tomb_node.storage.tombstone_ts(key), None);
+    assert!(tomb_node.storage.gc_floor_hlc() >= tomb_ts);
+
+    // Quorum read must treat the floor-backed NotFound as newer than the
+    // stale replica's value, returning None and repairing the stale replica.
+    let mut out = vec![0xAAu8; 16];
+    assert!(
+        client
+            .get_quorum_with_repair(key, &mut out)
+            .expect("quorum read succeeds")
+            .is_none(),
+        "pruned tombstone must not resurrect deleted key"
+    );
+    assert!(out.is_empty());
+    let mut probe = Vec::new();
+    assert!(stale_node.storage.get(key, &mut probe).unwrap().is_none());
+    assert_eq!(stale_node.storage.tombstone_ts(key), Some(tomb_ts));
+    client.shutdown();
+}
+
+#[test]
 fn quorum_reads_and_deletes_keep_l0_cache_coherent() {
     let node = start_node(1, Vec::new());
     let seed = node.control_addr();

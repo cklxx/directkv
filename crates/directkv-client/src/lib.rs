@@ -497,12 +497,19 @@ impl DirectKvClient {
                 ))
             }));
         }
-
-        // Never cache a payload that any replica rejected as stale.
-        if !saw_stale {
-            if let Some(l0) = &self.l0 {
-                l0.put(key, payload.to_vec(), payload_crc, hlc_ts);
-            }
+        // A stale rejection from any replica means this write is older than
+        // durable newer state somewhere: fail closed even if W acks succeeded,
+        // and never cache the payload in L0.
+        if saw_stale {
+            return Err(last_err.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "at least one replica rejected stale put (newer state exists)",
+                )
+            }));
+        }
+        if let Some(l0) = &self.l0 {
+            l0.put(key, payload.to_vec(), payload_crc, hlc_ts);
         }
         Ok(payload_crc)
     }
