@@ -183,19 +183,18 @@ fn kill_mid_write_orphan_slot_and_restart_remain_consistent() {
     let tier = NvmeTier::open(config(&dir, "node.slab", 128, maxlen, false)).unwrap();
     write_keys(&tier, &keys, maxlen, 0);
 
-    // Restart: next_slot resets to 0; 8 new keys overwrite slots 0..7,
-    // superseding old keys 0..7 (slot reuse must replay correctly).
+    // Restart appends eight blocks after the sixteen recovered slots.
     drop(tier);
     let tier = NvmeTier::open(config(&dir, "node.slab", 128, maxlen, false)).unwrap();
     let new_keys: Vec<BlockKey> = (100..108).map(|i| BlockKey::from_bytes(200, format!("new-{}", i).as_bytes())).collect();
     write_keys(&tier, &new_keys, maxlen, 100);
 
-    // Simulate a kill mid-io_uring write into an unindexed free slot (16):
+    // Simulate a kill mid-io_uring write into an unindexed free slot (24):
     // partial payload bytes with no index record (record is appended only
     // after IO completion).
     {
         use std::io::{Seek, SeekFrom, Write};
-        let off = 16 * tier.slot_bytes() + directkv_storage::PAYLOAD_OFFSET;
+        let off = 24 * tier.slot_bytes() + directkv_storage::PAYLOAD_OFFSET;
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .open(tier.slab_path())
@@ -207,16 +206,14 @@ fn kill_mid_write_orphan_slot_and_restart_remain_consistent() {
     drop(tier);
 
     let recovered = NvmeTier::open(config(&dir, "node.slab", 128, maxlen, false)).unwrap();
-    // Old keys 0..7 were superseded; keys 8..15 plus new 100..107 survive.
-    assert_eq!(recovered.stats().stored_keys, 16);
-    verify_keys(&recovered, &keys[8..16], maxlen, 8);
+    verify_keys(&recovered, &keys, maxlen, 0);
     let mut buf = Vec::new();
     for (i, k) in new_keys.iter().enumerate() {
         recovered.read_one(*k, &mut buf).unwrap().expect("new key");
         assert_eq!(buf, payload_for(100 + i, maxlen));
     }
     // Orphan torn slot is not indexed and therefore never served.
-    assert_eq!(recovered.stats().stored_keys, 16);
+    assert_eq!(recovered.stats().stored_keys, 24);
 }
 
 #[test]
@@ -462,10 +459,9 @@ fn post_commit_compact_failure_does_not_fail_write_batch_and_survives_restart() 
     assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
     drop(reopened);
 
-    // Note: `next_slot` resets to 0 on reopen, so `keys[4..8]` reuse slots 0..3.
     let after = open();
-    assert_eq!(after.stats().stored_keys, 4);
-    verify_keys(&after, &keys[4..8], maxlen, 4);
+    assert_eq!(after.stats().stored_keys, 8);
+    verify_keys(&after, &keys, maxlen, 0);
 }
 
 #[test]
@@ -598,4 +594,86 @@ fn truncated_slab_fails_closed_across_all_read_paths() {
         tier.read_batch_verify(&[k0], &mut scratch).unwrap_err().kind(),
         std::io::ErrorKind::UnexpectedEof
     );
+}
+
+#[test]
+fn restart_fills_free_slots_before_reusing_l2_blocks() {
+    let (dir, _guard) = unique_dir("restart-ring");
+    let cfg = config(&dir, "node.slab", 16, 4096, false);
+    let keys: Vec<_> = (0..20).map(block_key).collect();
+    {
+        let tier = NvmeTier::open(cfg.clone()).unwrap();
+        write_keys(&tier, &keys[..14], 512, 0);
+        tier.delete(keys[2]).unwrap();
+        tier.delete(keys[7]).unwrap();
+    }
+
+    let tier = NvmeTier::open(cfg).unwrap();
+    write_keys(&tier, &keys[14..18], 512, 14);
+    verify_keys(&tier, &keys[..2], 512, 0);
+    verify_keys(&tier, &keys[3..7], 512, 3);
+    verify_keys(&tier, &keys[8..18], 512, 8);
+}
+
+#[test]
+fn invalid_recovered_geometry_fails_open() {
+    for snapshot in [false, true] {
+        for (disk_slot, payload_len) in [(4, 512), (0, 4097)] {
+            let (dir, _guard) = unique_dir("invalid-index");
+            let cfg = config(&dir, "node.slab", 4, 4096, false);
+            let key = block_key(0);
+            let (mut log, _) = IndexLog::recover(&cfg.path, 1).unwrap();
+            log.append_batch(&mut [IndexRecord::upsert(0, key, disk_slot, payload_len)])
+                .unwrap();
+            if snapshot {
+                log.compact(&[SnapshotEntry {
+                    key,
+                    disk_slot,
+                    payload_len,
+                }])
+                .unwrap();
+            }
+            drop(log);
+            assert_eq!(
+                NvmeTier::open(cfg).err().unwrap().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        }
+    }
+}
+
+#[test]
+fn readers_and_mutations_survive_repeated_compaction() {
+    let (dir, _guard) = unique_dir("concurrent-snapshot");
+    let mut cfg = config(&dir, "node.slab", 32, 4096, false);
+    cfg.snapshot_every = 1;
+    let keys: Vec<_> = (0..17).map(block_key).collect();
+    let tier = NvmeTier::open(cfg.clone()).unwrap();
+    write_keys(&tier, &keys[..1], 512, 0);
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..128 {
+                verify_keys(&tier, &keys[..1], 512, 0);
+            }
+        });
+        start.wait();
+        for i in 1..keys.len() {
+            write_keys(&tier, &keys[i..=i], 512, i);
+            if i % 2 == 0 {
+                assert!(tier.delete(keys[i]).unwrap());
+            }
+        }
+    });
+    assert_eq!(tier.stats().compact_errors, 0);
+    drop(tier);
+    let tier = NvmeTier::open(cfg).unwrap();
+    for (i, key) in keys.iter().enumerate() {
+        if i > 0 && i % 2 == 0 {
+            assert!(!tier.contains(*key));
+        } else {
+            verify_keys(&tier, std::slice::from_ref(key), 512, i);
+        }
+    }
 }
