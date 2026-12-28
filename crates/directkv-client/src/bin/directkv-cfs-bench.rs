@@ -11,7 +11,6 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -23,23 +22,7 @@ use directkv_node::{DirectKvNode, NodeConfig};
 use directkv_storage::{NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeStripedTier, NvmeTier};
 use directkv_sys::{crc32c_hw, memcpy_crc32c_raw, numa_node_count, pin_thread_cpu, OwnedMemRegion};
 
-struct ChildCluster {
-    children: Vec<Child>,
-    shm_prefix: String,
-    num_nodes: usize,
-}
-
-impl Drop for ChildCluster {
-    fn drop(&mut self) {
-        for ch in &mut self.children {
-            let _ = ch.kill();
-            let _ = ch.wait();
-        }
-        for i in 1..=self.num_nodes {
-            let _ = std::fs::remove_file(format!("/dev/shm/{}_n{}", self.shm_prefix, i));
-        }
-    }
-}
+mod common;
 
 /// Map logical thread index `tid` evenly across NUMA 0 & NUMA 1 physical cores first
 /// (0..47 on NUMA 0, 48..95 on NUMA 1), then SMT siblings (96..143, 144..191).
@@ -180,38 +163,16 @@ fn bench_cold_ddr_8node_multiprocess(raw_copy_gbps: f64, _raw_crc_gbps: f64) {
     let base_data = 30100u16 + (pid % 500) as u16;
     let seed_str = format!("127.0.0.1:{}", base_ctrl);
 
-    let mut children = Vec::with_capacity(num_nodes);
-    for i in 0..num_nodes {
-        let numa = (i % numa_node_count()).to_string();
-        let mut cmd = Command::new(&node_bin);
-        cmd.args([
-            "--id",
-            &(i + 1).to_string(),
-            "--ctrl",
-            &format!("127.0.0.1:{}", base_ctrl + i as u16),
-            "--data",
-            &format!("127.0.0.1:{}", base_data + i as u16),
-            "--slots",
-            &slots_per_node.to_string(),
-            "--block-bytes",
-            &block_size.to_string(),
-            "--numa",
-            &numa,
-            "--shm-prefix",
-            &shm_prefix,
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-        if i > 0 {
-            cmd.args(["--seeds", &seed_str]);
-        }
-        children.push(cmd.spawn().expect("spawn directkv-node"));
-    }
-    let _cluster = ChildCluster {
-        children,
-        shm_prefix,
+    let _cluster = common::ChildCluster::spawn(
+        &node_bin,
         num_nodes,
-    };
+        base_ctrl,
+        base_data,
+        slots_per_node,
+        block_size,
+        &shm_prefix,
+        numa_node_count(),
+    );
 
     // Wait for all 8 independent OS processes to converge via masterless SWIM Gossip
     let seed_addr: SocketAddr = seed_str.parse().unwrap();

@@ -1052,9 +1052,8 @@ impl SlabArena {
         entry.ver_begin.store(even, Ordering::Release);
     }
 
-    /// Server-side lock-free read (uses the exact same 1-sided reader logic!).
-    pub fn get_into(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> SlabReadOutcome {
-        let reader = RemoteSlabReaderView {
+    fn reader_view(&self) -> RemoteSlabReaderView {
+        RemoteSlabReaderView {
             base: self.region.as_ptr(),
             total_len: self.region.len(),
             num_buckets: self.num_buckets,
@@ -1063,23 +1062,17 @@ impl SlabArena {
             max_payload_len: self.config.max_payload_len,
             dir_offset: self.dir_offset,
             data_offset: self.data_offset,
-        };
-        reader.read_key_1hop(key, None, out_buf)
+        }
+    }
+
+    /// Server-side lock-free read (uses the exact same 1-sided reader logic!).
+    pub fn get_into(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> SlabReadOutcome {
+        self.reader_view().read_key_1hop(key, None, out_buf)
     }
 
     /// Look up slot hint without copying payload (used for batch LLM prefix resolution!).
     pub fn lookup_hint(&self, key: BlockKey) -> Option<(u32, u64, u32)> {
-        let reader = RemoteSlabReaderView {
-            base: self.region.as_ptr(),
-            total_len: self.region.len(),
-            num_buckets: self.num_buckets,
-            num_slots: self.config.num_slots,
-            slot_stride: self.slot_stride,
-            max_payload_len: self.config.max_payload_len,
-            dir_offset: self.dir_offset,
-            data_offset: self.data_offset,
-        };
-        reader.lookup_dir_slot(key)
+        self.reader_view().lookup_dir_slot(key)
     }
 
     /// Delete a key from DDR (invalidates DirEntry and clears DataSlot magic).

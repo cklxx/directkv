@@ -17,7 +17,6 @@
 //!    - Dual-NVMe (`/data00` + `/data01`) Raw Linux `io_uring` O_DIRECT Cold-Tier Throughput
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -31,6 +30,8 @@ use directkv_sys::{
     crc32c_bridge_chunks, crc32c_hw, memcpy_crc32c, numa_node_count, pin_thread_cpu,
     probe_rdma_devices,
 };
+
+mod common;
 
 fn main() {
     println!("=============================================================================");
@@ -423,32 +424,17 @@ fn verify_multiprocess_cluster() {
     let base_ctrl = 27100u16 + (pid % 1000) as u16;
     let base_data = 28100u16 + (pid % 1000) as u16;
 
-    let mut children = Vec::new();
     let seed_str = format!("127.0.0.1:{}", base_ctrl);
-
-    for i in 0u16..3 {
-        let mut cmd = Command::new(&node_bin);
-        cmd.args([
-            "--id",
-            &(i + 1).to_string(),
-            "--ctrl",
-            &format!("127.0.0.1:{}", base_ctrl + i),
-            "--data",
-            &format!("127.0.0.1:{}", base_data + i),
-            "--slots",
-            "256",
-            "--block-bytes",
-            "262144",
-            "--shm-prefix",
-            &shm_prefix,
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-        if i > 0 {
-            cmd.args(["--seeds", &seed_str]);
-        }
-        children.push(cmd.spawn().expect("spawn directkv-node process"));
-    }
+    let _cluster = common::ChildCluster::spawn(
+        &node_bin,
+        3,
+        base_ctrl,
+        base_data,
+        256,
+        262_144,
+        &shm_prefix,
+        0,
+    );
 
     // Wait for all 3 separate OS processes to converge via UDP SWIM Gossip
     let mut ccfg = ClientConfig::new(vec![seed_str.parse().unwrap()]);
@@ -494,15 +480,6 @@ fn verify_multiprocess_cluster() {
     );
 
     client.shutdown();
-    for mut ch in children {
-        let _ = ch.kill();
-        let _ = ch.wait();
-    }
-    // Cleanup shm files left by killed children
-    for i in 1..=3 {
-        let p = format!("/dev/shm/{}_n{}", shm_prefix, i);
-        let _ = std::fs::remove_file(p);
-    }
 }
 
 fn bench_4node_rdma_and_tcp_cluster() {

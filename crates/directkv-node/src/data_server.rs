@@ -6,13 +6,14 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use directkv_core::protocol::{write_vectored_all, DATA_HEADER_LEN, MAX_DP_PAYLOAD};
+use directkv_core::protocol::{
+    tune_tcp_socket, write_vectored_all, DATA_HEADER_LEN, MAX_DP_PAYLOAD,
+};
 use directkv_core::{BlockKey, DataFrameHeader, DataOp, DataStatus};
 use directkv_storage::StorageEngine;
 use parking_lot::Mutex;
@@ -89,28 +90,8 @@ impl Drop for DataServer {
 }
 
 pub fn configure_tcp_socket(stream: &TcpStream) {
-    let _ = stream.set_nodelay(true);
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let fd = stream.as_raw_fd();
-    let buf_sz: libc::c_int = 4 * 1024 * 1024;
-    unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            &buf_sz as *const _ as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            &buf_sz as *const _ as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-    }
+    tune_tcp_socket(stream, Duration::from_millis(250), Duration::from_secs(5));
 }
 
 fn handle_connection(
