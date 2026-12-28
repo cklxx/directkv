@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use directkv_core::{BlockKey, SlabConfig};
 use directkv_storage::{
-    NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeStripedTier, StorageConfig, StorageEngine,
+    NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeStripedTier, NvmeTier, StorageConfig, StorageEngine,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -58,7 +58,9 @@ fn config(d0: &Path, d1: &Path, slots: usize, remove: bool) -> NvmeConfig {
 }
 
 fn payload(i: usize, len: usize) -> Vec<u8> {
-    (0..len).map(|j| ((j.wrapping_mul(11) ^ (i * 17)) & 0xFF) as u8).collect()
+    (0..len)
+        .map(|j| ((j.wrapping_mul(11) ^ (i * 17)) & 0xFF) as u8)
+        .collect()
 }
 
 #[test]
@@ -67,9 +69,14 @@ fn keys_stripe_deterministically_across_disks() {
     let tier = NvmeStripedTier::open(config(&d0, &d1, 512, true)).unwrap();
     assert_eq!(tier.disk_count(), 2);
 
-    let keys: Vec<BlockKey> = (0..200).map(|i| BlockKey::from_bytes(9, format!("stripe-{}", i).as_bytes())).collect();
+    let keys: Vec<BlockKey> = (0..200)
+        .map(|i| BlockKey::from_bytes(9, format!("stripe-{}", i).as_bytes()))
+        .collect();
     let counts = tier.placement_counts(&keys);
-    assert!(counts[0] > 0 && counts[1] > 0, "expected both disks used: {counts:?}");
+    assert!(
+        counts[0] > 0 && counts[1] > 0,
+        "expected both disks used: {counts:?}"
+    );
 
     // Placement is a pure function of the key and stable across instances.
     for k in &keys {
@@ -86,7 +93,9 @@ fn striped_write_and_verify_reads_routed_to_owner_disk() {
     let (d0, d1, _g) = two_dirs("read");
     let tier = NvmeStripedTier::open(config(&d0, &d1, 512, true)).unwrap();
     let n = 128usize;
-    let keys: Vec<BlockKey> = (0..n).map(|i| BlockKey::new(i as u64 + 1, 0xABCD)).collect();
+    let keys: Vec<BlockKey> = (0..n)
+        .map(|i| BlockKey::new(i as u64 + 1, 0xABCD))
+        .collect();
     let payloads: Vec<Vec<u8>> = (0..n).map(|i| payload(i, 65_536)).collect();
     let items: Vec<NvmeBatchItem<'_>> = keys
         .iter()
@@ -158,7 +167,9 @@ fn engine_stripes_evicted_blocks_over_both_disks() {
         .map(|i| BlockKey::from_bytes(55, format!("engine-stripe-{}", i).as_bytes()))
         .collect();
     for (i, k) in keys.iter().enumerate() {
-        engine.put(*k, &payload(i, maxlen), None, i as u64 + 1).unwrap();
+        engine
+            .put(*k, &payload(i, maxlen), None, i as u64 + 1)
+            .unwrap();
     }
     engine.flush_spills().expect("spills must commit");
     let m = engine.metrics();
@@ -176,4 +187,82 @@ fn engine_stripes_evicted_blocks_over_both_disks() {
         assert!(gr.promoted_from_nvme);
         assert_eq!(buf, payload(i, maxlen));
     }
+}
+
+#[test]
+fn partial_striped_open_failure_preserves_primary_disk_data() {
+    let (d0, d1, _g) = two_dirs("partial-open");
+    // Replace the second disk directory with a regular file so opening the
+    // second tier fails after the primary tier has already opened.
+    std::fs::remove_dir(&d1).unwrap();
+    std::fs::write(&d1, b"not a directory").unwrap();
+
+    let primary_path = d0.join("node.slab");
+    let key = BlockKey::new(0x5151, 0x2222);
+    let data = payload(3, 4096);
+    {
+        let tier = NvmeTier::open(NvmeConfig {
+            path: primary_path.clone(),
+            extra_dirs: Vec::new(),
+            num_slots: 32,
+            max_payload_len: 4096,
+            queue_depth: 16,
+            numa_node: None,
+            remove_on_drop: false,
+            snapshot_every: 0,
+        })
+        .unwrap();
+        tier.write_batch(&[NvmeBatchItem {
+            key,
+            payload: &data,
+            payload_crc32c: 0,
+            hlc_ts: 7,
+        }])
+        .unwrap();
+    }
+    let log_path = d0.join("node.slab.idx.log");
+    assert!(primary_path.is_file());
+    assert!(log_path.is_file());
+
+    let cfg = NvmeConfig {
+        path: primary_path.clone(),
+        extra_dirs: vec![d1.clone()],
+        num_slots: 32,
+        max_payload_len: 4096,
+        queue_depth: 16,
+        numa_node: None,
+        remove_on_drop: true,
+        snapshot_every: 0,
+    };
+    NvmeStripedTier::open(cfg)
+        .err()
+        .expect("opening the broken second disk must fail");
+    assert!(
+        primary_path.is_file(),
+        "partial striped open failure must not unlink primary slab"
+    );
+    assert!(
+        log_path.is_file(),
+        "partial striped open failure must not unlink primary sidecars"
+    );
+
+    let reopened = NvmeTier::open(NvmeConfig {
+        path: primary_path,
+        extra_dirs: Vec::new(),
+        num_slots: 32,
+        max_payload_len: 4096,
+        queue_depth: 16,
+        numa_node: None,
+        remove_on_drop: true,
+        snapshot_every: 0,
+    })
+    .unwrap();
+    let mut buf = Vec::new();
+    let (crc, hlc) = reopened
+        .read_one(key, &mut buf)
+        .unwrap()
+        .expect("key intact");
+    assert_eq!(buf, data);
+    assert_eq!(hlc, 7);
+    assert_eq!(crc, directkv_sys::crc32c_hw(&data));
 }

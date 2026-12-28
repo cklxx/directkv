@@ -1,6 +1,6 @@
 //! Separated Control-Plane (SWIM Gossip + MR Exchange) and Data-Plane Binary Wire Protocol.
 
-use std::io;
+use std::io::{self, IoSlice, Write};
 use std::net::SocketAddr;
 
 use crate::key::BlockKey;
@@ -35,6 +35,7 @@ impl NodeStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeDescriptor {
     pub node_id: u32,
+    pub arena_id: u64,
     pub incarnation: u64,
     pub status: NodeStatus,
     pub control_addr: SocketAddr,
@@ -50,6 +51,7 @@ pub struct NodeDescriptor {
 impl NodeDescriptor {
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.node_id.to_le_bytes());
+        out.extend_from_slice(&self.arena_id.to_le_bytes());
         out.extend_from_slice(&self.incarnation.to_le_bytes());
         out.push(self.status as u8);
         encode_addr(self.control_addr, out);
@@ -66,6 +68,7 @@ impl NodeDescriptor {
 
     pub fn decode(buf: &[u8], pos: &mut usize) -> io::Result<Self> {
         let node_id = read_u32(buf, pos)?;
+        let arena_id = read_u64(buf, pos)?;
         let incarnation = read_u64(buf, pos)?;
         let status = NodeStatus::from_u8(read_u8(buf, pos)?);
         let control_addr = decode_addr(buf, pos)?;
@@ -77,12 +80,16 @@ impl NodeDescriptor {
         let slot_stride = read_u32(buf, pos)?;
         let slen = read_u16(buf, pos)? as usize;
         if *pos + slen > buf.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "shm_name truncated"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "shm_name truncated",
+            ));
         }
         let shm_name = String::from_utf8_lossy(&buf[*pos..*pos + slen]).into_owned();
         *pos += slen;
         Ok(Self {
             node_id,
+            arena_id,
             incarnation,
             status,
             control_addr,
@@ -194,7 +201,10 @@ impl ControlMsg {
         let mut pos = 0;
         let magic = read_u32(buf, &mut pos)?;
         if magic != CTRL_MAGIC {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad control magic"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad control magic",
+            ));
         }
         let tag = read_u8(buf, &mut pos)?;
         match tag {
@@ -254,19 +264,12 @@ impl ControlMsg {
                     members,
                 })
             }
-            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unknown control msg tag")),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unknown control msg tag",
+            )),
         }
     }
-}
-
-/// Piggybacked remote slot descriptor returned on Put / Promote / PrefixResolve
-/// so clients immediately perform 1-hop one-sided RDMA reads.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SlotHint {
-    pub node_id: u32,
-    pub slot_idx: u32,
-    pub slot_gen: u64,
-    pub payload_len: u32,
 }
 
 #[repr(u8)]
@@ -276,7 +279,6 @@ pub enum DataOp {
     Get = 2,
     Delete = 3,
     PrefixResolve = 4,
-    PromoteHint = 5,
     Ping = 6,
 }
 
@@ -288,7 +290,6 @@ impl DataOp {
             2 => Some(Self::Get),
             3 => Some(Self::Delete),
             4 => Some(Self::PrefixResolve),
-            5 => Some(Self::PromoteHint),
             6 => Some(Self::Ping),
             _ => None,
         }
@@ -301,7 +302,6 @@ pub enum DataStatus {
     Ok = 0,
     NotFound = 1,
     CrcMismatch = 2,
-    EpochStale = 3,
     StorageErr = 4,
     BadRequest = 5,
 }
@@ -313,7 +313,6 @@ impl DataStatus {
             0 => Self::Ok,
             1 => Self::NotFound,
             2 => Self::CrcMismatch,
-            3 => Self::EpochStale,
             4 => Self::StorageErr,
             _ => Self::BadRequest,
         }
@@ -343,7 +342,14 @@ const _: () = assert!(std::mem::size_of::<DataFrameHeader>() == DATA_HEADER_LEN)
 
 impl DataFrameHeader {
     #[inline]
-    pub fn new(op: DataOp, req_id: u64, key: BlockKey, payload_len: u32, payload_crc32c: u32, hlc_ts: u64) -> Self {
+    pub fn new(
+        op: DataOp,
+        req_id: u64,
+        key: BlockKey,
+        payload_len: u32,
+        payload_crc32c: u32,
+        hlc_ts: u64,
+    ) -> Self {
         Self {
             magic: DATA_MAGIC,
             opcode: op as u8,
@@ -387,7 +393,10 @@ impl DataFrameHeader {
     pub fn from_bytes(b: &[u8; DATA_HEADER_LEN]) -> io::Result<Self> {
         let magic = u32::from_le_bytes(b[0..4].try_into().unwrap());
         if magic != DATA_MAGIC {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad data frame magic"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad data frame magic",
+            ));
         }
         Ok(Self {
             magic,
@@ -426,16 +435,23 @@ fn decode_addr(buf: &[u8], pos: &mut usize) -> io::Result<SocketAddr> {
     match fam {
         4 => {
             if *pos + 6 > buf.len() {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "ipv4 truncated"));
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "ipv4 truncated",
+                ));
             }
-            let ip = std::net::Ipv4Addr::new(buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]);
+            let ip =
+                std::net::Ipv4Addr::new(buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]);
             *pos += 4;
             let port = read_u16(buf, pos)?;
             Ok(SocketAddr::from((ip, port)))
         }
         6 => {
             if *pos + 18 > buf.len() {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "ipv6 truncated"));
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "ipv6 truncated",
+                ));
             }
             let mut oct = [0u8; 16];
             oct.copy_from_slice(&buf[*pos..*pos + 16]);
@@ -490,4 +506,83 @@ fn read_u64(buf: &[u8], pos: &mut usize) -> io::Result<u64> {
     let v = u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
     *pos += 8;
     Ok(v)
+}
+
+/// Write a header+payload frame completely, preserving framing on partial writes.
+pub fn write_vectored_all<W: Write + ?Sized>(
+    stream: &mut W,
+    hdr: &[u8],
+    payload: &[u8],
+) -> io::Result<()> {
+    let mut h_off = 0usize;
+    let mut p_off = 0usize;
+    while h_off < hdr.len() || p_off < payload.len() {
+        let mut slices = [IoSlice::new(&[]), IoSlice::new(&[])];
+        let mut count = 0;
+        if h_off < hdr.len() {
+            slices[count] = IoSlice::new(&hdr[h_off..]);
+            count += 1;
+        }
+        if p_off < payload.len() {
+            slices[count] = IoSlice::new(&payload[p_off..]);
+            count += 1;
+        }
+        let n = stream.write_vectored(&slices[..count])?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero"));
+        }
+        let h_rem = hdr.len() - h_off;
+        if n <= h_rem {
+            h_off += n;
+        } else {
+            h_off = hdr.len();
+            p_off += n - h_rem;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_descriptor_roundtrips_arena_id_and_shm_geometry() {
+        let desc = NodeDescriptor {
+            node_id: 3,
+            arena_id: 0xDEAD_BEEF_CAFE_BABE,
+            incarnation: 9,
+            status: NodeStatus::Alive,
+            control_addr: "127.0.0.1:17001".parse().unwrap(),
+            data_addr: "127.0.0.1:18001".parse().unwrap(),
+            numa_node: 1,
+            rkey: 0x1234_5678,
+            arena_len: 1 << 20,
+            num_slots: 2048,
+            slot_stride: 4096,
+            shm_name: "/dkv_test".into(),
+        };
+        let msg = ControlMsg::Ping {
+            from_id: 3,
+            seq: 42,
+            epoch: 7,
+            sender_desc: desc.clone(),
+        };
+        let bytes = msg.encode();
+        match ControlMsg::decode(&bytes).unwrap() {
+            ControlMsg::Ping {
+                from_id,
+                seq,
+                epoch,
+                sender_desc,
+            } => {
+                assert_eq!(from_id, 3);
+                assert_eq!(seq, 42);
+                assert_eq!(epoch, 7);
+                assert_eq!(sender_desc, desc);
+                assert_eq!(sender_desc.arena_id, 0xDEAD_BEEF_CAFE_BABE);
+            }
+            _ => panic!("wrong control message"),
+        }
+    }
 }

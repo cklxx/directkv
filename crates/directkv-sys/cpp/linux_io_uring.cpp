@@ -51,7 +51,29 @@ struct DkvUring {
 
     // Pre-allocated per-SQE iovec slot so IORING_OP_READV/WRITEV is zero-alloc
     struct iovec* iovecs = nullptr;
+
+    // Once an enter/submit failure leaves SQ/CQ state ambiguous, the ring is
+    // poisoned and never reused so stale CQEs cannot misindex a later batch.
+    bool poisoned = false;
 };
+
+namespace {
+void drain_cq(DkvUring* r) {
+    if (!r || !r->cq_head || !r->cq_tail) return;
+    uint32_t ctail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
+    __atomic_store_n(r->cq_head, ctail, __ATOMIC_RELEASE);
+}
+
+int poison_ring(DkvUring* r, int err) {
+    r->poisoned = true;
+    drain_cq(r);
+    return err;
+}
+
+bool valid_cqe(const struct io_uring_cqe* cqe, uint32_t num_reqs) {
+    return cqe->user_data < num_reqs;
+}
+} // namespace
 
 extern "C" {
 
@@ -185,7 +207,13 @@ int dkv_uring_submit_and_wait(
     uint32_t        min_complete
 ) {
     if (!r) return -EINVAL;
+    if (r->poisoned) return -EIO;
     if (num_reqs > r->sq_entries) return -E2BIG;
+    if (num_reqs > 0 && !reqs) return -EINVAL;
+    if (max_cqes < min_complete) return -EINVAL;
+    for (uint32_t i = 0; i < num_reqs; ++i) {
+        if (reqs[i].user_data >= num_reqs) return -EINVAL;
+    }
 
     const uint32_t smask = *r->sq_mask;
     uint32_t tail = __atomic_load_n(r->sq_tail, __ATOMIC_RELAXED);
@@ -217,7 +245,7 @@ int dkv_uring_submit_and_wait(
         int ret = sys_io_uring_enter(r->ring_fd, num_reqs - static_cast<uint32_t>(submitted), min_complete, flags);
         if (ret < 0) {
             if (errno == EINTR) continue;
-            return -errno;
+            return poison_ring(r, -errno);
         }
         submitted += ret;
         if (static_cast<uint32_t>(submitted) >= num_reqs || num_reqs == 0) break;
@@ -231,6 +259,10 @@ int dkv_uring_submit_and_wait(
     uint32_t reaped = 0;
     while (chead != ctail && reaped < max_cqes) {
         const struct io_uring_cqe* cqe = &r->cqes[chead & cmask];
+        if (!valid_cqe(cqe, num_reqs)) {
+            __atomic_store_n(r->cq_head, chead, __ATOMIC_RELEASE);
+            return poison_ring(r, -EIO);
+        }
         out_cqes[reaped].user_data = cqe->user_data;
         out_cqes[reaped].res       = cqe->res;
         out_cqes[reaped].flags     = cqe->flags;
@@ -244,11 +276,15 @@ int dkv_uring_submit_and_wait(
         int ret = sys_io_uring_enter(r->ring_fd, 0, min_complete - reaped, IORING_ENTER_GETEVENTS);
         if (ret < 0) {
             if (errno == EINTR) continue;
-            return -errno;
+            return poison_ring(r, -errno);
         }
         ctail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
         while (chead != ctail && reaped < max_cqes) {
             const struct io_uring_cqe* cqe = &r->cqes[chead & cmask];
+            if (!valid_cqe(cqe, num_reqs)) {
+                __atomic_store_n(r->cq_head, chead, __ATOMIC_RELEASE);
+                return poison_ring(r, -EIO);
+            }
             out_cqes[reaped].user_data = cqe->user_data;
             out_cqes[reaped].res       = cqe->res;
             out_cqes[reaped].flags     = cqe->flags;

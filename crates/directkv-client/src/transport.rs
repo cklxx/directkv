@@ -5,21 +5,31 @@
 //!   for 1-hop writes, cross-host reads, NVMe promotions, and batch LLM prefix resolution.
 
 use std::collections::HashMap;
-use std::io::{self, IoSlice, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
 
-use directkv_core::protocol::{DATA_HEADER_LEN, MAX_DP_PAYLOAD};
+use directkv_core::protocol::{write_vectored_all, DATA_HEADER_LEN, MAX_DP_PAYLOAD};
 use directkv_core::{
     BlockKey, DataFrameHeader, DataOp, DataStatus, NodeDescriptor, RemoteSlabReader,
 };
 use parking_lot::{Mutex, RwLock};
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShmCacheKey {
+    node_id: u32,
+    arena_id: u64,
+    shm_name: String,
+    arena_len: u64,
+}
+
 pub struct ShmRdmaFabric {
-    /// node_id -> (shm_name, attached RemoteSlabReader)
-    attached: RwLock<HashMap<u32, (String, Arc<RemoteSlabReader>)>>,
+    /// Cache keyed by (node_id, arena_id, shm_name, arena_len) so a fast
+    /// restart creating a new arena with the same shm name never reuses a
+    /// stale mapping.
+    attached: RwLock<HashMap<ShmCacheKey, Arc<RemoteSlabReader>>>,
 }
 
 impl ShmRdmaFabric {
@@ -30,24 +40,33 @@ impl ShmRdmaFabric {
     }
 
     pub fn ensure_attached(&self, desc: &NodeDescriptor) -> Option<Arc<RemoteSlabReader>> {
-        if desc.shm_name.is_empty() || desc.arena_len == 0 {
+        if desc.shm_name.is_empty() || desc.arena_len == 0 || desc.arena_id == 0 {
             return None;
         }
+        let key = ShmCacheKey {
+            node_id: desc.node_id,
+            arena_id: desc.arena_id,
+            shm_name: desc.shm_name.clone(),
+            arena_len: desc.arena_len,
+        };
         {
             let r = self.attached.read();
-            if let Some((name, reader)) = r.get(&desc.node_id) {
-                if name == &desc.shm_name {
-                    return Some(reader.clone());
-                }
+            if let Some(reader) = r.get(&key) {
+                return Some(reader.clone());
             }
         }
         // Attach remote server's shared-memory RDMA Memory Region read-only
-        match RemoteSlabReader::attach_shm(&desc.shm_name, desc.arena_len as usize) {
+        match RemoteSlabReader::attach_shm(
+            &desc.shm_name,
+            desc.arena_len as usize,
+            desc.node_id,
+            desc.arena_id,
+        ) {
             Ok(reader) => {
                 let arc = Arc::new(reader);
-                self.attached
-                    .write()
-                    .insert(desc.node_id, (desc.shm_name.clone(), arc.clone()));
+                let mut w = self.attached.write();
+                w.retain(|k, _| k.node_id != desc.node_id);
+                w.insert(key, arc.clone());
                 Some(arc)
             }
             Err(_) => None,
@@ -56,14 +75,14 @@ impl ShmRdmaFabric {
 
     #[inline]
     pub fn get_attached(&self, node_id: u32) -> Option<Arc<RemoteSlabReader>> {
-        self.attached
-            .read()
-            .get(&node_id)
-            .map(|(_, r)| r.clone())
+        let r = self.attached.read();
+        r.iter()
+            .find(|(k, _)| k.node_id == node_id)
+            .map(|(_, reader)| reader.clone())
     }
 
     pub fn detach(&self, node_id: u32) {
-        self.attached.write().remove(&node_id);
+        self.attached.write().retain(|k, _| k.node_id != node_id);
     }
 }
 
@@ -191,29 +210,6 @@ impl TcpPool {
         }
     }
 
-    pub fn rpc_promote_hint(
-        &self,
-        addr: SocketAddr,
-        req_id: u64,
-        key: BlockKey,
-    ) -> io::Result<DataFrameHeader> {
-        let mut stream = self.checkout(addr)?;
-        let hdr = DataFrameHeader::new(DataOp::PromoteHint, req_id, key, 0, 0, 0);
-        let res = (|| -> io::Result<DataFrameHeader> {
-            stream.write_all(&hdr.to_bytes())?;
-            let mut rh = [0u8; DATA_HEADER_LEN];
-            stream.read_exact(&mut rh)?;
-            DataFrameHeader::from_bytes(&rh)
-        })();
-        match res {
-            Ok(resp) => {
-                self.checkin(addr, stream);
-                Ok(resp)
-            }
-            Err(e) => Err(e),
-        }
-    }
-
     pub fn rpc_prefix_resolve(
         &self,
         addr: SocketAddr,
@@ -299,38 +295,13 @@ fn configure_client_tcp(stream: &TcpStream) {
     }
 }
 
-fn write_vectored_all(stream: &mut TcpStream, hdr: &[u8], payload: &[u8]) -> io::Result<()> {
-    let mut h_off = 0usize;
-    let mut p_off = 0usize;
-    while h_off < hdr.len() || p_off < payload.len() {
-        let mut slices = [IoSlice::new(&[]), IoSlice::new(&[])];
-        let mut count = 0;
-        if h_off < hdr.len() {
-            slices[count] = IoSlice::new(&hdr[h_off..]);
-            count += 1;
-        }
-        if p_off < payload.len() {
-            slices[count] = IoSlice::new(&payload[p_off..]);
-            count += 1;
-        }
-        let n = stream.write_vectored(&slices[..count])?;
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero"));
-        }
-        let h_rem = hdr.len() - h_off;
-        if n <= h_rem {
-            h_off += n;
-        } else {
-            h_off = hdr.len();
-            p_off += n - h_rem;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use directkv_core::{NodeStatus, SlabArena, SlabConfig};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SHM_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn oversized_get_response_leaves_buffer_and_pool_empty() {
@@ -351,5 +322,59 @@ mod tests {
         assert_eq!(out.capacity(), 0);
         assert!(pool.get_bucket(addr).lock().is_empty());
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn shm_fabric_reattaches_when_arena_id_changes_for_same_name() {
+        let n = SHM_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let shm_name = format!("/dkv_client_shm_test_{}_{}", std::process::id(), n);
+        let cfg = SlabConfig {
+            node_id: 1,
+            num_slots: 8,
+            max_payload_len: 4096,
+            subchunk_size: 65_536,
+            numa_node: None,
+            try_mlock: false,
+            shm_name: Some(shm_name.clone()),
+        };
+        let arena1 = SlabArena::create(cfg.clone()).unwrap();
+        let id1 = arena1.arena_id();
+        let desc1 = NodeDescriptor {
+            node_id: 1,
+            arena_id: id1,
+            incarnation: 1,
+            status: NodeStatus::Alive,
+            control_addr: "127.0.0.1:1".parse().unwrap(),
+            data_addr: "127.0.0.1:2".parse().unwrap(),
+            numa_node: -1,
+            rkey: 0,
+            arena_len: arena1.total_len() as u64,
+            num_slots: arena1.num_slots() as u32,
+            slot_stride: arena1.slot_stride() as u32,
+            shm_name: shm_name.clone(),
+        };
+        let fabric = ShmRdmaFabric::new();
+        let reader1 = fabric.ensure_attached(&desc1).expect("attach old arena");
+        assert_eq!(reader1.arena_id, id1);
+        drop(arena1);
+
+        // Fast restart with the same shm_name produces a fresh arena_id.
+        let arena2 = SlabArena::create(cfg).unwrap();
+        let id2 = arena2.arena_id();
+        assert_ne!(id1, id2);
+        assert!(
+            ShmRdmaFabric::new().ensure_attached(&desc1).is_none(),
+            "descriptor with stale arena_id must not attach"
+        );
+        let desc2 = NodeDescriptor {
+            arena_id: id2,
+            arena_len: arena2.total_len() as u64,
+            ..desc1
+        };
+        let reader2 = fabric
+            .ensure_attached(&desc2)
+            .expect("reattach fresh arena");
+        assert_eq!(reader2.arena_id, id2);
+        assert_eq!(fabric.get_attached(1).unwrap().arena_id, id2);
     }
 }

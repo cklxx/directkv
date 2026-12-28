@@ -88,6 +88,7 @@ impl ConsistentHashRing {
                 desc.incarnation > existing.incarnation
                     || (desc.incarnation == existing.incarnation && desc.status != existing.status)
                     || existing.shm_name != desc.shm_name
+                    || existing.arena_id != desc.arena_id
                     || existing.data_addr != desc.data_addr
             }
         };
@@ -159,27 +160,5 @@ impl ConsistentHashRing {
             }
         }
         out
-    }
-
-    /// Select a read replica for `key`.
-    /// When `spread_hot` is true and `rf > 1`, rotates reads across all replicas using
-    /// `rr_hint` so hot LLM system-prompt prefix blocks scale linearly across cluster nodes!
-    #[inline]
-    pub fn select_read_replica(
-        &self,
-        key: BlockKey,
-        rf: usize,
-        rr_hint: u64,
-        spread_hot: bool,
-    ) -> Option<u32> {
-        let prefs = self.preference_list(key, rf);
-        if prefs.is_empty() {
-            return None;
-        }
-        if spread_hot && prefs.len > 1 {
-            Some(prefs.ids[(rr_hint as usize) % prefs.len])
-        } else {
-            Some(prefs.ids[0])
-        }
     }
 }

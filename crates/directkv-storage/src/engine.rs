@@ -3,7 +3,7 @@
 //! - **L2 Tier**: Async `io_uring` + `O_DIRECT` NVMe Cold Tier with automatic DDR eviction spill,
 //!   zero-visibility-gap in-flight spill buffer, and lossless on-demand promotion back into L1 RDMA DDR!
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -11,11 +11,17 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use directkv_core::slab::EvictedBlock;
-use directkv_core::{BlockKey, SlabArena, SlabConfig, SlabPutResult, SlabReadOutcome, SlabStatsSnapshot};
+use directkv_core::{
+    BlockKey, SlabArena, SlabConfig, SlabPutResult, SlabReadOutcome, SlabStatsSnapshot,
+};
 use parking_lot::{Condvar, Mutex, RwLock};
 
 use crate::nvme_tier::{NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeStats, NvmeTier};
 use crate::striped::NvmeStripedTier;
+
+const KEY_SHARD_COUNT: usize = 64;
+const L1_RETRY_ATTEMPTS: usize = 8;
+const GET_RETRY_ATTEMPTS: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
@@ -49,20 +55,79 @@ struct SpillQueue {
     cv: Condvar,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct KeyState {
+    /// Per-key mutation version advanced by accepted put/delete operations.
+    gen: u64,
+    /// Timestamp of the latest accepted tombstone, if the key is deleted.
+    tombstone_ts: Option<u64>,
+    /// Highest HLC accepted into L1/L2 state for this key.
+    last_hlc: u64,
+}
+
+type KeyStateShards = Arc<Vec<Mutex<HashMap<BlockKey, KeyState>>>>;
+
+#[derive(Clone)]
+struct InFlightSpill {
+    ev: EvictedBlock,
+    gen: u64,
+}
+
+#[inline]
+fn key_shard_idx(key: BlockKey) -> usize {
+    ((key.lo ^ key.hi.rotate_left(29)) as usize) & (KEY_SHARD_COUNT - 1)
+}
+
+#[inline]
+fn is_superseded(state: Option<&KeyState>, victim_hlc: u64) -> bool {
+    match state {
+        None => false,
+        Some(s) => {
+            if let Some(ts) = s.tombstone_ts {
+                if ts >= victim_hlc {
+                    return true;
+                }
+            }
+            s.last_hlc > victim_hlc
+        }
+    }
+}
+
+fn ignored_put_result() -> SlabPutResult {
+    SlabPutResult {
+        slot_idx: u32::MAX,
+        slot_gen: 0,
+        payload_crc32c: 0,
+        salted_crc32c: 0,
+        evicted: Vec::new(),
+        applied: false,
+    }
+}
+
+enum L1Read {
+    Hit(GetResult),
+    Miss,
+}
+
 pub struct StorageEngine {
     pub slab: Arc<SlabArena>,
     pub nvme: Option<Arc<dyn NvmeBackend>>,
     spill_q: Arc<SpillQueue>,
     /// Guarantees ZERO visibility gap between L1 DDR eviction and L2 NVMe `io_uring` commit!
-    in_flight_spills: Arc<RwLock<HashMap<BlockKey, EvictedBlock>>>,
+    in_flight_spills: Arc<RwLock<HashMap<BlockKey, InFlightSpill>>>,
+    /// Sharded per-key generation/tombstone/HLC state guarding promotions,
+    /// deletes, and stale-eviction filtering.
+    key_states: KeyStateShards,
+    next_spill_gen: AtomicU64,
     /// Serializes the spiller's NVMe commit against `delete`'s NVMe tombstone
     /// so a late upsert can never land after a delete.
     ///
-    /// Lock order (both paths identical): `commit_gate` -> `in_flight_spills`
-    /// -> NVMe internal locks (`worker` -> index -> log -> slot_keys). The
-    /// spill queue mutex is always acquired before `commit_gate` and never
-    /// while holding it; slab bucket/owner locks are never held together with
-    /// `commit_gate`, so there is no inverse ordering.
+    /// Lock order (all paths): `commit_gate` -> key-state shard ->
+    /// `in_flight_spills` -> NVMe internals (`log` -> `worker` -> `index` ->
+    /// `slot_keys`). Slab bucket/owner locks are leaf locks taken while
+    /// holding a key shard; they never acquire engine or NVMe locks. The
+    /// spill queue mutex is a leaf lock taken after `in_flight_spills`; the
+    /// spiller releases it before taking `commit_gate`.
     commit_gate: Arc<Mutex<()>>,
     /// First background spill write failure, surfaced by `flush_spills`.
     spill_error: Arc<Mutex<Option<io::Error>>>,
@@ -96,8 +161,13 @@ impl StorageEngine {
             buf: Mutex::new(VecDeque::with_capacity(256)),
             cv: Condvar::new(),
         });
-        let in_flight_spills: Arc<RwLock<HashMap<BlockKey, EvictedBlock>>> =
+        let in_flight_spills: Arc<RwLock<HashMap<BlockKey, InFlightSpill>>> =
             Arc::new(RwLock::new(HashMap::new()));
+        let key_states: KeyStateShards = Arc::new(
+            (0..KEY_SHARD_COUNT)
+                .map(|_| Mutex::new(HashMap::new()))
+                .collect(),
+        );
         let commit_gate = Arc::new(Mutex::new(()));
         let spill_error = Arc::new(Mutex::new(None));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -106,6 +176,7 @@ impl StorageEngine {
         let spiller_thread = if let Some(nvme_arc) = nvme.clone() {
             let q = spill_q.clone();
             let inflight = in_flight_spills.clone();
+            let states = key_states.clone();
             let stop = shutdown.clone();
             let counter = async_spills.clone();
             let gate = commit_gate.clone();
@@ -115,7 +186,6 @@ impl StorageEngine {
                 .name("dkv-nvme-spiller".into())
                 .spawn(move || {
                     let mut keys = Vec::with_capacity(batch_max);
-                    let mut batch = Vec::with_capacity(batch_max);
                     loop {
                         {
                             let mut guard = q.buf.lock();
@@ -130,55 +200,92 @@ impl StorageEngine {
                                 }
                             }
                         }
-                        if !keys.is_empty() {
-                            // Hold the commit gate across filtering, the NVMe
-                            // write, and in-flight removal so `delete` (which
-                            // takes the same gate around its tombstone) is
-                            // serialized with the late upsert.
-                            let _gate = gate.lock();
-                            {
-                                let map = inflight.read();
-                                for &k in &keys {
-                                    if let Some(ev) = map.get(&k) {
-                                        batch.push(ev.clone());
-                                    }
-                                }
+                        if keys.is_empty() {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
                             }
-                            if !batch.is_empty() {
-                                let refs: Vec<NvmeBatchItem<'_>> = batch
-                                    .iter()
-                                    .map(|b| NvmeBatchItem {
-                                        key: b.key,
-                                        payload: &b.payload,
-                                        payload_crc32c: b.payload_crc32c,
-                                        hlc_ts: b.hlc_ts,
-                                    })
-                                    .collect();
-                                match nvme_arc.write_batch(&refs) {
-                                    Ok(n) => {
-                                        counter.fetch_add(n as u64, Ordering::Relaxed);
-                                        // Only remove from in-flight AFTER NVMe index commit!
-                                        let mut map = inflight.write();
-                                        for b in &batch {
-                                            map.remove(&b.key);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        // Report explicitly through flush_spills.
-                                        // Entries stay in `in_flight_spills` so get()
-                                        // can still serve them; no automatic retry.
-                                        let mut slot = error_slot.lock();
-                                        if slot.is_none() {
-                                            *slot = Some(e);
-                                        }
-                                    }
-                                }
-                            }
-                            batch.clear();
-                            keys.clear();
-                        } else if stop.load(Ordering::Relaxed) {
-                            break;
+                            continue;
                         }
+                        // Hold the commit gate across filtering, the NVMe
+                        // write, and in-flight removal so `delete` (which
+                        // takes the same gate around its tombstone) is
+                        // serialized with the late upsert.
+                        let _gate = gate.lock();
+
+                        // Deduplicate keys in this batch and always take the
+                        // latest in-flight generation for each key.
+                        let mut seen = HashSet::with_capacity(keys.len());
+                        let collected: Vec<InFlightSpill> = {
+                            let map = inflight.read();
+                            let mut out = Vec::with_capacity(keys.len());
+                            for &k in &keys {
+                                if !seen.insert(k) {
+                                    continue;
+                                }
+                                if let Some(sp) = map.get(&k) {
+                                    out.push(sp.clone());
+                                }
+                            }
+                            out
+                        };
+
+                        // Drop victims superseded by a newer put or tombstone.
+                        let mut dropped: Vec<(BlockKey, u64)> = Vec::new();
+                        let mut batch: Vec<InFlightSpill> = Vec::with_capacity(collected.len());
+                        for sp in collected {
+                            let superseded = {
+                                let shard = states[key_shard_idx(sp.ev.key)].lock();
+                                is_superseded(shard.get(&sp.ev.key), sp.ev.hlc_ts)
+                            };
+                            if superseded {
+                                dropped.push((sp.ev.key, sp.gen));
+                            } else {
+                                batch.push(sp);
+                            }
+                        }
+                        if !dropped.is_empty() {
+                            let mut map = inflight.write();
+                            for (k, g) in dropped {
+                                if map.get(&k).is_some_and(|cur| cur.gen == g) {
+                                    map.remove(&k);
+                                }
+                            }
+                        }
+
+                        if !batch.is_empty() {
+                            let refs: Vec<NvmeBatchItem<'_>> = batch
+                                .iter()
+                                .map(|b| NvmeBatchItem {
+                                    key: b.ev.key,
+                                    payload: &b.ev.payload,
+                                    payload_crc32c: b.ev.payload_crc32c,
+                                    hlc_ts: b.ev.hlc_ts,
+                                })
+                                .collect();
+                            match nvme_arc.write_batch(&refs) {
+                                Ok(n) => {
+                                    counter.fetch_add(n as u64, Ordering::Relaxed);
+                                    // Only remove from in-flight AFTER NVMe index commit,
+                                    // and only if no newer in-flight generation replaced us.
+                                    let mut map = inflight.write();
+                                    for b in &batch {
+                                        if map.get(&b.ev.key).is_some_and(|cur| cur.gen == b.gen) {
+                                            map.remove(&b.ev.key);
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    // Report explicitly through flush_spills.
+                                    // Entries stay in `in_flight_spills` so get()
+                                    // can still serve them; no automatic retry.
+                                    let mut slot = error_slot.lock();
+                                    if slot.is_none() {
+                                        *slot = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                        keys.clear();
                     }
                 })?;
             Some(h)
@@ -191,6 +298,8 @@ impl StorageEngine {
             nvme,
             spill_q,
             in_flight_spills,
+            key_states,
+            next_spill_gen: AtomicU64::new(0),
             commit_gate,
             spill_error,
             shutdown,
@@ -206,14 +315,30 @@ impl StorageEngine {
         if self.nvme.is_none() || evicted.is_empty() {
             return;
         }
-        let mut inflight = self.in_flight_spills.write();
-        let mut q = self.spill_q.buf.lock();
+        let mut queued_any = false;
         for ev in evicted {
-            let k = ev.key;
-            inflight.insert(k, ev);
-            q.push_back(k);
+            let shard = &self.key_states[key_shard_idx(ev.key)];
+            let states = shard.lock();
+            if is_superseded(states.get(&ev.key), ev.hlc_ts) {
+                continue;
+            }
+            let gen = self
+                .next_spill_gen
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
+            let key = ev.key;
+            let mut map = self.in_flight_spills.write();
+            let mut q = self.spill_q.buf.lock();
+            map.insert(key, InFlightSpill { ev, gen });
+            q.push_back(key);
+            drop(q);
+            drop(map);
+            drop(states);
+            queued_any = true;
         }
-        self.spill_q.cv.notify_one();
+        if queued_any {
+            self.spill_q.cv.notify_one();
+        }
     }
 
     pub fn put(
@@ -224,85 +349,187 @@ impl StorageEngine {
         hlc_ts: u64,
     ) -> io::Result<SlabPutResult> {
         let capture = self.nvme.is_some();
-        let mut res = self.slab.put(key, payload, expected_crc, hlc_ts, capture)?;
-        let evicted = std::mem::take(&mut res.evicted);
+        let (res, evicted) = {
+            let shard = &self.key_states[key_shard_idx(key)];
+            let mut states = shard.lock();
+            if let Some(s) = states.get(&key) {
+                let tomb_stale = s.tombstone_ts.is_some_and(|ts| hlc_ts <= ts);
+                if tomb_stale || hlc_ts < s.last_hlc {
+                    return Ok(ignored_put_result());
+                }
+            }
+            let mut res = self.slab.put(key, payload, expected_crc, hlc_ts, capture)?;
+            if res.applied {
+                let st = states.entry(key).or_default();
+                st.gen = st.gen.wrapping_add(1);
+                if st.gen == 0 {
+                    st.gen = 1;
+                }
+                st.tombstone_ts = None;
+                if hlc_ts > st.last_hlc {
+                    st.last_hlc = hlc_ts;
+                }
+            }
+            let evicted = std::mem::take(&mut res.evicted);
+            (res, evicted)
+        };
         self.enqueue_evicted(evicted);
         Ok(res)
+    }
+
+    fn read_l1_with_retry(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<L1Read> {
+        for attempt in 0..L1_RETRY_ATTEMPTS {
+            match self.slab.get_into(key, out_buf) {
+                SlabReadOutcome::HitPrimaryDirect {
+                    slot_idx,
+                    slot_gen,
+                    len,
+                    crc32c,
+                    hlc_ts,
+                }
+                | SlabReadOutcome::HitAssociativeDir {
+                    slot_idx,
+                    slot_gen,
+                    len,
+                    crc32c,
+                    hlc_ts,
+                } => {
+                    return Ok(L1Read::Hit(GetResult {
+                        len,
+                        crc32c,
+                        hlc_ts,
+                        slot_idx,
+                        slot_gen,
+                        promoted_from_nvme: false,
+                    }));
+                }
+                SlabReadOutcome::Miss => return Ok(L1Read::Miss),
+                SlabReadOutcome::RetryRace => {
+                    if attempt + 1 == L1_RETRY_ATTEMPTS {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "slab read race retry budget exhausted",
+                        ));
+                    }
+                    thread::yield_now();
+                }
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "slab read race retry budget exhausted",
+        ))
     }
 
     /// Read from L1 DDR Slab; on miss, check zero-gap in-flight spill buffer and then L2 NVMe
     /// `io_uring` tier, promoting losslessly back into L1 DDR RDMA Slab!
     pub fn get(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<Option<GetResult>> {
-        match self.slab.get_into(key, out_buf) {
-            SlabReadOutcome::HitPrimaryDirect {
-                slot_idx,
-                slot_gen,
-                len,
-                crc32c,
-                hlc_ts,
+        for _outer in 0..GET_RETRY_ATTEMPTS {
+            match self.read_l1_with_retry(key, out_buf)? {
+                L1Read::Hit(gr) => {
+                    self.l1_hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Some(gr));
+                }
+                L1Read::Miss => {}
             }
-            | SlabReadOutcome::HitAssociativeDir {
-                slot_idx,
-                slot_gen,
-                len,
-                crc32c,
-                hlc_ts,
-            } => {
-                self.l1_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(GetResult {
-                    len,
-                    crc32c,
-                    hlc_ts,
-                    slot_idx,
-                    slot_gen,
-                    promoted_from_nvme: false,
-                }));
+
+            // Capture per-key generation at L1 miss so any concurrent
+            // put/delete invalidates a stale L2/in-flight promotion.
+            let (miss_gen, tombstoned) = {
+                let shard = self.key_states[key_shard_idx(key)].lock();
+                match shard.get(&key) {
+                    Some(s) => (s.gen, s.tombstone_ts.is_some()),
+                    None => (0u64, false),
+                }
+            };
+            if tombstoned {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
             }
-            _ => {}
-        }
 
-        // Check in-flight spill buffer (blocks evicted from L1 and currently committing to NVMe)
-        let inflight_hit = self.in_flight_spills.read().get(&key).cloned();
-        if let Some(ev) = inflight_hit {
-            out_buf.clear();
-            out_buf.extend_from_slice(&ev.payload);
-            let mut pr = self
-                .slab
-                .put(key, out_buf, Some(ev.payload_crc32c), ev.hlc_ts, self.nvme.is_some())?;
-            let newly_ev = std::mem::take(&mut pr.evicted);
-            self.enqueue_evicted(newly_ev);
-            self.l2_promotions.fetch_add(1, Ordering::Relaxed);
-            return Ok(Some(GetResult {
-                len: out_buf.len(),
-                crc32c: ev.payload_crc32c,
-                hlc_ts: ev.hlc_ts,
-                slot_idx: pr.slot_idx,
-                slot_gen: pr.slot_gen,
-                promoted_from_nvme: true,
-            }));
-        }
+            // Check in-flight spill buffer (blocks evicted from L1 and currently
+            // committing to NVMe), then L2 NVMe cold tier.
+            let mut source: Option<(u32, u64)> = None;
+            let inflight_hit = self
+                .in_flight_spills
+                .read()
+                .get(&key)
+                .map(|sp| sp.ev.clone());
+            if let Some(ev) = inflight_hit {
+                out_buf.clear();
+                out_buf.extend_from_slice(&ev.payload);
+                source = Some((ev.payload_crc32c, ev.hlc_ts));
+            } else if let Some(nvme) = &self.nvme {
+                if let Some((crc, hlc_ts)) = nvme.read_one(key, out_buf)? {
+                    source = Some((crc, hlc_ts));
+                }
+            }
 
-        // Check L2 NVMe cold tier via `io_uring` O_DIRECT
-        if let Some(nvme) = &self.nvme {
-            if let Some((crc, hlc_ts)) = nvme.read_one(key, out_buf)? {
-                // Promote losslessly: capture any displaced L1 victim back to NVMe!
-                let mut pr = self.slab.put(key, out_buf, Some(crc), hlc_ts, true)?;
-                let newly_ev = std::mem::take(&mut pr.evicted);
-                self.enqueue_evicted(newly_ev);
-                self.l2_promotions.fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(GetResult {
-                    len: out_buf.len(),
-                    crc32c: crc,
-                    hlc_ts,
-                    slot_idx: pr.slot_idx,
-                    slot_gen: pr.slot_gen,
-                    promoted_from_nvme: true,
-                }));
+            match source {
+                Some((crc, hlc_ts)) => {
+                    let promoted = {
+                        let shard = &self.key_states[key_shard_idx(key)];
+                        let mut states = shard.lock();
+                        let (cur_gen, cur_tomb) = match states.get(&key) {
+                            Some(s) => (s.gen, s.tombstone_ts.is_some()),
+                            None => (0u64, false),
+                        };
+                        if cur_gen != miss_gen || cur_tomb {
+                            None // Stale source: discard promotion and retry L1.
+                        } else {
+                            let mut pr = self.slab.put(
+                                key,
+                                out_buf,
+                                Some(crc),
+                                hlc_ts,
+                                self.nvme.is_some(),
+                            )?;
+                            if pr.applied {
+                                let st = states.entry(key).or_default();
+                                if hlc_ts > st.last_hlc {
+                                    st.last_hlc = hlc_ts;
+                                }
+                                let evicted = std::mem::take(&mut pr.evicted);
+                                Some((pr, evicted))
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some((pr, evicted)) = promoted {
+                        self.enqueue_evicted(evicted);
+                        self.l2_promotions.fetch_add(1, Ordering::Relaxed);
+                        return Ok(Some(GetResult {
+                            len: out_buf.len(),
+                            crc32c: pr.payload_crc32c,
+                            hlc_ts,
+                            slot_idx: pr.slot_idx,
+                            slot_gen: pr.slot_gen,
+                            promoted_from_nvme: true,
+                        }));
+                    }
+                    continue;
+                }
+                None => {
+                    let (cur_gen, cur_tomb) = {
+                        let shard = self.key_states[key_shard_idx(key)].lock();
+                        match shard.get(&key) {
+                            Some(s) => (s.gen, s.tombstone_ts.is_some()),
+                            None => (0u64, false),
+                        }
+                    };
+                    if cur_gen != miss_gen || cur_tomb {
+                        continue;
+                    }
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    return Ok(None);
+                }
             }
         }
-
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        Ok(None)
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "storage get retry budget exhausted",
+        ))
     }
 
     /// Wait until all queued L1->L2 NVMe spills have committed to NVMe.
@@ -345,22 +572,38 @@ impl StorageEngine {
         Ok(None)
     }
 
-    pub fn delete(&self, key: BlockKey) -> io::Result<bool> {
-        let d1 = self.slab.delete(key);
-        // Serialize with the spiller commit gate: either the upsert commits
-        // first and the tombstone below follows it, or we remove the in-flight
-        // entry first and the spiller filters the key out before writing.
-        let (d_inf, d2) = {
-            let _gate = self.commit_gate.lock();
-            let mut inflight = self.in_flight_spills.write();
-            let d_inf = inflight.remove(&key).is_some();
-            let d2 = match self.nvme.as_ref() {
-                Some(n) => n.delete(key)?,
-                None => false,
-            };
-            (d_inf, d2)
+    pub fn delete(&self, key: BlockKey, hlc_ts: u64) -> io::Result<bool> {
+        let _gate = self.commit_gate.lock();
+        let shard = &self.key_states[key_shard_idx(key)];
+        let mut states = shard.lock();
+        if let Some(s) = states.get(&key) {
+            if hlc_ts < s.last_hlc {
+                // Older delete must not wipe a newer put or newer tombstone.
+                return Ok(false);
+            }
+        }
+        let had_value = states.get(&key).is_some_and(|s| s.tombstone_ts.is_none());
+        {
+            let s = states.entry(key).or_default();
+            s.gen = s.gen.wrapping_add(1);
+            if s.gen == 0 {
+                s.gen = 1;
+            }
+            s.tombstone_ts = Some(hlc_ts);
+            if hlc_ts > s.last_hlc {
+                s.last_hlc = hlc_ts;
+            }
+        }
+        let d1 = self.slab.delete(key, hlc_ts);
+        let mut inflight = self.in_flight_spills.write();
+        let d_inf = inflight.remove(&key).is_some();
+        let d2 = match self.nvme.as_ref() {
+            Some(n) => n.delete(key)?,
+            None => false,
         };
-        Ok(d1 || d_inf || d2)
+        drop(inflight);
+        drop(states);
+        Ok(had_value || d1 || d_inf || d2)
     }
 
     pub fn metrics(&self) -> StorageMetrics {
@@ -388,6 +631,7 @@ impl Drop for StorageEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use directkv_sys::crc32c_hw;
     use std::collections::HashMap;
     use std::sync::{Condvar, Mutex as StdMutex};
     use std::time::{Duration, Instant};
@@ -403,6 +647,9 @@ mod tests {
         released: bool,
         fail: bool,
         fail_delete: bool,
+        block_read: Option<BlockKey>,
+        read_blocked: bool,
+        read_release: bool,
     }
 
     struct FakeBackend {
@@ -422,6 +669,9 @@ mod tests {
                     released: false,
                     fail,
                     fail_delete: false,
+                    block_read: None,
+                    read_blocked: false,
+                    read_release: false,
                 }),
                 cv: Condvar::new(),
             })
@@ -472,6 +722,33 @@ mod tests {
             st.released = true;
             self.cv.notify_all();
         }
+
+        fn block_next_read(&self, key: BlockKey) {
+            let mut st = self.state.lock().unwrap();
+            st.block_read = Some(key);
+            st.read_blocked = false;
+            st.read_release = false;
+        }
+
+        fn wait_read_blocked(&self, timeout: Duration) -> bool {
+            let mut st = self.state.lock().unwrap();
+            let deadline = Instant::now() + timeout;
+            while !st.read_blocked {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let (g, _) = self.cv.wait_timeout(st, deadline - now).unwrap();
+                st = g;
+            }
+            true
+        }
+
+        fn release_read(&self) {
+            let mut st = self.state.lock().unwrap();
+            st.read_release = true;
+            self.cv.notify_all();
+        }
     }
 
     impl NvmeBackend for FakeBackend {
@@ -492,27 +769,33 @@ mod tests {
             for item in items {
                 st.store.insert(
                     item.key,
-                    (
-                        item.payload.to_vec(),
-                        item.payload_crc32c,
-                        item.hlc_ts,
-                    ),
+                    (item.payload.to_vec(), item.payload_crc32c, item.hlc_ts),
                 );
             }
             Ok(items.len())
         }
 
-        fn read_one(
-            &self,
-            key: BlockKey,
-            out_buf: &mut Vec<u8>,
-        ) -> io::Result<Option<(u32, u64)>> {
-            let st = self.state.lock().unwrap();
-            Ok(st.store.get(&key).map(|(p, crc, hlc)| {
+        fn read_one(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<Option<(u32, u64)>> {
+            let mut st = self.state.lock().unwrap();
+            let hit = st
+                .store
+                .get(&key)
+                .map(|(p, crc, hlc)| (p.clone(), *crc, *hlc));
+            if st.block_read == Some(key) && !st.read_release {
+                st.read_blocked = true;
+                self.cv.notify_all();
+                while !st.read_release {
+                    st = self.cv.wait(st).unwrap();
+                }
+                st.block_read = None;
+            }
+            if let Some((p, crc, hlc)) = hit {
                 out_buf.clear();
-                out_buf.extend_from_slice(p);
-                (*crc, *hlc)
-            }))
+                out_buf.extend_from_slice(&p);
+                Ok(Some((crc, hlc)))
+            } else {
+                Ok(None)
+            }
         }
 
         fn delete(&self, key: BlockKey) -> io::Result<bool> {
@@ -588,12 +871,7 @@ mod tests {
         }
 
         let err = engine
-            .put(
-                test_key(100),
-                &test_payload(99, 256),
-                Some(0xDEAD_BEEF),
-                99,
-            )
+            .put(test_key(100), &test_payload(99, 256), Some(0xDEAD_BEEF), 99)
             .expect_err("bad CRC must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(fake.write_count(), 0, "no spill must be enqueued");
@@ -619,7 +897,10 @@ mod tests {
                 .put(test_key(i), &test_payload(i, 256), None, i as u64 + 1)
                 .expect("put");
         }
-        assert!(fake.wait_writes(1, Duration::from_secs(2)), "spill attempted");
+        assert!(
+            fake.wait_writes(1, Duration::from_secs(2)),
+            "spill attempted"
+        );
 
         let err = engine
             .flush_spills()
@@ -641,9 +922,7 @@ mod tests {
         let _release_guard = ReleaseGuard(fake.clone());
 
         let start = Instant::now();
-        let err = engine
-            .flush_spills()
-            .expect_err("timeout must be an error");
+        let err = engine.flush_spills().expect_err("timeout must be an error");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(
             start.elapsed() >= Duration::from_millis(4900),
@@ -668,7 +947,7 @@ mod tests {
         let key = fake.last_keys()[0];
 
         let engine_for_delete = engine.clone();
-        let deleter = std::thread::spawn(move || engine_for_delete.delete(key));
+        let deleter = std::thread::spawn(move || engine_for_delete.delete(key, u64::MAX));
         // Pre-fix code reaches the backend delete immediately; fixed code
         // blocks on the commit gate until the blocked write is released.
         let delete_observed = fake.wait_delete(Duration::from_millis(300));
@@ -701,8 +980,287 @@ mod tests {
 
         fake.set_fail_delete(true);
         let err = engine
-            .delete(key)
+            .delete(key, 2)
             .expect_err("NVMe delete I/O error must not be masked by slab.delete");
         assert!(err.to_string().contains("WAL I/O failure"));
+    }
+
+    fn wait_inflight_gen_gt(engine: &StorageEngine, key: BlockKey, gen: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if engine
+                .in_flight_spills
+                .read()
+                .get(&key)
+                .is_some_and(|sp| sp.gen > gen)
+            {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        false
+    }
+
+    #[test]
+    fn p0_1_spiller_preserves_newer_inflight_spill_generation() {
+        let fake = FakeBackend::new(false, true);
+        let engine = build_test_engine(fake.clone(), 1, 1);
+        let k1 = test_key(1);
+        let k2 = test_key(2);
+        let k3 = test_key(3);
+        let v1 = test_payload(1, 256);
+        let v2 = test_payload(11, 256);
+
+        engine.put(k1, &v1, None, 10).unwrap();
+        engine.put(k2, &test_payload(2, 256), None, 20).unwrap();
+        // k1 v1 was evicted and the spiller is blocked mid-write.
+        assert!(fake.wait_writes(1, Duration::from_secs(2)));
+        assert_eq!(fake.last_keys()[0], k1);
+        let gen1 = engine
+            .in_flight_spills
+            .read()
+            .get(&k1)
+            .expect("k1 inflight")
+            .gen;
+
+        // Write k1 v2 and evict it while v1 is still flushing to NVMe.
+        engine.put(k1, &v2, None, 30).unwrap();
+        engine.put(k3, &test_payload(3, 256), None, 40).unwrap();
+        assert!(
+            wait_inflight_gen_gt(&engine, k1, gen1),
+            "newer k1 spill generation must replace the in-flight entry"
+        );
+
+        fake.release();
+        engine.flush_spills().unwrap();
+
+        let st = fake.state.lock().unwrap();
+        let stored = st.store.get(&k1).expect("k1 spilled");
+        assert_eq!(
+            stored.0, v2,
+            "completion of the old spill must not remove the newer in-flight generation"
+        );
+    }
+
+    #[test]
+    fn p0_2_stale_l2_promotion_cannot_clobber_newer_put() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 1, 1);
+        let key = test_key(10);
+        let old_payload = test_payload(10, 256);
+        engine.put(key, &old_payload, None, 100).unwrap();
+        engine
+            .put(test_key(11), &test_payload(11, 256), None, 101)
+            .unwrap();
+        engine.flush_spills().unwrap();
+        assert!(engine.slab.lookup_hint(key).is_none());
+        assert!(fake.state.lock().unwrap().store.contains_key(&key));
+
+        fake.block_next_read(key);
+        let engine_get = engine.clone();
+        let getter = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let res = engine_get.get(key, &mut buf);
+            (res, buf)
+        });
+        assert!(fake.wait_read_blocked(Duration::from_secs(2)));
+
+        let newer = test_payload(20, 256);
+        engine.put(key, &newer, None, 200).unwrap();
+        fake.release_read();
+        let (res, buf) = getter.join().unwrap();
+        let gr = res.expect("get ok").expect("newer value present");
+        assert_eq!(
+            buf, newer,
+            "stale L2 promotion must not overwrite newer put"
+        );
+        assert_eq!(gr.hlc_ts, 200);
+        assert!(!gr.promoted_from_nvme);
+
+        let mut again = Vec::new();
+        let gr2 = engine.get(key, &mut again).unwrap().unwrap();
+        assert_eq!(again, newer);
+        assert_eq!(gr2.hlc_ts, 200);
+    }
+
+    #[test]
+    fn p0_2_stale_l2_promotion_cannot_resurrect_deleted_key() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 1, 1);
+        let key = test_key(12);
+        let old_payload = test_payload(12, 256);
+        engine.put(key, &old_payload, None, 100).unwrap();
+        engine
+            .put(test_key(13), &test_payload(13, 256), None, 101)
+            .unwrap();
+        engine.flush_spills().unwrap();
+        assert!(fake.state.lock().unwrap().store.contains_key(&key));
+        assert!(engine.slab.lookup_hint(key).is_none());
+
+        fake.block_next_read(key);
+        let engine_get = engine.clone();
+        let getter = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let res = engine_get.get(key, &mut buf);
+            (res, buf)
+        });
+        assert!(fake.wait_read_blocked(Duration::from_secs(2)));
+
+        assert!(engine.delete(key, 300).unwrap());
+        fake.release_read();
+        let (res, _buf) = getter.join().unwrap();
+        assert!(
+            res.expect("get ok").is_none(),
+            "stale L2 promotion must not resurrect a deleted key"
+        );
+        assert!(engine.slab.lookup_hint(key).is_none());
+        assert!(!fake.state.lock().unwrap().store.contains_key(&key));
+        let mut after = Vec::new();
+        assert!(engine.get(key, &mut after).unwrap().is_none());
+    }
+
+    #[test]
+    fn p0_3_delete_in_eviction_limbo_reports_presence_and_drops_victim_spill() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 1, 1);
+        let victim = test_key(30);
+        let victim_payload = test_payload(30, 256);
+        engine.put(victim, &victim_payload, None, 100).unwrap();
+
+        // Simulate the gap between slab.put invalidating/capturing the victim
+        // and the engine enqueueing it into the in-flight spill map.
+        let new_key = test_key(31);
+        let pr = engine
+            .slab
+            .put(new_key, &test_payload(31, 256), None, 200, true)
+            .unwrap();
+        let evicted = pr.evicted;
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].key, victim);
+
+        assert!(
+            engine.delete(victim, 300).unwrap(),
+            "delete must report present for a key captured as an eviction victim"
+        );
+        engine.enqueue_evicted(evicted);
+        assert!(
+            !engine.in_flight_spills.read().contains_key(&victim),
+            "tombstoned victim must be dropped by enqueue_evicted"
+        );
+        engine.flush_spills().unwrap();
+        assert!(!fake.state.lock().unwrap().store.contains_key(&victim));
+        let mut buf = Vec::new();
+        assert!(engine.get(victim, &mut buf).unwrap().is_none());
+    }
+
+    #[test]
+    fn p0_3_enqueue_and_spiller_filter_superseded_evictions() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 1, 4);
+
+        // enqueue_evicted drops a victim newer than a subsequent put.
+        let key = test_key(32);
+        engine.put(key, &test_payload(32, 256), None, 100).unwrap();
+        let pr = engine
+            .slab
+            .put(test_key(33), &test_payload(33, 256), None, 200, true)
+            .unwrap();
+        assert_eq!(pr.evicted.len(), 1);
+        let old_victim = pr.evicted.into_iter().next().unwrap();
+        assert_eq!(old_victim.key, key);
+        engine.put(key, &test_payload(34, 256), None, 250).unwrap();
+        engine.enqueue_evicted(vec![old_victim]);
+        assert!(!engine.in_flight_spills.read().contains_key(&key));
+
+        // Spiller pre-write filter drops an in-flight entry superseded by a newer put.
+        let key2 = test_key(35);
+        let newer = test_payload(37, 256);
+        engine.put(key2, &newer, None, 400).unwrap();
+        let stale_payload = test_payload(36, 256);
+        let stale = EvictedBlock {
+            key: key2,
+            payload_crc32c: crc32c_hw(&stale_payload),
+            payload: stale_payload,
+            hlc_ts: 350,
+        };
+        let gen = engine
+            .next_spill_gen
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        {
+            let mut map = engine.in_flight_spills.write();
+            let mut q = engine.spill_q.buf.lock();
+            map.insert(key2, InFlightSpill { ev: stale, gen });
+            q.push_back(key2);
+        }
+        engine.spill_q.cv.notify_one();
+        engine.flush_spills().unwrap();
+        assert!(
+            !fake.state.lock().unwrap().store.contains_key(&key2),
+            "superseded spill must never be written to NVMe"
+        );
+        assert!(engine.in_flight_spills.read().is_empty());
+    }
+
+    #[test]
+    fn p1_5_engine_surfaces_retry_race_error_and_recovers() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake, 4, 4);
+        let key = test_key(60);
+        let data = test_payload(60, 256);
+        let pr = engine.put(key, &data, None, 1).unwrap();
+        let hdr_ptr = unsafe {
+            engine.slab.base_mut_ptr().add(
+                engine.slab.superblock().data_offset as usize
+                    + pr.slot_idx as usize * engine.slab.slot_stride(),
+            ) as *mut directkv_core::SlotHeader
+        };
+        let header = unsafe { &mut *hdr_ptr };
+        let prev = header.ver_begin.load(Ordering::Relaxed);
+        header.ver_begin.store(prev | 1, Ordering::SeqCst);
+        let err = engine
+            .get(key, &mut Vec::new())
+            .expect_err("unresolved slab race must be retryable error, not NotFound");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        header.ver_begin.store(prev, Ordering::SeqCst);
+        let mut buf = Vec::new();
+        let gr = engine.get(key, &mut buf).unwrap().unwrap();
+        assert_eq!(buf, data);
+        assert_eq!(gr.hlc_ts, 1);
+    }
+
+    #[test]
+    fn p1_9_engine_lww_ignores_stale_put_and_stale_delete() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake, 4, 4);
+        let key = test_key(70);
+        let v1 = test_payload(70, 256);
+        let v2 = test_payload(71, 256);
+        let high = (1u64 << 32) + 5;
+        let low = 5u64;
+
+        let r = engine.put(key, &v1, None, high).unwrap();
+        assert!(r.applied);
+        let stale = engine.put(key, &v2, None, low).unwrap();
+        assert!(!stale.applied);
+        let mut buf = Vec::new();
+        let gr = engine.get(key, &mut buf).unwrap().unwrap();
+        assert_eq!(buf, v1);
+        assert_eq!(gr.hlc_ts, high);
+
+        assert!(!engine.delete(key, low).unwrap());
+        assert!(engine.get(key, &mut buf).unwrap().is_some());
+
+        assert!(engine.put(key, &v2, None, high + 20).unwrap().applied);
+        assert!(!engine.put(key, &v1, None, high + 15).unwrap().applied);
+        let gr = engine.get(key, &mut buf).unwrap().unwrap();
+        assert_eq!(buf, v2);
+        assert_eq!(gr.hlc_ts, high + 20);
+
+        assert!(engine.delete(key, high + 30).unwrap());
+        assert!(engine.get(key, &mut buf).unwrap().is_none());
+        let stale_put_after_delete = engine.put(key, &v1, None, high + 25).unwrap();
+        assert!(!stale_put_after_delete.applied);
+        assert!(engine.get(key, &mut buf).unwrap().is_none());
     }
 }

@@ -25,6 +25,7 @@ use std::io;
 use std::mem::size_of;
 use std::ptr;
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use directkv_sys::{crc32c_hw, memcpy_crc32c_raw, OwnedMemRegion};
 use parking_lot::Mutex;
@@ -36,13 +37,28 @@ pub const ARENA_MAGIC: u64 = 0x444B_565F_534C_4142; // "DKV_SLAB"
 pub const SLOT_MAGIC: u32 = 0x444B_5653; // "DKVS"
 pub const ASSOC_WAYS: usize = 8;
 pub const DIR_FLAG_VALID: u32 = 1 << 0;
-pub const DIR_FLAG_SPILLED: u32 = 1 << 1;
 
 const LOCK_STRIPES: usize = 256;
+const SEQLOCK_SPIN_LIMIT: usize = 32;
+const READ_RETRY_ATTEMPTS: usize = 4;
+
+#[inline]
+pub const fn checked_align_up(v: usize, align: usize) -> Option<usize> {
+    if align == 0 || !align.is_power_of_two() {
+        return None;
+    }
+    match v.checked_add(align - 1) {
+        Some(x) => Some(x & !(align - 1)),
+        None => None,
+    }
+}
 
 #[inline]
 pub const fn align_up(v: usize, align: usize) -> usize {
-    (v + align - 1) & !(align - 1)
+    match checked_align_up(v, align) {
+        Some(x) => x,
+        None => panic!("align_up overflow"),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -60,14 +76,31 @@ pub struct SlabConfig {
 
 impl SlabConfig {
     pub fn num_buckets(&self) -> usize {
+        self.checked_num_buckets()
+            .expect("invalid slab configuration geometry")
+    }
+
+    fn checked_num_buckets(&self) -> Option<usize> {
         // Target load factor <= 0.25 per way (8 ways => ~2x slots / 8 buckets, rounded up to power of 2)
-        let min_buckets = ((self.num_slots * 2) / ASSOC_WAYS).max(64);
-        min_buckets.next_power_of_two()
+        let min_buckets = self
+            .num_slots
+            .checked_mul(2)?
+            .checked_div(ASSOC_WAYS)?
+            .max(64);
+        min_buckets.checked_next_power_of_two()
     }
 
     pub fn slot_stride(&self) -> usize {
+        self.checked_slot_stride()
+            .expect("invalid slab configuration geometry")
+    }
+
+    fn checked_slot_stride(&self) -> Option<usize> {
         // 64B header + payload + 64B trailer, aligned to 4096B for NVMe O_DIRECT & DMA optimality
-        align_up(size_of::<SlotHeader>() + self.max_payload_len + size_of::<SlotTrailer>(), 4096)
+        let raw = size_of::<SlotHeader>()
+            .checked_add(self.max_payload_len)?
+            .checked_add(size_of::<SlotTrailer>())?;
+        checked_align_up(raw, 4096)
     }
 
     pub fn dir_offset(&self) -> usize {
@@ -75,12 +108,68 @@ impl SlabConfig {
     }
 
     pub fn data_offset(&self) -> usize {
-        let dir_bytes = self.num_buckets() * size_of::<DirBucket>();
-        align_up(self.dir_offset() + dir_bytes, 4096)
+        self.checked_data_offset()
+            .expect("invalid slab configuration geometry")
+    }
+
+    fn checked_data_offset(&self) -> Option<usize> {
+        let dir_bytes = self
+            .checked_num_buckets()?
+            .checked_mul(size_of::<DirBucket>())?;
+        checked_align_up(self.dir_offset().checked_add(dir_bytes)?, 4096)
     }
 
     pub fn total_arena_bytes(&self) -> usize {
-        align_up(self.data_offset() + self.num_slots * self.slot_stride(), 4096)
+        self.checked_total_arena_bytes()
+            .expect("invalid slab configuration geometry")
+    }
+
+    fn checked_total_arena_bytes(&self) -> Option<usize> {
+        let data_end = self
+            .checked_data_offset()?
+            .checked_add(self.num_slots.checked_mul(self.checked_slot_stride()?)?)?;
+        checked_align_up(data_end, 4096)
+    }
+
+    fn validate(&self) -> io::Result<()> {
+        if self.num_slots == 0
+            || self.subchunk_size == 0
+            || self.num_slots > u32::MAX as usize
+            || self.max_payload_len > u32::MAX as usize
+            || self.subchunk_size > u32::MAX as usize
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid slab geometry: zero size or exceeds u32 range",
+            ));
+        }
+        let num_buckets = self.checked_num_buckets().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "slab bucket count overflow")
+        })?;
+        if num_buckets > u32::MAX as usize || !num_buckets.is_power_of_two() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "slab bucket count must be a power of two within u32",
+            ));
+        }
+        let slot_stride = self.checked_slot_stride().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "slab slot stride overflow")
+        })?;
+        if slot_stride < size_of::<SlotHeader>() + size_of::<SlotTrailer>()
+            || slot_stride > u32::MAX as usize
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "slab slot stride out of range",
+            ));
+        }
+        if self.checked_data_offset().is_none() || self.checked_total_arena_bytes().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "slab arena geometry overflow",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -89,6 +178,7 @@ pub struct ArenaSuperblock {
     pub magic: u64,
     pub version: u32,
     pub node_id: u32,
+    pub arena_id: u64,
     pub epoch: AtomicU64,
     pub num_buckets: u32,
     pub assoc_ways: u32,
@@ -102,7 +192,6 @@ pub struct ArenaSuperblock {
     pub clock_hand: AtomicU64,
     pub total_puts: AtomicU64,
     pub total_evictions: AtomicU64,
-    pub total_hits_local: AtomicU64,
 }
 
 #[repr(C, align(64))]
@@ -175,6 +264,8 @@ pub struct SlabPutResult {
     pub payload_crc32c: u32,
     pub salted_crc32c: u32,
     pub evicted: Vec<EvictedBlock>,
+    /// False when the write was ignored because an equal/newer `hlc_ts` already existed.
+    pub applied: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,18 +327,47 @@ struct SlotOwner {
 unsafe impl Send for SlabArena {}
 unsafe impl Sync for SlabArena {}
 
+fn generate_arena_id() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let pid = std::process::id() as u64;
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let raw = nanos
+        ^ pid.rotate_left(32)
+        ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ 0xA5A5_5A5A_5A5A_5A5A;
+    if raw == 0 {
+        1
+    } else {
+        raw
+    }
+}
+
 impl SlabArena {
     pub fn create(config: SlabConfig) -> io::Result<Self> {
+        config.validate()?;
         let num_buckets = config.num_buckets();
         let slot_stride = config.slot_stride();
         let dir_offset = config.dir_offset();
         let data_offset = config.data_offset();
         let total_len = config.total_arena_bytes();
+        let arena_id = generate_arena_id();
 
         let region = match &config.shm_name {
-            Some(name) => OwnedMemRegion::create_shm(name, total_len, config.numa_node, config.try_mlock)?,
+            Some(name) => {
+                OwnedMemRegion::create_shm(name, total_len, config.numa_node, config.try_mlock)?
+            }
             None => OwnedMemRegion::alloc_ddr(total_len, config.numa_node, config.try_mlock)?,
         };
+        if region.len() < total_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "allocated slab region smaller than requested geometry",
+            ));
+        }
 
         // Initialize ArenaSuperblock at offset 0
         unsafe {
@@ -255,6 +375,7 @@ impl SlabArena {
             sb.magic = ARENA_MAGIC;
             sb.version = 1;
             sb.node_id = config.node_id;
+            sb.arena_id = arena_id;
             sb.epoch = AtomicU64::new(1);
             sb.num_buckets = num_buckets as u32;
             sb.assoc_ways = ASSOC_WAYS as u32;
@@ -268,7 +389,6 @@ impl SlabArena {
             sb.clock_hand = AtomicU64::new(0);
             sb.total_puts = AtomicU64::new(0);
             sb.total_evictions = AtomicU64::new(0);
-            sb.total_hits_local = AtomicU64::new(0);
         }
 
         let mut slot_owners = Vec::with_capacity(config.num_slots);
@@ -296,11 +416,6 @@ impl SlabArena {
     }
 
     #[inline]
-    pub fn base_ptr(&self) -> *const u8 {
-        self.region.as_ptr()
-    }
-
-    #[inline]
     pub fn base_mut_ptr(&self) -> *mut u8 {
         self.region.as_mut_ptr()
     }
@@ -311,13 +426,8 @@ impl SlabArena {
     }
 
     #[inline]
-    pub fn dir_offset(&self) -> usize {
-        self.dir_offset
-    }
-
-    #[inline]
-    pub fn data_offset(&self) -> usize {
-        self.data_offset
+    pub fn arena_id(&self) -> u64 {
+        self.superblock().arena_id
     }
 
     #[inline]
@@ -432,6 +542,33 @@ impl SlabArena {
             }
         }
 
+        // Last-writer-wins by full 64-bit HLC: ignore stale updates without
+        // clobbering the newer value or discarding any captured victim.
+        if let Some((w, s)) = existing_slot {
+            if s < self.config.num_slots {
+                let slot_ptr = self.slot_base_ptr(s);
+                let header = unsafe { &*(slot_ptr as *const SlotHeader) };
+                let magic = unsafe { ptr::read_volatile(&header.magic) };
+                let existing_hlc = unsafe { ptr::read_volatile(&header.hlc_ts) };
+                if magic == SLOT_MAGIC && hlc_ts < existing_hlc {
+                    let trailer = unsafe {
+                        &*(slot_ptr.add(self.slot_stride - size_of::<SlotTrailer>())
+                            as *const SlotTrailer)
+                    };
+                    let entry = &bucket.ways[w];
+                    let salted = unsafe { ptr::read_volatile(&trailer.salted_crc32c) };
+                    return Ok(SlabPutResult {
+                        slot_idx: s as u32,
+                        slot_gen: entry.slot_gen,
+                        payload_crc32c: entry.payload_crc32c,
+                        salted_crc32c: salted,
+                        evicted: Vec::new(),
+                        applied: false,
+                    });
+                }
+            }
+        }
+
         let mut evicted_blocks = Vec::new();
         let (way_idx, slot_idx) = if let Some((w, s)) = existing_slot {
             (w, s)
@@ -447,20 +584,36 @@ impl SlabArena {
                             break;
                         }
                     }
-                    // Capture victim payload for L2 NVMe spill BEFORE invalidating!
                     let old_slot = bucket.ways[chosen].slot_idx as usize;
-                    let old_key = BlockKey::new(bucket.ways[chosen].key_lo, bucket.ways[chosen].key_hi);
-                    if capture_evicted && old_slot < self.slot_owners.len() {
-                        if let Some(ev) = self.snapshot_slot_for_eviction(old_slot, old_key) {
-                            evicted_blocks.push(ev);
-                        }
-                    }
-                    Self::invalidate_dir_entry(&mut bucket.ways[chosen]);
-                    if old_slot < self.slot_owners.len() {
+                    let old_key =
+                        BlockKey::new(bucket.ways[chosen].key_lo, bucket.ways[chosen].key_hi);
+                    // The victim lives in this same bucket, so its stripe is
+                    // already held. Hold the slot owner lock across snapshot,
+                    // directory invalidation, and owner release.
+                    if old_slot < self.config.num_slots {
                         let mut own = self.slot_owners[old_slot].lock();
+                        let owner_matches = own.occupied
+                            && own.bucket_idx == bucket_idx
+                            && own.way_idx == chosen
+                            && own.key == old_key;
+                        let entry_matches = (bucket.ways[chosen].flags & DIR_FLAG_VALID) != 0
+                            && bucket.ways[chosen].key_lo == old_key.lo
+                            && bucket.ways[chosen].key_hi == old_key.hi
+                            && bucket.ways[chosen].slot_idx as usize == old_slot;
+                        if entry_matches && owner_matches {
+                            if capture_evicted {
+                                if let Some(ev) = self.snapshot_slot_locked(old_slot, old_key) {
+                                    evicted_blocks.push(ev);
+                                }
+                            }
+                            self.clear_slot_locked(old_slot);
+                        }
+                        Self::invalidate_dir_entry(&mut bucket.ways[chosen]);
                         if own.occupied && own.bucket_idx == bucket_idx && own.way_idx == chosen {
                             own.occupied = false;
                         }
+                    } else {
+                        Self::invalidate_dir_entry(&mut bucket.ways[chosen]);
                     }
                     chosen
                 }
@@ -496,7 +649,12 @@ impl SlabArena {
         // Single-pass AVX-512 fused copy + hardware CRC32C
         let non_temporal = payload.len() >= 131_072;
         let computed_crc = unsafe {
-            memcpy_crc32c_raw(dst_payload_ptr, payload.as_ptr(), payload.len(), non_temporal)
+            memcpy_crc32c_raw(
+                dst_payload_ptr,
+                payload.as_ptr(),
+                payload.len(),
+                non_temporal,
+            )
         };
 
         let salted_crc = SaltedSlotCrc::compute(key, even_ver, computed_crc, payload.len());
@@ -558,6 +716,7 @@ impl SlabArena {
             payload_crc32c: computed_crc,
             salted_crc32c: salted_crc,
             evicted: evicted_blocks,
+            applied: true,
         })
     }
 
@@ -569,6 +728,7 @@ impl SlabArena {
         new_key: BlockKey,
         capture_evicted: bool,
     ) -> io::Result<(usize, Option<EvictedBlock>)> {
+        let new_stripe = new_bucket & (LOCK_STRIPES - 1);
         // Fast path: try deterministic primary slot first if unoccupied!
         {
             let mut own = self.slot_owners[primary].lock();
@@ -587,77 +747,86 @@ impl SlabArena {
         let sb = self.superblock();
         for _ in 0..(n * 2) {
             let idx = (sb.clock_hand.fetch_add(1, Ordering::Relaxed) as usize) % n;
+            let (old_key, old_bucket, old_way) = {
+                let mut own = self.slot_owners[idx].lock();
+                if !own.occupied {
+                    own.occupied = true;
+                    own.key = new_key;
+                    own.bucket_idx = new_bucket;
+                    own.way_idx = new_way;
+                    own.clock_ref = true;
+                    return Ok((idx, None));
+                }
+                if own.clock_ref {
+                    own.clock_ref = false;
+                    continue;
+                }
+                (own.key, own.bucket_idx, own.way_idx)
+            };
+
+            // Acquire the victim bucket stripe (try_lock avoids ABBA) BEFORE
+            // taking the owner lock / snapshotting the slot.
+            let old_stripe = old_bucket & (LOCK_STRIPES - 1);
+            let _stripe_guard = if old_stripe == new_stripe {
+                None // Caller already holds this stripe.
+            } else {
+                match self.bucket_locks[old_stripe].try_lock() {
+                    Some(g) => Some(g),
+                    None => continue,
+                }
+            };
+
+            // Stripe + owner held: re-verify ownership, snapshot safely under
+            // the slot seqlock, invalidate DirEntry, and claim the slot.
             let mut own = self.slot_owners[idx].lock();
-            if !own.occupied {
-                own.occupied = true;
-                own.key = new_key;
-                own.bucket_idx = new_bucket;
-                own.way_idx = new_way;
-                own.clock_ref = true;
-                return Ok((idx, None));
+            if !own.occupied
+                || own.key != old_key
+                || own.bucket_idx != old_bucket
+                || own.way_idx != old_way
+            {
+                continue; // Recycled while we acquired the stripe.
             }
-            if own.clock_ref {
-                own.clock_ref = false;
+            let ob = unsafe { &mut *self.bucket_ptr(old_bucket) };
+            let entry = &mut ob.ways[old_way];
+            let entry_matches = (entry.flags & DIR_FLAG_VALID) != 0
+                && entry.key_lo == old_key.lo
+                && entry.key_hi == old_key.hi
+                && entry.slot_idx as usize == idx;
+            if !entry_matches {
                 continue;
             }
-
-            // Evict this cold slot! Capture payload if requested for L2 NVMe spill.
-            let old_key = own.key;
-            let old_bucket = own.bucket_idx;
-            let old_way = own.way_idx;
-
             let evicted = if capture_evicted {
-                self.snapshot_slot_for_eviction(idx, old_key)
+                self.snapshot_slot_locked(idx, old_key)
             } else {
                 None
             };
-
-            // Invalidate old directory entry (lock ordering: only if different stripe to avoid self-deadlock)
-            if (old_bucket & (LOCK_STRIPES - 1)) != (new_bucket & (LOCK_STRIPES - 1)) {
-                if let Some(_g) = self.bucket_locks[old_bucket & (LOCK_STRIPES - 1)].try_lock() {
-                    let ob = unsafe { &mut *self.bucket_ptr(old_bucket) };
-                    if ob.ways[old_way].key_lo == old_key.lo && ob.ways[old_way].key_hi == old_key.hi {
-                        Self::invalidate_dir_entry(&mut ob.ways[old_way]);
-                    }
-                } else {
-                    // Skip contended victim bucket and keep sweeping
-                    continue;
-                }
-            } else {
-                // Same stripe already locked by caller!
-                let ob = unsafe { &mut *self.bucket_ptr(old_bucket) };
-                if ob.ways[old_way].key_lo == old_key.lo && ob.ways[old_way].key_hi == old_key.hi {
-                    Self::invalidate_dir_entry(&mut ob.ways[old_way]);
-                }
-            }
-
+            self.clear_slot_locked(idx);
+            Self::invalidate_dir_entry(entry);
             own.occupied = true;
             own.key = new_key;
             own.bucket_idx = new_bucket;
             own.way_idx = new_way;
             own.clock_ref = true;
             sb.total_evictions.fetch_add(1, Ordering::Relaxed);
+            drop(own);
+            drop(_stripe_guard);
             return Ok((idx, evicted));
         }
 
         // Fallback: evict the deterministic primary slot. Cross-stripe
         // acquisition is try_lock-only so a writer holding its own stripe
         // can never block waiting on another writer's stripe (no ABBA).
-        let evicted = self.fallback_claim_primary(
-            primary,
-            new_bucket,
-            new_way,
-            new_key,
-            capture_evicted,
-        )?;
+        let evicted =
+            self.fallback_claim_primary(primary, new_bucket, new_way, new_key, capture_evicted)?;
         Ok((primary, evicted))
     }
 
     /// Claim `primary` for `new_key`, invalidating the old directory entry
     /// first. The caller holds the new key's bucket stripe; the old entry's
-    /// stripe is acquired with `try_lock` only. Returns `WouldBlock` when the
-    /// old stripe is contended or the owner was recycled; in that case no
-    /// slot is reused and no entry is left dangling.
+    /// stripe is acquired with `try_lock` only BEFORE snapshotting or taking
+    /// the owner lock. Returns `WouldBlock` when the old stripe is contended
+    /// or the owner was recycled; in that case no slot is reused and no entry
+    /// is left dangling.
     fn fallback_claim_primary(
         &self,
         primary: usize,
@@ -682,17 +851,11 @@ impl SlabArena {
         }
 
         // Snapshot identity under the owner lock, then acquire the old bucket
-        // stripe without holding the owner lock.
+        // stripe (try_lock) BEFORE snapshotting or re-locking the owner.
         let (old_key, old_bucket, old_way) = {
             let own = self.slot_owners[primary].lock();
             (own.key, own.bucket_idx, own.way_idx)
         };
-        let evicted = if capture_evicted {
-            self.snapshot_slot_for_eviction(primary, old_key)
-        } else {
-            None
-        };
-
         let old_stripe = old_bucket & (LOCK_STRIPES - 1);
         let _stripe_guard = if old_stripe == new_stripe {
             None // Caller already holds this stripe.
@@ -708,9 +871,14 @@ impl SlabArena {
             }
         };
 
-        // Stripe held: re-verify ownership, invalidate the entry, then claim.
+        // Stripe held: re-verify ownership, snapshot under seqlock, invalidate
+        // the entry, then claim. Hold both stripe and owner across all steps.
         let mut own = self.slot_owners[primary].lock();
-        if own.key != old_key || own.bucket_idx != old_bucket || own.way_idx != old_way {
+        if !own.occupied
+            || own.key != old_key
+            || own.bucket_idx != old_bucket
+            || own.way_idx != old_way
+        {
             // Recycled while we acquired the stripe; never touch the new entry.
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -718,9 +886,24 @@ impl SlabArena {
             ));
         }
         let ob = unsafe { &mut *self.bucket_ptr(old_bucket) };
-        if ob.ways[old_way].key_lo == old_key.lo && ob.ways[old_way].key_hi == old_key.hi {
-            Self::invalidate_dir_entry(&mut ob.ways[old_way]);
+        let entry = &mut ob.ways[old_way];
+        let entry_matches = (entry.flags & DIR_FLAG_VALID) != 0
+            && entry.key_lo == old_key.lo
+            && entry.key_hi == old_key.hi
+            && entry.slot_idx as usize == primary;
+        if !entry_matches {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "slab directory entry mismatch during fallback eviction",
+            ));
         }
+        let evicted = if capture_evicted {
+            self.snapshot_slot_locked(primary, old_key)
+        } else {
+            None
+        };
+        self.clear_slot_locked(primary);
+        Self::invalidate_dir_entry(entry);
         own.occupied = true;
         own.key = new_key;
         own.bucket_idx = new_bucket;
@@ -728,29 +911,130 @@ impl SlabArena {
         own.clock_ref = true;
         drop(own);
         drop(_stripe_guard);
-        self.superblock().total_evictions.fetch_add(1, Ordering::Relaxed);
+        self.superblock()
+            .total_evictions
+            .fetch_add(1, Ordering::Relaxed);
         Ok(evicted)
     }
 
-    fn snapshot_slot_for_eviction(&self, slot_idx: usize, expected_key: BlockKey) -> Option<EvictedBlock> {
+    /// Snapshot a slot for L1->L2 spill. Caller MUST hold both the victim
+    /// bucket stripe and `slot_owners[slot_idx]` for the whole call. The copy
+    /// is bracketed by the slot bookend seqlock and CRC-verified entirely on
+    /// the private copied buffer.
+    fn snapshot_slot_locked(
+        &self,
+        slot_idx: usize,
+        expected_key: BlockKey,
+    ) -> Option<EvictedBlock> {
+        if slot_idx >= self.config.num_slots {
+            return None;
+        }
         let slot_ptr = self.slot_base_ptr(slot_idx);
         let header = unsafe { &*(slot_ptr as *const SlotHeader) };
-        if header.magic != SLOT_MAGIC || header.key_lo != expected_key.lo || header.key_hi != expected_key.hi {
-            return None;
+        let trailer = unsafe {
+            &*(slot_ptr.add(self.slot_stride - size_of::<SlotTrailer>()) as *const SlotTrailer)
+        };
+        for attempt in 0..SEQLOCK_SPIN_LIMIT {
+            let ver_b = header.ver_begin.load(Ordering::Acquire);
+            if ver_b == 0 {
+                return None;
+            }
+            if (ver_b & 1) != 0 {
+                Self::backoff_spin(attempt);
+                continue;
+            }
+            let magic = unsafe { ptr::read_volatile(&header.magic) };
+            let klo = unsafe { ptr::read_volatile(&header.key_lo) };
+            let khi = unsafe { ptr::read_volatile(&header.key_hi) };
+            if magic != SLOT_MAGIC || klo != expected_key.lo || khi != expected_key.hi {
+                return None;
+            }
+            let plen = unsafe { ptr::read_volatile(&header.payload_len) } as usize;
+            if plen > self.config.max_payload_len {
+                return None;
+            }
+            let exp_crc = unsafe { ptr::read_volatile(&header.payload_crc32c) };
+            let exp_salted = unsafe { ptr::read_volatile(&header.salted_crc32c) };
+            let hlc_ts = unsafe { ptr::read_volatile(&header.hlc_ts) };
+            fence(Ordering::Acquire);
+            let ver_e = trailer.ver_end.load(Ordering::Acquire);
+            let tklo = unsafe { ptr::read_volatile(&trailer.key_lo) };
+            let tkhi = unsafe { ptr::read_volatile(&trailer.key_hi) };
+            if ver_e != ver_b
+                || (ver_e & 1) != 0
+                || tklo != expected_key.lo
+                || tkhi != expected_key.hi
+            {
+                Self::backoff_spin(attempt);
+                continue;
+            }
+            let mut buf = vec![0u8; plen];
+            if plen > 0 {
+                let payload_ptr = unsafe { slot_ptr.add(size_of::<SlotHeader>()) };
+                unsafe {
+                    ptr::copy_nonoverlapping(payload_ptr, buf.as_mut_ptr(), plen);
+                }
+            }
+            // CRC is computed on the private copy, never re-reading shared memory.
+            let crc = crc32c_hw(&buf);
+            fence(Ordering::Acquire);
+            let ver_e2 = trailer.ver_end.load(Ordering::Acquire);
+            let ver_b2 = header.ver_begin.load(Ordering::Acquire);
+            if ver_b != ver_e2 || ver_b != ver_b2 {
+                Self::backoff_spin(attempt);
+                continue;
+            }
+            if crc != exp_crc {
+                Self::backoff_spin(attempt);
+                continue;
+            }
+            if SaltedSlotCrc::compute(expected_key, ver_b, crc, plen) != exp_salted {
+                Self::backoff_spin(attempt);
+                continue;
+            }
+            return Some(EvictedBlock {
+                key: expected_key,
+                payload: buf,
+                payload_crc32c: crc,
+                hlc_ts,
+            });
         }
-        let len = (header.payload_len as usize).min(self.config.max_payload_len);
-        let mut buf = vec![0u8; len];
-        let payload_ptr = unsafe { slot_ptr.add(size_of::<SlotHeader>()) };
-        let crc = unsafe { memcpy_crc32c_raw(buf.as_mut_ptr(), payload_ptr, len, false) };
-        if crc != header.payload_crc32c {
-            return None;
+        None
+    }
+
+    /// Clear a slot's bookend metadata while the caller holds both the bucket
+    /// stripe and slot owner lock, preventing stale direct 1-hop reads of an
+    /// evicted slot.
+    fn clear_slot_locked(&self, slot_idx: usize) {
+        if slot_idx >= self.config.num_slots {
+            return;
         }
-        Some(EvictedBlock {
-            key: expected_key,
-            payload: buf,
-            payload_crc32c: crc,
-            hlc_ts: header.hlc_ts,
-        })
+        let slot_ptr = self.slot_base_ptr(slot_idx);
+        let header = unsafe { &mut *(slot_ptr as *mut SlotHeader) };
+        let trailer = unsafe {
+            &mut *(slot_ptr.add(self.slot_stride - size_of::<SlotTrailer>()) as *mut SlotTrailer)
+        };
+        let prev = header.ver_begin.load(Ordering::Relaxed);
+        let odd = (prev & !1u64).wrapping_add(1);
+        let even = odd.wrapping_add(1);
+        header.ver_begin.store(odd, Ordering::SeqCst);
+        trailer.ver_end.store(odd, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        header.magic = 0;
+        header.key_lo = 0;
+        header.key_hi = 0;
+        fence(Ordering::SeqCst);
+        trailer.ver_end.store(even, Ordering::Release);
+        header.ver_begin.store(even, Ordering::Release);
+    }
+
+    #[inline]
+    fn backoff_spin(attempt: usize) {
+        if attempt < 4 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
     }
 
     fn invalidate_dir_entry(entry: &mut DirEntry) {
@@ -780,14 +1064,7 @@ impl SlabArena {
             dir_offset: self.dir_offset,
             data_offset: self.data_offset,
         };
-        let res = reader.read_key_1hop(key, None, out_buf);
-        if matches!(
-            res,
-            SlabReadOutcome::HitPrimaryDirect { .. } | SlabReadOutcome::HitAssociativeDir { .. }
-        ) {
-            self.superblock().total_hits_local.fetch_add(1, Ordering::Relaxed);
-        }
-        res
+        reader.read_key_1hop(key, None, out_buf)
     }
 
     /// Look up slot hint without copying payload (used for batch LLM prefix resolution!).
@@ -806,7 +1083,8 @@ impl SlabArena {
     }
 
     /// Delete a key from DDR (invalidates DirEntry and clears DataSlot magic).
-    pub fn delete(&self, key: BlockKey) -> bool {
+    /// A delete older than the stored value's full 64-bit `hlc_ts` is ignored.
+    pub fn delete(&self, key: BlockKey, hlc_ts: u64) -> bool {
         let bucket_idx = key.bucket_index(self.num_buckets);
         let _bguard = self.bucket_locks[bucket_idx & (LOCK_STRIPES - 1)].lock();
         let bucket = unsafe { &mut *self.bucket_ptr(bucket_idx) };
@@ -814,24 +1092,40 @@ impl SlabArena {
             let e = &mut bucket.ways[w];
             if (e.flags & DIR_FLAG_VALID) != 0 && e.key_lo == key.lo && e.key_hi == key.hi {
                 let slot_idx = e.slot_idx as usize;
+                if slot_idx < self.config.num_slots {
+                    let slot_ptr = self.slot_base_ptr(slot_idx);
+                    let header = unsafe { &*(slot_ptr as *const SlotHeader) };
+                    let header_magic = unsafe { ptr::read_volatile(&header.magic) };
+                    let header_hlc = unsafe { ptr::read_volatile(&header.hlc_ts) };
+                    if header_magic == SLOT_MAGIC && hlc_ts < header_hlc {
+                        return false;
+                    }
+                }
                 Self::invalidate_dir_entry(e);
-                let slot_ptr = self.slot_base_ptr(slot_idx);
-                let header = unsafe { &mut *(slot_ptr as *mut SlotHeader) };
-                let trailer = unsafe {
-                    &mut *(slot_ptr.add(self.slot_stride - size_of::<SlotTrailer>()) as *mut SlotTrailer)
-                };
-                let prev = header.ver_begin.load(Ordering::Relaxed);
-                let odd = (prev & !1u64).wrapping_add(1);
-                let even = odd.wrapping_add(1);
-                header.ver_begin.store(odd, Ordering::SeqCst);
-                trailer.ver_end.store(odd, Ordering::SeqCst);
-                header.magic = 0;
-                header.key_lo = 0;
-                header.key_hi = 0;
-                trailer.ver_end.store(even, Ordering::Release);
-                header.ver_begin.store(even, Ordering::Release);
-                let mut own = self.slot_owners[slot_idx].lock();
-                own.occupied = false;
+                if slot_idx < self.config.num_slots {
+                    let slot_ptr = self.slot_base_ptr(slot_idx);
+                    let header = unsafe { &mut *(slot_ptr as *mut SlotHeader) };
+                    let trailer = unsafe {
+                        &mut *(slot_ptr.add(self.slot_stride - size_of::<SlotTrailer>())
+                            as *mut SlotTrailer)
+                    };
+                    let prev = header.ver_begin.load(Ordering::Relaxed);
+                    let odd = (prev & !1u64).wrapping_add(1);
+                    let even = odd.wrapping_add(1);
+                    header.ver_begin.store(odd, Ordering::SeqCst);
+                    trailer.ver_end.store(odd, Ordering::SeqCst);
+                    fence(Ordering::SeqCst);
+                    header.magic = 0;
+                    header.key_lo = 0;
+                    header.key_hi = 0;
+                    fence(Ordering::SeqCst);
+                    trailer.ver_end.store(even, Ordering::Release);
+                    header.ver_begin.store(even, Ordering::Release);
+                    let mut own = self.slot_owners[slot_idx].lock();
+                    if own.occupied && own.key == key {
+                        own.occupied = false;
+                    }
+                }
                 return true;
             }
         }
@@ -845,22 +1139,104 @@ pub struct RemoteSlabReader {
     _region: OwnedMemRegion,
     view: RemoteSlabReaderView,
     pub node_id: u32,
+    pub arena_id: u64,
 }
 
 unsafe impl Send for RemoteSlabReader {}
 unsafe impl Sync for RemoteSlabReader {}
 
+fn validate_superblock_for_attach(
+    sb: &ArenaSuperblock,
+    region_len: usize,
+    expected_node_id: u32,
+    expected_arena_id: u64,
+) -> io::Result<()> {
+    let bad = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_string());
+    if sb.magic != ARENA_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("bad arena magic {:#x}", sb.magic),
+        ));
+    }
+    if sb.version != 1 {
+        return Err(bad("unsupported arena version"));
+    }
+    if sb.node_id != expected_node_id {
+        return Err(bad("arena node_id does not match node descriptor"));
+    }
+    if expected_arena_id == 0 || sb.arena_id != expected_arena_id {
+        return Err(bad("arena_id does not match node descriptor"));
+    }
+    if sb.assoc_ways as usize != ASSOC_WAYS {
+        return Err(bad("unexpected associative directory geometry"));
+    }
+    let num_buckets = sb.num_buckets as usize;
+    if num_buckets == 0 || !num_buckets.is_power_of_two() {
+        return Err(bad("arena num_buckets must be a non-zero power of two"));
+    }
+    let num_slots = sb.num_slots as usize;
+    if num_slots == 0 {
+        return Err(bad("arena num_slots must be non-zero"));
+    }
+    let slot_stride = sb.slot_stride as usize;
+    let min_stride = size_of::<SlotHeader>() + size_of::<SlotTrailer>();
+    if slot_stride < min_stride || slot_stride > u32::MAX as usize {
+        return Err(bad("arena slot_stride out of range"));
+    }
+    let max_payload_len = sb.max_payload_len as usize;
+    if max_payload_len > slot_stride - min_stride {
+        return Err(bad("arena max_payload_len exceeds slot capacity"));
+    }
+    if sb.subchunk_size == 0 {
+        return Err(bad("arena subchunk_size must be non-zero"));
+    }
+    let dir_offset = sb.dir_offset as usize;
+    let data_offset = sb.data_offset as usize;
+    let total_len = sb.total_len as usize;
+    if dir_offset < 4096 || !dir_offset.is_multiple_of(4096) {
+        return Err(bad("arena dir_offset invalid"));
+    }
+    if data_offset < 4096 || !data_offset.is_multiple_of(4096) || data_offset < dir_offset {
+        return Err(bad("arena data_offset invalid"));
+    }
+    let dir_bytes = num_buckets
+        .checked_mul(size_of::<DirBucket>())
+        .ok_or_else(|| bad("arena directory size overflow"))?;
+    let dir_end = dir_offset
+        .checked_add(dir_bytes)
+        .ok_or_else(|| bad("arena directory bounds overflow"))?;
+    if dir_end > data_offset {
+        return Err(bad("arena directory overlaps data region"));
+    }
+    let data_bytes = num_slots
+        .checked_mul(slot_stride)
+        .ok_or_else(|| bad("arena data size overflow"))?;
+    let data_end = data_offset
+        .checked_add(data_bytes)
+        .ok_or_else(|| bad("arena data bounds overflow"))?;
+    if total_len == 0 || total_len > region_len || data_end > total_len {
+        return Err(bad("arena data region exceeds mapped bounds"));
+    }
+    Ok(())
+}
+
 impl RemoteSlabReader {
     /// Attach to a remote server node's shared-memory RDMA Memory Region (read-only!).
-    pub fn attach_shm(shm_name: &str, total_len: usize) -> io::Result<Self> {
-        let region = OwnedMemRegion::attach_shm(shm_name, total_len, false)?;
-        let sb = unsafe { &*(region.as_ptr() as *const ArenaSuperblock) };
-        if sb.magic != ARENA_MAGIC {
+    pub fn attach_shm(
+        shm_name: &str,
+        total_len: usize,
+        expected_node_id: u32,
+        expected_arena_id: u64,
+    ) -> io::Result<Self> {
+        if total_len == 0 {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("bad arena magic {:#x}", sb.magic),
+                io::ErrorKind::InvalidInput,
+                "arena length must be non-zero",
             ));
         }
+        let region = OwnedMemRegion::attach_shm(shm_name, total_len, false)?;
+        let sb = unsafe { &*(region.as_ptr() as *const ArenaSuperblock) };
+        validate_superblock_for_attach(sb, region.len(), expected_node_id, expected_arena_id)?;
         let view = RemoteSlabReaderView {
             base: region.as_ptr(),
             total_len: region.len(),
@@ -872,10 +1248,12 @@ impl RemoteSlabReader {
             data_offset: sb.data_offset as usize,
         };
         let node_id = sb.node_id;
+        let arena_id = sb.arena_id;
         Ok(Self {
             _region: region,
             view,
             node_id,
+            arena_id,
         })
     }
 
@@ -887,21 +1265,6 @@ impl RemoteSlabReader {
         out_buf: &mut Vec<u8>,
     ) -> SlabReadOutcome {
         self.view.read_key_1hop(key, slot_hint, out_buf)
-    }
-
-    #[inline]
-    pub fn lookup_dir_slot(&self, key: BlockKey) -> Option<(u32, u64, u32)> {
-        self.view.lookup_dir_slot(key)
-    }
-
-    #[inline]
-    pub fn read_slot_into_slice(
-        &self,
-        key: BlockKey,
-        slot_idx: usize,
-        out_slice: &mut [u8],
-    ) -> SlabReadOutcome {
-        self.view.try_read_slot_into_slice(key, slot_idx, out_slice, true)
     }
 }
 
@@ -930,69 +1293,95 @@ impl RemoteSlabReaderView {
         slot_hint: Option<u32>,
         out_buf: &mut Vec<u8>,
     ) -> SlabReadOutcome {
-        // Optimistic 1-shot direct read
         let direct_slot = slot_hint
             .map(|s| s as usize)
             .filter(|&s| s < self.num_slots)
             .unwrap_or_else(|| key.primary_slot(self.num_slots));
 
-        match self.try_read_slot(key, direct_slot, out_buf, true) {
-            hit @ SlabReadOutcome::HitPrimaryDirect { .. } => return hit,
-            SlabReadOutcome::RetryRace => {
-                // Brief optimistic retry once on concurrent writer race
-                if let hit @ SlabReadOutcome::HitPrimaryDirect { .. } =
-                    self.try_read_slot(key, direct_slot, out_buf, true)
-                {
-                    return hit;
+        let mut raced = false;
+        for _ in 0..READ_RETRY_ATTEMPTS {
+            match self.try_read_slot(key, direct_slot, out_buf, true) {
+                hit @ (SlabReadOutcome::HitPrimaryDirect { .. }
+                | SlabReadOutcome::HitAssociativeDir { .. }) => return hit,
+                SlabReadOutcome::RetryRace => {
+                    raced = true;
+                    std::thread::yield_now();
                 }
+                SlabReadOutcome::Miss => break,
             }
-            _ => {}
         }
 
         // Associative directory lookup (512B 1-sided RDMA read, zero server CPU)
-        if let Some((slot_idx, _gen, _len)) = self.lookup_dir_slot(key) {
+        let (dir_hit, dir_raced) = self.lookup_dir_slot_inner(key);
+        raced |= dir_raced;
+        if let Some((slot_idx, _gen, _len)) = dir_hit {
             let sidx = slot_idx as usize;
-            if sidx != direct_slot && sidx < self.num_slots {
-                for _ in 0..3 {
+            if sidx < self.num_slots {
+                for _ in 0..READ_RETRY_ATTEMPTS {
                     match self.try_read_slot(key, sidx, out_buf, false) {
-                        hit @ SlabReadOutcome::HitAssociativeDir { .. } => return hit,
-                        SlabReadOutcome::RetryRace => continue,
-                        _ => break,
+                        hit @ (SlabReadOutcome::HitPrimaryDirect { .. }
+                        | SlabReadOutcome::HitAssociativeDir { .. }) => return hit,
+                        SlabReadOutcome::RetryRace => {
+                            raced = true;
+                            std::thread::yield_now();
+                        }
+                        SlabReadOutcome::Miss => break,
                     }
                 }
             }
         }
-        SlabReadOutcome::Miss
+        if raced {
+            SlabReadOutcome::RetryRace
+        } else {
+            SlabReadOutcome::Miss
+        }
     }
 
     fn lookup_dir_slot(&self, key: BlockKey) -> Option<(u32, u64, u32)> {
+        self.lookup_dir_slot_inner(key).0
+    }
+
+    fn lookup_dir_slot_inner(&self, key: BlockKey) -> (Option<(u32, u64, u32)>, bool) {
         let bidx = key.bucket_index(self.num_buckets);
         let boff = self.dir_offset + bidx * size_of::<DirBucket>();
         if boff + size_of::<DirBucket>() > self.total_len {
-            return None;
+            return (None, false);
         }
         let bucket = unsafe { &*(self.base.add(boff) as *const DirBucket) };
+        let mut raced = false;
 
         for w in 0..ASSOC_WAYS {
             let e = &bucket.ways[w];
-            let vb = e.ver_begin.load(Ordering::Acquire);
-            if vb == 0 || (vb & 1) != 0 {
-                continue;
-            }
-            let flags = unsafe { ptr::read_volatile(&e.flags) };
-            let klo = unsafe { ptr::read_volatile(&e.key_lo) };
-            let khi = unsafe { ptr::read_volatile(&e.key_hi) };
-            let sidx = unsafe { ptr::read_volatile(&e.slot_idx) };
-            let sgen = unsafe { ptr::read_volatile(&e.slot_gen) };
-            let plen = unsafe { ptr::read_volatile(&e.payload_len) };
-            fence(Ordering::Acquire);
-            let ve = e.ver_end.load(Ordering::Acquire);
-
-            if vb == ve && (flags & DIR_FLAG_VALID) != 0 && klo == key.lo && khi == key.hi {
-                return Some((sidx, sgen, plen));
+            for attempt in 0..SEQLOCK_SPIN_LIMIT {
+                let vb = e.ver_begin.load(Ordering::Acquire);
+                if vb == 0 {
+                    break;
+                }
+                if (vb & 1) != 0 {
+                    raced = true;
+                    SlabArena::backoff_spin(attempt);
+                    continue;
+                }
+                let flags = unsafe { ptr::read_volatile(&e.flags) };
+                let klo = unsafe { ptr::read_volatile(&e.key_lo) };
+                let khi = unsafe { ptr::read_volatile(&e.key_hi) };
+                let sidx = unsafe { ptr::read_volatile(&e.slot_idx) };
+                let sgen = unsafe { ptr::read_volatile(&e.slot_gen) };
+                let plen = unsafe { ptr::read_volatile(&e.payload_len) };
+                fence(Ordering::Acquire);
+                let ve = e.ver_end.load(Ordering::Acquire);
+                if vb != ve {
+                    raced = true;
+                    SlabArena::backoff_spin(attempt);
+                    continue;
+                }
+                if (flags & DIR_FLAG_VALID) != 0 && klo == key.lo && khi == key.hi {
+                    return (Some((sidx, sgen, plen)), raced);
+                }
+                break;
             }
         }
-        None
+        (None, raced)
     }
 
     #[inline]
@@ -1013,161 +1402,108 @@ impl RemoteSlabReaderView {
             &*(slot_ptr.add(self.slot_stride - size_of::<SlotTrailer>()) as *const SlotTrailer)
         };
 
-        // Quick header check BEFORE copying payload (saves 100% bandwidth on miss!)
-        let ver_b = header.ver_begin.load(Ordering::Acquire);
-        if ver_b == 0 {
-            return SlabReadOutcome::Miss;
-        }
-        if (ver_b & 1) != 0 {
-            return SlabReadOutcome::RetryRace;
-        }
-        let magic = unsafe { ptr::read_volatile(&header.magic) };
-        if magic != SLOT_MAGIC {
-            return SlabReadOutcome::Miss;
-        }
-        let klo = unsafe { ptr::read_volatile(&header.key_lo) };
-        let khi = unsafe { ptr::read_volatile(&header.key_hi) };
-        if klo != key.lo || khi != key.hi {
-            return SlabReadOutcome::Miss;
-        }
-        let plen = unsafe { ptr::read_volatile(&header.payload_len) } as usize;
-        if plen > self.max_payload_len {
-            return SlabReadOutcome::RetryRace;
-        }
-        let exp_crc = unsafe { ptr::read_volatile(&header.payload_crc32c) };
-        let exp_salted = unsafe { ptr::read_volatile(&header.salted_crc32c) };
-        let hlc_ts = unsafe { ptr::read_volatile(&header.hlc_ts) };
-
-        // Resize destination buffer (reuses capacity across calls — zero malloc!)
-        if out_buf.len() < plen {
-            out_buf.resize(plen, 0);
-        } else {
-            out_buf.truncate(plen);
-        }
-
-        // Single-pass AVX-512 fused copy + hardware CRC32C directly from remote RDMA/SHM MR
-        let payload_ptr = unsafe { slot_ptr.add(size_of::<SlotHeader>()) };
-        let computed_crc = unsafe { memcpy_crc32c_raw(out_buf.as_mut_ptr(), payload_ptr, plen, false) };
-
-        // Verify bookend trailer seqlock + key + salted CRC bridge!
-        fence(Ordering::Acquire);
-        let ver_e = trailer.ver_end.load(Ordering::Acquire);
-        let ver_b2 = header.ver_begin.load(Ordering::Acquire);
-        let tklo = unsafe { ptr::read_volatile(&trailer.key_lo) };
-        let tkhi = unsafe { ptr::read_volatile(&trailer.key_hi) };
-
-        if ver_b != ver_e || ver_b != ver_b2 || tklo != key.lo || tkhi != key.hi {
-            return SlabReadOutcome::RetryRace;
-        }
-        if computed_crc != exp_crc {
-            return SlabReadOutcome::RetryRace;
-        }
-        let computed_salted = SaltedSlotCrc::compute(key, ver_b, computed_crc, plen);
-        if computed_salted != exp_salted {
-            return SlabReadOutcome::RetryRace;
-        }
-
-        if is_primary {
-            SlabReadOutcome::HitPrimaryDirect {
-                slot_idx: slot_idx as u32,
-                slot_gen: ver_b,
-                len: plen,
-                crc32c: computed_crc,
-                hlc_ts,
+        for attempt in 0..SEQLOCK_SPIN_LIMIT {
+            let ver_b = header.ver_begin.load(Ordering::Acquire);
+            if ver_b == 0 {
+                return SlabReadOutcome::Miss;
             }
-        } else {
-            SlabReadOutcome::HitAssociativeDir {
-                slot_idx: slot_idx as u32,
-                slot_gen: ver_b,
-                len: plen,
-                crc32c: computed_crc,
-                hlc_ts,
+            if (ver_b & 1) != 0 {
+                SlabArena::backoff_spin(attempt);
+                continue;
             }
-        }
-    }
-
-    #[inline]
-    fn try_read_slot_into_slice(
-        &self,
-        key: BlockKey,
-        slot_idx: usize,
-        out_slice: &mut [u8],
-        is_primary: bool,
-    ) -> SlabReadOutcome {
-        let soff = self.data_offset + slot_idx * self.slot_stride;
-        if soff + self.slot_stride > self.total_len {
-            return SlabReadOutcome::Miss;
-        }
-        let slot_ptr = unsafe { self.base.add(soff) };
-        let header = unsafe { &*(slot_ptr as *const SlotHeader) };
-        let trailer = unsafe {
-            &*(slot_ptr.add(self.slot_stride - size_of::<SlotTrailer>()) as *const SlotTrailer)
-        };
-
-        let ver_b = header.ver_begin.load(Ordering::Acquire);
-        if ver_b == 0 {
-            return SlabReadOutcome::Miss;
-        }
-        if (ver_b & 1) != 0 {
-            return SlabReadOutcome::RetryRace;
-        }
-        if unsafe { ptr::read_volatile(&header.magic) } != SLOT_MAGIC {
-            return SlabReadOutcome::Miss;
-        }
-        if unsafe { ptr::read_volatile(&header.key_lo) } != key.lo
-            || unsafe { ptr::read_volatile(&header.key_hi) } != key.hi
-        {
-            return SlabReadOutcome::Miss;
-        }
-        let plen = unsafe { ptr::read_volatile(&header.payload_len) } as usize;
-        if plen > self.max_payload_len || plen > out_slice.len() {
-            return SlabReadOutcome::RetryRace;
-        }
-        let exp_crc = unsafe { ptr::read_volatile(&header.payload_crc32c) };
-        let exp_salted = unsafe { ptr::read_volatile(&header.salted_crc32c) };
-        let hlc_ts = unsafe { ptr::read_volatile(&header.hlc_ts) };
-
-        let payload_ptr = unsafe { slot_ptr.add(size_of::<SlotHeader>()) };
-        let computed_crc =
-            unsafe { memcpy_crc32c_raw(out_slice.as_mut_ptr(), payload_ptr, plen, false) };
-
-        fence(Ordering::Acquire);
-        let ver_e = trailer.ver_end.load(Ordering::Acquire);
-        let ver_b2 = header.ver_begin.load(Ordering::Acquire);
-        if ver_b != ver_e || ver_b != ver_b2 || computed_crc != exp_crc {
-            return SlabReadOutcome::RetryRace;
-        }
-        if SaltedSlotCrc::compute(key, ver_b, computed_crc, plen) != exp_salted {
-            return SlabReadOutcome::RetryRace;
-        }
-
-        if is_primary {
-            SlabReadOutcome::HitPrimaryDirect {
-                slot_idx: slot_idx as u32,
-                slot_gen: ver_b,
-                len: plen,
-                crc32c: computed_crc,
-                hlc_ts,
+            let magic = unsafe { ptr::read_volatile(&header.magic) };
+            if magic != SLOT_MAGIC {
+                return SlabReadOutcome::Miss;
             }
-        } else {
-            SlabReadOutcome::HitAssociativeDir {
-                slot_idx: slot_idx as u32,
-                slot_gen: ver_b,
-                len: plen,
-                crc32c: computed_crc,
-                hlc_ts,
+            let klo = unsafe { ptr::read_volatile(&header.key_lo) };
+            let khi = unsafe { ptr::read_volatile(&header.key_hi) };
+            if klo != key.lo || khi != key.hi {
+                return SlabReadOutcome::Miss;
             }
+            let plen = unsafe { ptr::read_volatile(&header.payload_len) } as usize;
+            if plen > self.max_payload_len {
+                SlabArena::backoff_spin(attempt);
+                continue;
+            }
+            let exp_crc = unsafe { ptr::read_volatile(&header.payload_crc32c) };
+            let exp_salted = unsafe { ptr::read_volatile(&header.salted_crc32c) };
+            let hlc_ts = unsafe { ptr::read_volatile(&header.hlc_ts) };
+
+            fence(Ordering::Acquire);
+            let ver_e = trailer.ver_end.load(Ordering::Acquire);
+            let tklo = unsafe { ptr::read_volatile(&trailer.key_lo) };
+            let tkhi = unsafe { ptr::read_volatile(&trailer.key_hi) };
+            if ver_b != ver_e || tklo != key.lo || tkhi != key.hi {
+                SlabArena::backoff_spin(attempt);
+                continue;
+            }
+
+            // Resize destination buffer (reuses capacity across calls — zero malloc!)
+            if out_buf.len() < plen {
+                out_buf.resize(plen, 0);
+            } else {
+                out_buf.truncate(plen);
+            }
+
+            // Single-pass AVX-512 fused copy + hardware CRC32C directly from remote RDMA/SHM MR
+            let payload_ptr = unsafe { slot_ptr.add(size_of::<SlotHeader>()) };
+            let computed_crc =
+                unsafe { memcpy_crc32c_raw(out_buf.as_mut_ptr(), payload_ptr, plen, false) };
+
+            // Verify bookend trailer seqlock + key + salted CRC bridge!
+            fence(Ordering::Acquire);
+            let ver_e2 = trailer.ver_end.load(Ordering::Acquire);
+            let ver_b2 = header.ver_begin.load(Ordering::Acquire);
+            if ver_b != ver_e2 || ver_b != ver_b2 {
+                SlabArena::backoff_spin(attempt);
+                continue;
+            }
+            if computed_crc != exp_crc {
+                SlabArena::backoff_spin(attempt);
+                continue;
+            }
+            let computed_salted = SaltedSlotCrc::compute(key, ver_b, computed_crc, plen);
+            if computed_salted != exp_salted {
+                SlabArena::backoff_spin(attempt);
+                continue;
+            }
+
+            return if is_primary {
+                SlabReadOutcome::HitPrimaryDirect {
+                    slot_idx: slot_idx as u32,
+                    slot_gen: ver_b,
+                    len: plen,
+                    crc32c: computed_crc,
+                    hlc_ts,
+                }
+            } else {
+                SlabReadOutcome::HitAssociativeDir {
+                    slot_idx: slot_idx as u32,
+                    slot_gen: ver_b,
+                    len: plen,
+                    crc32c: computed_crc,
+                    hlc_ts,
+                }
+            };
         }
+        SlabReadOutcome::RetryRace
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Barrier};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    static TEST_SHM_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_shm_name(tag: &str) -> String {
+        let n = TEST_SHM_SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("/dkv_slab_test_{}_{}_{}", std::process::id(), tag, n)
+    }
 
     fn test_config(num_slots: usize) -> SlabConfig {
         SlabConfig {
@@ -1200,8 +1536,7 @@ mod tests {
     fn is_hit(outcome: SlabReadOutcome) -> bool {
         matches!(
             outcome,
-            SlabReadOutcome::HitPrimaryDirect { .. }
-                | SlabReadOutcome::HitAssociativeDir { .. }
+            SlabReadOutcome::HitPrimaryDirect { .. } | SlabReadOutcome::HitAssociativeDir { .. }
         )
     }
 
@@ -1215,7 +1550,13 @@ mod tests {
 
         // Fill every slot with keys that do NOT live in bucket 0 (stripe 0).
         let old_keys: Vec<BlockKey> = (0..num_slots)
-            .map(|i| key_in_bucket(1 + (i % (num_buckets - 1)), num_buckets, &format!("old-{i}")))
+            .map(|i| {
+                key_in_bucket(
+                    1 + (i % (num_buckets - 1)),
+                    num_buckets,
+                    &format!("old-{i}"),
+                )
+            })
             .collect();
         for (i, k) in old_keys.iter().enumerate() {
             arena
@@ -1238,7 +1579,10 @@ mod tests {
         // The failed put must not invalidate any entry or alter payloads.
         let mut buf = Vec::new();
         for (i, k) in old_keys.iter().enumerate() {
-            assert!(arena.lookup_hint(*k).is_some(), "entry vanished under busy error");
+            assert!(
+                arena.lookup_hint(*k).is_some(),
+                "entry vanished under busy error"
+            );
             assert!(is_hit(arena.get_into(*k, &mut buf)));
             assert_eq!(buf, payload(i, 256));
         }
@@ -1268,7 +1612,9 @@ mod tests {
         let arena = SlabArena::create(test_config(8)).expect("create arena");
         let key = BlockKey::from_bytes(7, b"update-crc");
         let v1 = payload(1, 256);
-        arena.put(key, &v1, Some(crc32c_hw(&v1)), 1, false).expect("initial put");
+        arena
+            .put(key, &v1, Some(crc32c_hw(&v1)), 1, false)
+            .expect("initial put");
 
         let v2 = payload(2, 256);
         let wrong_crc = crc32c_hw(&v2) ^ 0xFFFF_FFFF;
@@ -1279,7 +1625,10 @@ mod tests {
 
         let mut buf = Vec::new();
         let outcome = arena.get_into(key, &mut buf);
-        assert!(is_hit(outcome), "old value must survive failed UPDATE: {outcome:?}");
+        assert!(
+            is_hit(outcome),
+            "old value must survive failed UPDATE: {outcome:?}"
+        );
         assert_eq!(buf, v1);
         assert!(arena.lookup_hint(key).is_some());
     }
@@ -1315,7 +1664,10 @@ mod tests {
         let mut buf = Vec::new();
         for (i, k) in keys.iter().enumerate() {
             let outcome = arena.get_into(*k, &mut buf);
-            assert!(is_hit(outcome), "victim key {i} lost after rejected put: {outcome:?}");
+            assert!(
+                is_hit(outcome),
+                "victim key {i} lost after rejected put: {outcome:?}"
+            );
             assert_eq!(buf, payload(i, 256));
         }
     }
@@ -1343,20 +1695,14 @@ mod tests {
         const ROUNDS: usize = 50;
         for round in 0..ROUNDS {
             let num_slots = 16;
-            let arena = Arc::new(
-                SlabArena::create(test_config(num_slots)).expect("create arena"),
-            );
+            let arena = Arc::new(SlabArena::create(test_config(num_slots)).expect("create arena"));
             let nb = arena.num_buckets();
 
             // Fill both stripes 0 and 1 (buckets 0/1, 8 ways each).
             let mut payloads: Vec<(BlockKey, Vec<u8>)> = Vec::new();
             for stripe_bucket in 0..2usize {
                 for i in 0..8usize {
-                    let k = key_in_bucket(
-                        stripe_bucket,
-                        nb,
-                        &format!("fb-{stripe_bucket}-{i}"),
-                    );
+                    let k = key_in_bucket(stripe_bucket, nb, &format!("fb-{stripe_bucket}-{i}"));
                     let data = payload(stripe_bucket * 8 + i, 256);
                     arena
                         .put(k, &data, None, (stripe_bucket * 8 + i + 1) as u64, false)
@@ -1461,5 +1807,331 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn p2_12_invalid_config_geometry_is_rejected() {
+        let mut cfgs = Vec::new();
+        let mut c = test_config(8);
+        c.num_slots = 0;
+        cfgs.push(c);
+        let mut c = test_config(8);
+        c.subchunk_size = 0;
+        cfgs.push(c);
+        let mut c = test_config(8);
+        c.max_payload_len = usize::MAX;
+        cfgs.push(c);
+        let mut c = test_config(8);
+        c.max_payload_len = u32::MAX as usize;
+        cfgs.push(c);
+        let mut c = test_config(8);
+        c.num_slots = usize::MAX;
+        cfgs.push(c);
+        for cfg in cfgs {
+            let err = SlabArena::create(cfg)
+                .err()
+                .expect("invalid geometry must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn p1_6_arena_id_rejects_stale_or_mismatched_mapping() {
+        let name = unique_shm_name("arenaid");
+        let mut cfg = test_config(8);
+        cfg.node_id = 7;
+        cfg.shm_name = Some(name.clone());
+
+        let arena = SlabArena::create(cfg.clone()).expect("create arena");
+        let id1 = arena.arena_id();
+        assert_ne!(id1, 0);
+        let total = arena.total_len();
+        let reader = RemoteSlabReader::attach_shm(&name, total, 7, id1).expect("attach");
+        assert_eq!(reader.node_id, 7);
+        assert_eq!(reader.arena_id, id1);
+
+        let err = RemoteSlabReader::attach_shm(&name, total, 8, id1)
+            .err()
+            .expect("node mismatch must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let err = RemoteSlabReader::attach_shm(&name, total, 7, id1 ^ 1)
+            .err()
+            .expect("arena_id mismatch must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let err = RemoteSlabReader::attach_shm(&name, total, 7, 0)
+            .err()
+            .expect("zero arena_id must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        drop(reader);
+        drop(arena);
+
+        // Simulated fast restart reusing the same shm_name gets a fresh arena_id.
+        let arena2 = SlabArena::create(cfg).expect("recreate arena");
+        let id2 = arena2.arena_id();
+        assert_ne!(id1, id2);
+        let err = RemoteSlabReader::attach_shm(&name, arena2.total_len(), 7, id1)
+            .err()
+            .expect("stale arena_id must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let ok = RemoteSlabReader::attach_shm(&name, arena2.total_len(), 7, id2)
+            .expect("fresh arena_id attaches");
+        assert_eq!(ok.arena_id, id2);
+    }
+
+    #[test]
+    fn p2_5_attach_rejects_bad_superblock_geometry() {
+        let name = unique_shm_name("geom");
+        let mut cfg = test_config(8);
+        cfg.node_id = 9;
+        cfg.max_payload_len = 4096;
+        cfg.shm_name = Some(name.clone());
+        let arena = SlabArena::create(cfg).expect("create arena");
+        let id = arena.arena_id();
+        let total = arena.total_len();
+
+        let sb_ptr = arena.base_mut_ptr() as *mut ArenaSuperblock;
+        let original = unsafe {
+            (
+                (*sb_ptr).magic,
+                (*sb_ptr).version,
+                (*sb_ptr).assoc_ways,
+                (*sb_ptr).num_buckets,
+                (*sb_ptr).num_slots,
+                (*sb_ptr).slot_stride,
+                (*sb_ptr).max_payload_len,
+                (*sb_ptr).subchunk_size,
+                (*sb_ptr).dir_offset,
+                (*sb_ptr).data_offset,
+                (*sb_ptr).total_len,
+            )
+        };
+        let restore = |sb: &mut ArenaSuperblock| {
+            sb.magic = original.0;
+            sb.version = original.1;
+            sb.assoc_ways = original.2;
+            sb.num_buckets = original.3;
+            sb.num_slots = original.4;
+            sb.slot_stride = original.5;
+            sb.max_payload_len = original.6;
+            sb.subchunk_size = original.7;
+            sb.dir_offset = original.8;
+            sb.data_offset = original.9;
+            sb.total_len = original.10;
+        };
+
+        let mutations: Vec<fn(&mut ArenaSuperblock)> = vec![
+            |sb| sb.magic = 0,
+            |sb| sb.version = 99,
+            |sb| sb.assoc_ways = 4,
+            |sb| sb.num_buckets = 3,
+            |sb| sb.num_slots = 0,
+            |sb| sb.slot_stride = 64,
+            |sb| sb.max_payload_len = sb.slot_stride,
+            |sb| sb.subchunk_size = 0,
+            |sb| sb.dir_offset = 0,
+            |sb| sb.data_offset = sb.total_len,
+            |sb| sb.num_slots = u32::MAX,
+            |sb| sb.total_len = sb.total_len.saturating_add(4096),
+        ];
+        for mutate in mutations {
+            unsafe { restore(&mut *sb_ptr) };
+            unsafe { mutate(&mut *sb_ptr) };
+            let err = RemoteSlabReader::attach_shm(&name, total, 9, id)
+                .err()
+                .expect("corrupt geometry must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+        unsafe { restore(&mut *sb_ptr) };
+        RemoteSlabReader::attach_shm(&name, total, 9, id).expect("restored geometry attaches");
+    }
+
+    #[test]
+    fn p1_9_slab_hlc_lww_and_delete_guard() {
+        let arena = SlabArena::create(test_config(8)).expect("create arena");
+        let key = BlockKey::from_bytes(17, b"hlc-lww");
+        let v1 = payload(1, 512);
+        let v2 = payload(2, 512);
+        let low = 5u64;
+        let high = (1u64 << 32) + 5;
+        let newer = high + 10;
+        let mid = high + 5;
+
+        let r = arena.put(key, &v1, None, high, false).expect("first put");
+        assert!(r.applied);
+        let stale = arena
+            .put(key, &v2, None, low, false)
+            .expect("stale put is ignored with Ok");
+        assert!(!stale.applied);
+        let mut buf = Vec::new();
+        let outcome = arena.get_into(key, &mut buf);
+        assert!(matches!(
+            outcome,
+            SlabReadOutcome::HitPrimaryDirect { hlc_ts, .. }
+                | SlabReadOutcome::HitAssociativeDir { hlc_ts, .. }
+                if hlc_ts == high
+        ));
+        assert_eq!(buf, v1);
+
+        assert!(
+            !arena.delete(key, low),
+            "older delete must not wipe newer value"
+        );
+        assert!(is_hit(arena.get_into(key, &mut buf)));
+        assert_eq!(buf, v1);
+
+        let r = arena.put(key, &v2, None, newer, false).expect("newer put");
+        assert!(r.applied);
+        assert!(
+            !arena.delete(key, mid),
+            "delete older than existing value must be ignored"
+        );
+        assert!(is_hit(arena.get_into(key, &mut buf)));
+        assert_eq!(buf, v2);
+
+        assert!(arena.delete(key, newer + 1), "newer delete removes key");
+        assert!(!is_hit(arena.get_into(key, &mut buf)));
+    }
+
+    #[test]
+    fn p1_5_retry_race_is_distinct_from_miss_and_survives_overwrites() {
+        // Deterministic RetryRace: odd slot seqlock must not collapse to Miss.
+        let arena = SlabArena::create(test_config(4)).expect("create arena");
+        let key = BlockKey::from_bytes(19, b"retry-race");
+        let val = payload(3, 1024);
+        let pr = arena.put(key, &val, None, 1, false).expect("put");
+        let slot_ptr = arena.slot_base_ptr(pr.slot_idx as usize);
+        let header = unsafe { &mut *(slot_ptr as *mut SlotHeader) };
+        let prev = header.ver_begin.load(Ordering::Relaxed);
+        header.ver_begin.store(prev | 1, Ordering::SeqCst);
+        let mut buf = Vec::new();
+        let raced = arena.get_into(key, &mut buf);
+        assert!(
+            matches!(raced, SlabReadOutcome::RetryRace),
+            "odd seqlock must surface RetryRace, got {raced:?}"
+        );
+        // Now even/unchanged seqlock reads normally again.
+        header.ver_begin.store(prev, Ordering::SeqCst);
+        assert!(is_hit(arena.get_into(key, &mut buf)));
+        assert_eq!(buf, val);
+
+        // Concurrent overwrites of a live key must never collapse into false misses.
+        let arena = Arc::new(SlabArena::create(test_config(8)).expect("create arena"));
+        let hot = BlockKey::from_bytes(21, b"hot-overwrite");
+        let a = vec![0xAAu8; 2048];
+        let b = vec![0xBBu8; 2048];
+        arena.put(hot, &a, None, 1, false).expect("seed put");
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_arena = arena.clone();
+        let writer_stop = stop.clone();
+        let a_w = a.clone();
+        let b_w = b.clone();
+        let writer = thread::spawn(move || {
+            for i in 0..600u64 {
+                let data = if i % 2 == 0 { &b_w } else { &a_w };
+                writer_arena
+                    .put(hot, data, None, i + 2, false)
+                    .expect("overwrite put");
+            }
+            writer_stop.store(true, Ordering::Release);
+        });
+        let mut hits = 0usize;
+        let mut retries = 0usize;
+        let mut misses = 0usize;
+        let mut local = Vec::new();
+        while !stop.load(Ordering::Acquire) || hits < 64 {
+            match arena.get_into(hot, &mut local) {
+                SlabReadOutcome::HitPrimaryDirect { .. }
+                | SlabReadOutcome::HitAssociativeDir { .. } => {
+                    assert!(local == a || local == b, "torn payload observed");
+                    hits += 1;
+                }
+                SlabReadOutcome::RetryRace => retries += 1,
+                SlabReadOutcome::Miss => misses += 1,
+            }
+            if stop.load(Ordering::Acquire) && hits >= 64 {
+                break;
+            }
+        }
+        writer.join().expect("writer");
+        assert_eq!(misses, 0, "live key must never report false Miss");
+        assert!(hits > 0, "readers must make progress");
+        let _ = retries;
+    }
+
+    #[test]
+    fn p0_4_concurrent_update_and_eviction_never_yields_torn_snapshots() {
+        const ROUNDS: usize = 12;
+        const OPS: usize = 120;
+        const LEN: usize = 12_288;
+        let mut total_evicted = 0usize;
+        for round in 0..ROUNDS {
+            let mut cfg = test_config(8);
+            cfg.max_payload_len = 16_384;
+            let arena = Arc::new(SlabArena::create(cfg).expect("create arena"));
+            let hot = BlockKey::from_bytes(123, format!("stress-hot-{round}").as_bytes());
+            let hot_seed = |v: usize| vec![((v % 7) + 1) as u8; LEN];
+            let hot_data = hot_seed(0);
+            arena.put(hot, &hot_data, None, 1, true).expect("seed hot");
+            let barrier = Arc::new(Barrier::new(3));
+
+            let wa = arena.clone();
+            let wb = barrier.clone();
+            let writer = thread::spawn(move || {
+                let mut out = Vec::new();
+                wb.wait();
+                for i in 0..OPS {
+                    let data = vec![((i % 7) + 1) as u8; LEN];
+                    let pr = wa
+                        .put(hot, &data, None, i as u64 + 2, true)
+                        .expect("hot update");
+                    out.extend(pr.evicted);
+                }
+                out
+            });
+            let ea = arena.clone();
+            let eb = barrier.clone();
+            let evictor = thread::spawn(move || {
+                let mut out = Vec::new();
+                eb.wait();
+                for j in 0..OPS {
+                    let key =
+                        BlockKey::from_bytes(456, format!("stress-filler-{round}-{j}").as_bytes());
+                    let data = vec![((j % 7) + 20) as u8; LEN];
+                    let pr = ea
+                        .put(key, &data, None, 1_000_000 + j as u64, true)
+                        .expect("filler put");
+                    out.extend(pr.evicted);
+                }
+                out
+            });
+            barrier.wait();
+            let mut evicted = writer.join().expect("writer join");
+            evicted.extend(evictor.join().expect("evictor join"));
+            assert!(
+                !evicted.is_empty(),
+                "round {round}: stress must exercise eviction snapshots"
+            );
+            assert!(
+                evicted.iter().any(|e| e.key == hot),
+                "round {round}: hot key must be evicted during concurrent updates"
+            );
+            for ev in &evicted {
+                assert_eq!(ev.payload.len(), LEN);
+                let first = ev.payload[0];
+                assert!(
+                    ev.payload.iter().all(|&b| b == first),
+                    "round {round}: torn mixed payload captured for {:?}",
+                    ev.key
+                );
+                let computed = crc32c_hw(&ev.payload);
+                assert_eq!(
+                    computed, ev.payload_crc32c,
+                    "round {round}: snapshot CRC must match copied buffer"
+                );
+            }
+            total_evicted += evicted.len();
+        }
+        assert!(total_evicted > 0);
     }
 }

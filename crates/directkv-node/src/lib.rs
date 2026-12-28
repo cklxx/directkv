@@ -106,11 +106,7 @@ impl DirectKvNode {
 
         // Auto-probe real InfiniBand/RoCE HCA and register DDR slab arena as RDMA MR if available
         let ib_mr = unsafe {
-            IbMrRegistration::try_register(
-                0,
-                storage.slab.base_mut_ptr(),
-                storage.slab.total_len(),
-            )
+            IbMrRegistration::try_register(0, storage.slab.base_mut_ptr(), storage.slab.total_len())
         };
         let rkey = ib_mr.as_ref().map(|m| m.rkey).unwrap_or(storage.slab.rkey);
 
@@ -118,6 +114,7 @@ impl DirectKvNode {
 
         let descriptor = NodeDescriptor {
             node_id: cfg.node_id,
+            arena_id: storage.slab.arena_id(),
             incarnation: 1,
             status: NodeStatus::Alive,
             control_addr: cfg.control_addr,

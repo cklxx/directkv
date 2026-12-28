@@ -17,17 +17,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use directkv_client::{
-    set_thread_numa_hint, ClientConfig, DirectKvClient, TransportMode,
-};
+use directkv_client::{set_thread_numa_hint, ClientConfig, DirectKvClient, TransportMode};
 use directkv_core::BlockKey;
 use directkv_node::{DirectKvNode, NodeConfig};
-use directkv_storage::{
-    NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeStripedTier, NvmeTier,
-};
-use directkv_sys::{
-    crc32c_hw, memcpy_crc32c_raw, numa_node_count, pin_thread_cpu, OwnedMemRegion,
-};
+use directkv_storage::{NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeStripedTier, NvmeTier};
+use directkv_sys::{crc32c_hw, memcpy_crc32c_raw, numa_node_count, pin_thread_cpu, OwnedMemRegion};
 
 struct ChildCluster {
     children: Vec<Child>,
@@ -92,8 +86,10 @@ fn bench_raw_ddr5_ceiling() -> (f64, f64) {
     println!("--- [0/4] Hardware Physics Baseline: Cold DDR5 Bandwidth Ceiling (8 GiB >> 195 MiB L3) ---");
     let block_size = 262_144usize;
     let bytes_per_socket = 4usize * 1024 * 1024 * 1024; // 4 GiB per socket = 8 GiB total!
-    let r0 = Arc::new(OwnedMemRegion::alloc_ddr(bytes_per_socket, Some(0), false).expect("alloc n0"));
-    let r1 = Arc::new(OwnedMemRegion::alloc_ddr(bytes_per_socket, Some(1), false).expect("alloc n1"));
+    let r0 =
+        Arc::new(OwnedMemRegion::alloc_ddr(bytes_per_socket, Some(0), false).expect("alloc n0"));
+    let r1 =
+        Arc::new(OwnedMemRegion::alloc_ddr(bytes_per_socket, Some(1), false).expect("alloc n1"));
     let blocks_per_socket = bytes_per_socket / block_size; // 16,384 blocks per socket
 
     // 1) Pure Cold-DDR5 hardware CRC32C scan (read-only from DDR5, 96 physical cores)
@@ -169,7 +165,11 @@ fn bench_cold_ddr_8node_multiprocess(raw_copy_gbps: f64, _raw_crc_gbps: f64) {
     println!("--- [1/4] 8-Node Multi-Process Cold-DDR Aggregate Throughput (8 GiB Active KV Cache >> 195 MiB L3) ---");
     let cur_exe = std::env::current_exe().unwrap();
     let node_bin = cur_exe.parent().unwrap().join("directkv-node");
-    assert!(node_bin.exists(), "directkv-node binary missing at {:?}", node_bin);
+    assert!(
+        node_bin.exists(),
+        "directkv-node binary missing at {:?}",
+        node_bin
+    );
 
     let pid = std::process::id();
     let num_nodes = 8usize;
@@ -229,7 +229,10 @@ fn bench_cold_ddr_8node_multiprocess(raw_copy_gbps: f64, _raw_crc_gbps: f64) {
             }
             c.shutdown();
         }
-        assert!(t_conv.elapsed() < Duration::from_secs(15), "8 OS nodes failed to converge");
+        assert!(
+            t_conv.elapsed() < Duration::from_secs(15),
+            "8 OS nodes failed to converge"
+        );
         thread::sleep(Duration::from_millis(100));
     };
     println!(
@@ -281,7 +284,9 @@ fn bench_cold_ddr_8node_multiprocess(raw_copy_gbps: f64, _raw_crc_gbps: f64) {
     );
 
     // 1A) Single-Client Cold-DDR 1-Hop One-Sided SHM-RDMA Read Scaling (vs CFS Turbo 50 GB/s single-client!)
-    println!("\n  [1A] Single-Client Cold-DDR (6 GiB >> 195 MiB L3) 1-Hop SHM-RDMA Read + Full CRC32C:");
+    println!(
+        "\n  [1A] Single-Client Cold-DDR (6 GiB >> 195 MiB L3) 1-Hop SHM-RDMA Read + Full CRC32C:"
+    );
     for &threads in &[1usize, 8, 16, 32, 64, 96, 128] {
         let ops_per_t = if threads <= 8 {
             2500usize
@@ -406,7 +411,9 @@ fn bench_cold_ddr_8node_multiprocess(raw_copy_gbps: f64, _raw_crc_gbps: f64) {
     }
 
     // 1C) Networked 1-Hop TCP Data Plane Aggregate across the 8 OS Server Processes
-    println!("\n  [1C] 8-Node Multi-Process Networked TCP Loopback Aggregate (Cold 6 GiB, Full CRC32C):");
+    println!(
+        "\n  [1C] 8-Node Multi-Process Networked TCP Loopback Aggregate (Cold 6 GiB, Full CRC32C):"
+    );
     let mut tcp_cfg = ccfg.clone();
     tcp_cfg.transport_mode = TransportMode::TcpOnly;
     let tcp_client = Arc::new(DirectKvClient::connect(tcp_cfg).expect("tcp client"));
@@ -581,7 +588,11 @@ fn bench_dual_nvme_8shard_2gib() {
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| {
             let p = PathBuf::from("/data00");
-            if p.is_dir() { p } else { std::env::temp_dir() }
+            if p.is_dir() {
+                p
+            } else {
+                std::env::temp_dir()
+            }
         });
     let dir1 = std::env::var("DIRECTKV_NVME_DIR1")
         .ok()
@@ -590,7 +601,11 @@ fn bench_dual_nvme_8shard_2gib() {
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| {
             let p = PathBuf::from("/data01");
-            if p.is_dir() { p } else { std::env::temp_dir() }
+            if p.is_dir() {
+                p
+            } else {
+                std::env::temp_dir()
+            }
         });
     let mut paths = Vec::with_capacity(total_shards);
     for i in 0..shards_per_disk {
@@ -688,7 +703,9 @@ fn bench_dual_nvme_8shard_2gib() {
         total_bytes / dt_r / 1e9,
         total_bytes / dt_r / 1e9 / 2.0
     );
-    println!("\n--- [4/4] Cluster Linear Scale Projection (Zero-Master, 0 Server CPU Data Path) ---");
+    println!(
+        "\n--- [4/4] Cluster Linear Scale Projection (Zero-Master, 0 Server CPU Data Path) ---"
+    );
     println!("  Measured single-node 2x NVMe read floor:      {:.2} GB/s (scales linearly with NVMe count per node)", total_bytes / dt_r / 1e9);
     println!("  Measured 16-NVMe storage node (like 3FS):     ~{:.0} GB/s NVMe + >300 GB/s DDR L1 per node (NIC-bound on 2x400GbE = 100 GB/s)", (total_bytes / dt_r / 1e9) * 8.0);
 }
@@ -705,7 +722,11 @@ fn bench_single_node_striped() {
     // DIRECTKV_NVME_DIRS=a,b takes precedence; otherwise DIR0/DIR1 with the same
     // /data00 + /data01 defaults as the other benches; portable temp fallback.
     let mut dirs: Vec<PathBuf> = match std::env::var("DIRECTKV_NVME_DIRS") {
-        Ok(v) if !v.is_empty() => v.split(',').filter(|s| !s.is_empty()).map(PathBuf::from).collect(),
+        Ok(v) if !v.is_empty() => v
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect(),
         _ => {
             let d0 = std::env::var("DIRECTKV_NVME_DIR0")
                 .ok()
@@ -758,7 +779,10 @@ fn bench_single_node_striped() {
     println!(
         "  Striping over {} dir(s): {} | placement counts: {:?}",
         disks,
-        dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(" + "),
+        dirs.iter()
+            .map(|d| d.display().to_string())
+            .collect::<Vec<_>>()
+            .join(" + "),
         counts
     );
 
@@ -786,7 +810,9 @@ fn bench_single_node_striped() {
     assert_eq!(written, num_keys);
 
     let t_r = Instant::now();
-    let (verified, _xor) = striped.read_batch_verify(&keys).expect("striped read verify");
+    let (verified, _xor) = striped
+        .read_batch_verify(&keys)
+        .expect("striped read verify");
     let dt_r = t_r.elapsed().as_secs_f64();
     assert_eq!(verified, num_keys);
 

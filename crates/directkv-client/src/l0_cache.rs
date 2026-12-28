@@ -1,7 +1,6 @@
 //! Sharded L0 Client-Side DRAM Cache for ultra-hot LLM system-prompt KV blocks.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use directkv_core::BlockKey;
@@ -50,8 +49,6 @@ impl Shard {
 
 pub struct L0ClientCache {
     shards: Vec<RwLock<Shard>>,
-    pub hits: AtomicU64,
-    pub misses: AtomicU64,
 }
 
 impl L0ClientCache {
@@ -61,11 +58,7 @@ impl L0ClientCache {
         for _ in 0..NUM_SHARDS {
             shards.push(RwLock::new(Shard::new(per_shard)));
         }
-        Self {
-            shards,
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-        }
+        Self { shards }
     }
 
     #[inline]
@@ -78,10 +71,8 @@ impl L0ClientCache {
         if let Some((buf, crc)) = g.map.get(&key) {
             out.clear();
             out.extend_from_slice(buf);
-            self.hits.fetch_add(1, Ordering::Relaxed);
             Some(*crc)
         } else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
             None
         }
     }
@@ -90,12 +81,5 @@ impl L0ClientCache {
         self.shards[Self::shard_idx(key)]
             .write()
             .insert(key, data, crc);
-    }
-
-    pub fn invalidate(&self, key: BlockKey) {
-        let mut g = self.shards[Self::shard_idx(key)].write();
-        if let Some((old, _)) = g.map.remove(&key) {
-            g.bytes = g.bytes.saturating_sub(old.len());
-        }
     }
 }
