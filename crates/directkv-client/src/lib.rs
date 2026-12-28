@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use directkv_core::protocol::MAX_DP_PAYLOAD;
 use directkv_core::{
     BlockKey, ConsistentHashRing, ControlMsg, CrcBridgeManifest, DataStatus, NodeStatus,
     PrefixHasher, SlabReadOutcome,
@@ -204,6 +205,9 @@ pub struct DirectKvClient {
     req_id_gen: AtomicU64,
     shutdown: Arc<AtomicBool>,
     refresh_thread: Mutex<Option<JoinHandle<()>>>,
+    /// Serializes topology refreshes (manual + background) so concurrent
+    /// snapshots cannot regress the ring/snapshot state out of order.
+    refresh_lock: Arc<Mutex<()>>,
     pub metrics: ClientMetrics,
 }
 
@@ -242,12 +246,14 @@ impl DirectKvClient {
         refresh_topology_once(&config.seeds, &ring, &rdma, &topo_epoch, &snapshot)?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
+        let refresh_lock = Arc::new(Mutex::new(()));
         let seeds_bg = config.seeds.clone();
         let ring_bg = ring.clone();
         let rdma_bg = rdma.clone();
         let epoch_bg = topo_epoch.clone();
         let snap_bg = snapshot.clone();
         let stop_bg = shutdown.clone();
+        let refresh_lock_bg = refresh_lock.clone();
         let interval = config.topology_refresh_interval;
 
         let refresh_thread = thread::Builder::new()
@@ -255,6 +261,10 @@ impl DirectKvClient {
             .spawn(move || {
                 while !stop_bg.load(Ordering::Relaxed) {
                     thread::sleep(interval);
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let _guard = refresh_lock_bg.lock();
                     if stop_bg.load(Ordering::Relaxed) {
                         break;
                     }
@@ -281,11 +291,13 @@ impl DirectKvClient {
             req_id_gen: AtomicU64::new(1),
             shutdown,
             refresh_thread: Mutex::new(Some(refresh_thread)),
+            refresh_lock,
             metrics: ClientMetrics::default(),
         })
     }
 
     pub fn refresh_topology(&self) -> io::Result<usize> {
+        let _guard = self.refresh_lock.lock();
         refresh_topology_once(
             &self.config.seeds,
             &self.ring,
@@ -375,6 +387,16 @@ impl DirectKvClient {
     }
 
     pub fn put_with_crc(&self, key: BlockKey, payload: &[u8], payload_crc: u32) -> io::Result<u32> {
+        if payload.len() > MAX_DP_PAYLOAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "PUT payload {} exceeds max data-plane frame {}",
+                    payload.len(),
+                    MAX_DP_PAYLOAD
+                ),
+            ));
+        }
         let ring = self.ring.read().clone();
         let replicas = ring.preference_list(key, self.config.replication_factor);
         if replicas.is_empty() {
@@ -385,7 +407,18 @@ impl DirectKvClient {
         }
 
         let hlc_ts = self.next_hlc_ts();
-        let required_w = self.config.write_quorum.min(replicas.len).max(1);
+        // Never silently downgrade W to the number of currently alive replicas:
+        // if the cluster cannot satisfy the configured write quorum, fail closed.
+        let required_w = self.config.write_quorum.max(1);
+        if replicas.len < required_w {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!(
+                    "insufficient alive replicas for write quorum: alive={} < W={}",
+                    replicas.len, required_w
+                ),
+            ));
+        }
         let mut acks = 0usize;
         let mut last_err = None;
 

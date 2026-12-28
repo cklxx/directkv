@@ -13,6 +13,11 @@
 
 namespace {
 
+// Linux kernel hard limit for io_uring SQ/CQ entries.
+constexpr uint32_t kMaxUringEntries = 1u << 15; // 32768 (IORING_MAX_ENTRIES)
+// Bound enter retry loops so EINTR/zero-progress cannot spin forever.
+constexpr int kMaxEnterRetries = 100000;
+
 static inline int sys_io_uring_setup(uint32_t entries, struct io_uring_params* p) {
     return static_cast<int>(syscall(__NR_io_uring_setup, entries, p));
 }
@@ -52,6 +57,11 @@ struct DkvUring {
     // Pre-allocated per-SQE iovec slot so IORING_OP_READV/WRITEV is zero-alloc
     struct iovec* iovecs = nullptr;
 
+    // Number of submitted requests whose CQEs have not yet been consumed.
+    // Leftover completions from a partial/min_complete batch are drained before
+    // a new batch is submitted so stale CQEs can never leak across batches.
+    uint32_t pending_cqes = 0;
+
     // Once an enter/submit failure leaves SQ/CQ state ambiguous, the ring is
     // poisoned and never reused so stale CQEs cannot misindex a later batch.
     bool poisoned = false;
@@ -62,6 +72,7 @@ void drain_cq(DkvUring* r) {
     if (!r || !r->cq_head || !r->cq_tail) return;
     uint32_t ctail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
     __atomic_store_n(r->cq_head, ctail, __ATOMIC_RELEASE);
+    r->pending_cqes = 0;
 }
 
 int poison_ring(DkvUring* r, int err) {
@@ -73,15 +84,57 @@ int poison_ring(DkvUring* r, int err) {
 bool valid_cqe(const struct io_uring_cqe* cqe, uint32_t num_reqs) {
     return cqe->user_data < num_reqs;
 }
+
+// Consume remaining completions from a previous batch before reusing the ring.
+int drain_pending_cqes(DkvUring* r) {
+    int retries = 0;
+    while (r->pending_cqes > 0) {
+        uint32_t chead = __atomic_load_n(r->cq_head, __ATOMIC_RELAXED);
+        uint32_t ctail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
+        uint32_t available = ctail - chead;
+        if (available > 0) {
+            if (available > r->pending_cqes) available = r->pending_cqes;
+            chead += available;
+            r->pending_cqes -= available;
+            __atomic_store_n(r->cq_head, chead, __ATOMIC_RELEASE);
+            retries = 0;
+            if (r->pending_cqes == 0) break;
+        }
+        int ret = sys_io_uring_enter(r->ring_fd, 0, r->pending_cqes, IORING_ENTER_GETEVENTS);
+        if (ret < 0) {
+            if (errno == EINTR) {
+                if (++retries >= kMaxEnterRetries) return poison_ring(r, -EIO);
+                continue;
+            }
+            return poison_ring(r, -errno);
+        }
+        if (ret == 0) {
+            if (++retries >= kMaxEnterRetries) return poison_ring(r, -EIO);
+        } else {
+            retries = 0;
+        }
+    }
+    return 0;
+}
 } // namespace
 
 extern "C" {
 
 DkvUring* dkv_uring_create(uint32_t entries) {
+    if (entries > kMaxUringEntries) {
+        errno = EINVAL;
+        return nullptr;
+    }
     if (entries < 4) entries = 4;
-    // Round up to power of 2
+    // Round up to power of 2 (bounded input, checked shift).
     uint32_t p2 = 1;
-    while (p2 < entries) p2 <<= 1;
+    while (p2 < entries) {
+        if (p2 > (UINT32_MAX >> 1)) {
+            errno = EINVAL;
+            return nullptr;
+        }
+        p2 <<= 1;
+    }
 
     struct io_uring_params params;
     std::memset(&params, 0, sizeof(params));
@@ -169,12 +222,12 @@ void dkv_uring_destroy(DkvUring* r) {
 }
 
 int dkv_open_direct_file(const char* path, uint64_t prealloc_bytes, int* out_is_direct) {
-    int flags = O_RDWR | O_CREAT | O_DIRECT;
+    int flags = O_RDWR | O_CREAT | O_DIRECT | O_CLOEXEC;
     int fd = open(path, flags, 0644);
     int is_direct = 1;
     if (fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
         // Fallback if filesystem (e.g., tmpfs) rejects O_DIRECT
-        fd = open(path, O_RDWR | O_CREAT, 0644);
+        fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
         is_direct = 0;
     }
     if (fd < 0) {
@@ -209,14 +262,29 @@ int dkv_uring_submit_and_wait(
     if (!r) return -EINVAL;
     if (r->poisoned) return -EIO;
     if (num_reqs > r->sq_entries) return -E2BIG;
-    if (num_reqs > 0 && !reqs) return -EINVAL;
+    if (num_reqs > max_cqes) return -EINVAL;
+    if (min_complete > num_reqs) return -EINVAL;
     if (max_cqes < min_complete) return -EINVAL;
+    if (num_reqs > 0 && !reqs) return -EINVAL;
+    if (max_cqes > 0 && !out_cqes) return -EINVAL;
     for (uint32_t i = 0; i < num_reqs; ++i) {
         if (reqs[i].user_data >= num_reqs) return -EINVAL;
     }
 
+    // Drain stale completions from a partial previous batch before submitting.
+    if (r->pending_cqes > 0) {
+        int rc = drain_pending_cqes(r);
+        if (rc < 0) return rc;
+    }
+    if (num_reqs == 0) return 0;
+
     const uint32_t smask = *r->sq_mask;
+    uint32_t sq_head = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
     uint32_t tail = __atomic_load_n(r->sq_tail, __ATOMIC_RELAXED);
+    uint32_t used = tail - sq_head;
+    if (used > r->sq_entries || num_reqs > r->sq_entries - used) {
+        return -EBUSY;
+    }
 
     for (uint32_t i = 0; i < num_reqs; ++i) {
         uint32_t idx = tail & smask;
@@ -238,17 +306,28 @@ int dkv_uring_submit_and_wait(
     }
 
     __atomic_store_n(r->sq_tail, tail, __ATOMIC_RELEASE);
+    r->pending_cqes += num_reqs;
 
     uint32_t flags = (min_complete > 0) ? IORING_ENTER_GETEVENTS : 0;
-    int submitted = 0;
-    while (true) {
-        int ret = sys_io_uring_enter(r->ring_fd, num_reqs - static_cast<uint32_t>(submitted), min_complete, flags);
+    uint32_t submitted = 0;
+    int retries = 0;
+    while (submitted < num_reqs) {
+        uint32_t remaining = num_reqs - submitted;
+        int ret = sys_io_uring_enter(r->ring_fd, remaining, min_complete, flags);
         if (ret < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                if (++retries >= kMaxEnterRetries) return poison_ring(r, -EIO);
+                continue;
+            }
             return poison_ring(r, -errno);
         }
-        submitted += ret;
-        if (static_cast<uint32_t>(submitted) >= num_reqs || num_reqs == 0) break;
+        if (ret == 0) {
+            if (++retries >= kMaxEnterRetries) return poison_ring(r, -EIO);
+            continue;
+        }
+        retries = 0;
+        uint32_t got = static_cast<uint32_t>(ret);
+        submitted += (got > remaining) ? remaining : got;
     }
 
     // Reap available CQEs
@@ -268,16 +347,22 @@ int dkv_uring_submit_and_wait(
         out_cqes[reaped].flags     = cqe->flags;
         ++chead;
         ++reaped;
+        if (r->pending_cqes > 0) --r->pending_cqes;
     }
 
     // If min_complete > reaped (e.g., partial wake), wait for remainder
+    int wait_retries = 0;
     while (reaped < min_complete && reaped < max_cqes) {
         __atomic_store_n(r->cq_head, chead, __ATOMIC_RELEASE);
         int ret = sys_io_uring_enter(r->ring_fd, 0, min_complete - reaped, IORING_ENTER_GETEVENTS);
         if (ret < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                if (++wait_retries >= kMaxEnterRetries) return poison_ring(r, -EIO);
+                continue;
+            }
             return poison_ring(r, -errno);
         }
+        bool progressed = false;
         ctail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
         while (chead != ctail && reaped < max_cqes) {
             const struct io_uring_cqe* cqe = &r->cqes[chead & cmask];
@@ -290,7 +375,15 @@ int dkv_uring_submit_and_wait(
             out_cqes[reaped].flags     = cqe->flags;
             ++chead;
             ++reaped;
+            if (r->pending_cqes > 0) --r->pending_cqes;
+            progressed = true;
         }
+        if (progressed) {
+            wait_retries = 0;
+        } else if (++wait_retries >= kMaxEnterRetries) {
+            return poison_ring(r, -EIO);
+        }
+        (void)ret;
     }
 
     __atomic_store_n(r->cq_head, chead, __ATOMIC_RELEASE);

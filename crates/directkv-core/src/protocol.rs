@@ -13,6 +13,15 @@ pub const MAX_DP_PAYLOAD: usize = 64 * 1024 * 1024;
 pub const DATA_MAGIC: u32 = 0x444B_5644; // "DKVD"
 pub const CTRL_MAGIC: u32 = 0x444B_5643; // "DKVC"
 
+/// Minimum wire size of an encoded `NodeDescriptor` (IPv4 addresses, empty shm_name):
+/// node_id(4) + arena_id(8) + incarnation(8) + status(1) + control_addr(7) +
+/// data_addr(7) + numa_node(4) + rkey(4) + arena_len(8) + num_slots(4) +
+/// slot_stride(4) + shm_len(2) = 61 bytes.
+pub const MIN_DESCRIPTOR_LEN: usize = 61;
+
+/// Hard cap on the number of descriptors carried in a single control message.
+pub const MAX_CONTROL_MEMBERS: usize = 512;
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeStatus {
@@ -51,6 +60,26 @@ pub struct NodeDescriptor {
 }
 
 impl NodeDescriptor {
+    /// Exact encoded wire length of this descriptor.
+    pub fn encoded_len(&self) -> usize {
+        let addr_len = |a: SocketAddr| match a {
+            SocketAddr::V4(_) => 7,
+            SocketAddr::V6(_) => 19,
+        };
+        4 + 8
+            + 8
+            + 1
+            + addr_len(self.control_addr)
+            + addr_len(self.data_addr)
+            + 4
+            + 4
+            + 8
+            + 4
+            + 4
+            + 2
+            + self.shm_name.len()
+    }
+
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.node_id.to_le_bytes());
         out.extend_from_slice(&self.arena_id.to_le_bytes());
@@ -227,6 +256,7 @@ impl ControlMsg {
                 let seq = read_u64(buf, &mut pos)?;
                 let epoch = read_u64(buf, &mut pos)?;
                 let n = read_u16(buf, &mut pos)? as usize;
+                check_member_count(buf, pos, n)?;
                 let mut members = Vec::with_capacity(n);
                 for _ in 0..n {
                     members.push(NodeDescriptor::decode(buf, &mut pos)?);
@@ -256,6 +286,7 @@ impl ControlMsg {
                 let seq = read_u64(buf, &mut pos)?;
                 let epoch = read_u64(buf, &mut pos)?;
                 let n = read_u16(buf, &mut pos)? as usize;
+                check_member_count(buf, pos, n)?;
                 let mut members = Vec::with_capacity(n);
                 for _ in 0..n {
                     members.push(NodeDescriptor::decode(buf, &mut pos)?);
@@ -417,6 +448,19 @@ impl DataFrameHeader {
     }
 }
 
+/// Reject member counts that cannot possibly fit in the remaining buffer (or exceed
+/// the hard per-packet cap) before allocating a `Vec` for them.
+fn check_member_count(buf: &[u8], pos: usize, n: usize) -> io::Result<()> {
+    let remaining = buf.len().saturating_sub(pos);
+    if n > MAX_CONTROL_MEMBERS || n > remaining / MIN_DESCRIPTOR_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "control message member count exceeds packet bounds",
+        ));
+    }
+    Ok(())
+}
+
 fn encode_addr(addr: SocketAddr, out: &mut Vec<u8>) {
     match addr {
         SocketAddr::V4(v4) => {
@@ -529,7 +573,11 @@ pub fn write_vectored_all<W: Write + ?Sized>(
             slices[count] = IoSlice::new(&payload[p_off..]);
             count += 1;
         }
-        let n = stream.write_vectored(&slices[..count])?;
+        let n = match stream.write_vectored(&slices[..count]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if n == 0 {
             return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero"));
         }
@@ -606,5 +654,83 @@ mod tests {
             }
             _ => panic!("wrong control message"),
         }
+    }
+
+    #[test]
+    fn descriptor_encoded_len_matches_wire_encoding() {
+        for addr in ["127.0.0.1:17001", "[::1]:17001"] {
+            let desc = NodeDescriptor {
+                node_id: 7,
+                arena_id: 9,
+                incarnation: 2,
+                status: NodeStatus::Alive,
+                control_addr: addr.parse().unwrap(),
+                data_addr: addr.parse().unwrap(),
+                numa_node: 0,
+                rkey: 1,
+                arena_len: 4096,
+                num_slots: 4,
+                slot_stride: 1024,
+                shm_name: "/dkv_len_check".into(),
+            };
+            let mut encoded = Vec::new();
+            desc.encode(&mut encoded);
+            assert_eq!(desc.encoded_len(), encoded.len());
+            assert!(encoded.len() >= MIN_DESCRIPTOR_LEN);
+        }
+    }
+
+    #[test]
+    fn decode_rejects_forged_huge_member_count_without_allocating() {
+        // SnapshotResp header claiming u16::MAX members with an empty body.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&CTRL_MAGIC.to_le_bytes());
+        buf.push(5); // SnapshotResp
+        buf.extend_from_slice(&1u64.to_le_bytes()); // seq
+        buf.extend_from_slice(&1u64.to_le_bytes()); // epoch
+        buf.extend_from_slice(&u16::MAX.to_le_bytes()); // forged count
+        let err = ControlMsg::decode(&buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Truncated body with a plausible small count is rejected too.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&CTRL_MAGIC.to_le_bytes());
+        buf.push(2); // Ack
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&100u16.to_le_bytes());
+        let err = ControlMsg::decode(&buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    struct InterruptOnceWriter {
+        data: Vec<u8>,
+        interrupted: bool,
+    }
+
+    impl Write for InterruptOnceWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"));
+            }
+            self.data.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_vectored_all_retries_interrupted() {
+        let mut w = InterruptOnceWriter {
+            data: Vec::new(),
+            interrupted: false,
+        };
+        write_vectored_all(&mut w, b"header", b"payload").unwrap();
+        assert_eq!(w.data, b"headerpayload");
     }
 }

@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <cstring>
 #include <dlfcn.h>
+#include <mutex>
 
 // Minimal ABI-compatible forward declarations for libibverbs.so.1 (v1.14 / rdma-core)
 // loaded dynamically via dlopen so builds succeed even without libibverbs-dev headers
@@ -59,28 +60,64 @@ struct VerbsApi {
     fn_dealloc_pd       dealloc_pd       = nullptr;
     fn_reg_mr           reg_mr           = nullptr;
     fn_dereg_mr         dereg_mr         = nullptr;
+    bool ready = false;
+    std::once_flag once;
 
     bool init() {
-        if (handle) return true;
-        handle = dlopen("libibverbs.so.1", RTLD_LAZY | RTLD_LOCAL);
-        if (!handle) {
-            handle = dlopen("libibverbs.so", RTLD_LAZY | RTLD_LOCAL);
+        std::call_once(once, [this]() { this->load(); });
+        return ready;
+    }
+
+    void load() {
+        void* h = dlopen("libibverbs.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (!h) {
+            h = dlopen("libibverbs.so", RTLD_LAZY | RTLD_LOCAL);
         }
-        if (!handle) return false;
+        if (!h) return;
 
-        get_device_list  = reinterpret_cast<fn_get_device_list>(dlsym(handle, "ibv_get_device_list"));
-        free_device_list = reinterpret_cast<fn_free_device_list>(dlsym(handle, "ibv_free_device_list"));
-        get_device_name  = reinterpret_cast<fn_get_device_name>(dlsym(handle, "ibv_get_device_name"));
-        get_device_guid  = reinterpret_cast<fn_get_device_guid>(dlsym(handle, "ibv_get_device_guid"));
-        open_device      = reinterpret_cast<fn_open_device>(dlsym(handle, "ibv_open_device"));
-        close_device     = reinterpret_cast<fn_close_device>(dlsym(handle, "ibv_close_device"));
-        alloc_pd         = reinterpret_cast<fn_alloc_pd>(dlsym(handle, "ibv_alloc_pd"));
-        dealloc_pd       = reinterpret_cast<fn_dealloc_pd>(dlsym(handle, "ibv_dealloc_pd"));
-        reg_mr           = reinterpret_cast<fn_reg_mr>(dlsym(handle, "ibv_reg_mr"));
-        dereg_mr         = reinterpret_cast<fn_dereg_mr>(dlsym(handle, "ibv_dereg_mr"));
+        // Resolve every symbol into locals before publishing anything into the
+        // shared struct, so concurrent callers never observe partial function tables.
+        auto l_get_device_list =
+            reinterpret_cast<fn_get_device_list>(dlsym(h, "ibv_get_device_list"));
+        auto l_free_device_list =
+            reinterpret_cast<fn_free_device_list>(dlsym(h, "ibv_free_device_list"));
+        auto l_get_device_name =
+            reinterpret_cast<fn_get_device_name>(dlsym(h, "ibv_get_device_name"));
+        auto l_get_device_guid =
+            reinterpret_cast<fn_get_device_guid>(dlsym(h, "ibv_get_device_guid"));
+        auto l_open_device =
+            reinterpret_cast<fn_open_device>(dlsym(h, "ibv_open_device"));
+        auto l_close_device =
+            reinterpret_cast<fn_close_device>(dlsym(h, "ibv_close_device"));
+        auto l_alloc_pd =
+            reinterpret_cast<fn_alloc_pd>(dlsym(h, "ibv_alloc_pd"));
+        auto l_dealloc_pd =
+            reinterpret_cast<fn_dealloc_pd>(dlsym(h, "ibv_dealloc_pd"));
+        auto l_reg_mr =
+            reinterpret_cast<fn_reg_mr>(dlsym(h, "ibv_reg_mr"));
+        auto l_dereg_mr =
+            reinterpret_cast<fn_dereg_mr>(dlsym(h, "ibv_dereg_mr"));
 
-        return get_device_list && free_device_list && open_device && close_device &&
-               alloc_pd && dealloc_pd && reg_mr && dereg_mr;
+        if (!l_get_device_list || !l_free_device_list || !l_open_device ||
+            !l_close_device || !l_alloc_pd || !l_dealloc_pd || !l_reg_mr ||
+            !l_dereg_mr) {
+            dlclose(h);
+            handle = nullptr;
+            return;
+        }
+
+        get_device_list  = l_get_device_list;
+        free_device_list = l_free_device_list;
+        get_device_name  = l_get_device_name;
+        get_device_guid  = l_get_device_guid;
+        open_device      = l_open_device;
+        close_device     = l_close_device;
+        alloc_pd         = l_alloc_pd;
+        dealloc_pd       = l_dealloc_pd;
+        reg_mr           = l_reg_mr;
+        dereg_mr         = l_dereg_mr;
+        handle = h;
+        ready = true;
     }
 };
 

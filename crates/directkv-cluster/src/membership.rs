@@ -1,6 +1,7 @@
 //! Decentralized SWIM Membership Table + Incarnation CRDT + Consistent Hash Ring.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use directkv_core::{ConsistentHashRing, NodeDescriptor, NodeStatus};
@@ -69,6 +70,16 @@ impl MembershipTable {
             .collect()
     }
 
+    /// Look up a currently known member by its control-plane UDP endpoint.
+    pub fn member_by_control_addr(&self, addr: SocketAddr) -> Option<NodeDescriptor> {
+        let g = self.inner.read();
+        g.ring
+            .nodes
+            .values()
+            .find(|n| n.control_addr == addr)
+            .cloned()
+    }
+
     /// Merge a remote member descriptor using SWIM incarnation CRDT rules:
     /// - Higher incarnation always wins.
     /// - Equal incarnation: Dead > Suspect > Alive.
@@ -76,66 +87,30 @@ impl MembershipTable {
     pub fn merge_member(&self, desc: NodeDescriptor, direct_contact: bool) {
         let mut g = self.inner.write();
         let now = Instant::now();
-
-        let self_id = g.self_id;
-        if desc.node_id == self_id {
-            if desc.status != NodeStatus::Alive {
-                // Refute suspicion immediately!
-                if let Some(me) = g.ring.nodes.get_mut(&self_id) {
-                    me.incarnation = me.incarnation.max(desc.incarnation).wrapping_add(1);
-                    me.status = NodeStatus::Alive;
-                }
-                g.ring.epoch = g.ring.epoch.wrapping_add(1);
-                g.ring.rebuild_vnodes();
-            }
-            return;
+        if merge_one_locked(&mut g, desc, direct_contact, now) {
+            bump_epoch_locked(&mut g);
         }
+    }
 
-        let accept = match g.ring.nodes.get(&desc.node_id) {
-            None => true,
-            Some(cur) => {
-                if desc.incarnation > cur.incarnation {
-                    true
-                } else if desc.incarnation == cur.incarnation {
-                    status_rank(desc.status) > status_rank(cur.status)
-                        || (direct_contact
-                            && desc.status == NodeStatus::Alive
-                            && cur.status == NodeStatus::Alive)
-                } else {
-                    false
-                }
-            }
-        };
-
-        if direct_contact && desc.status == NodeStatus::Alive {
-            g.last_heard.insert(desc.node_id, now);
-            g.suspect_since.remove(&desc.node_id);
+    /// Merge a batch of descriptors (from an `Ack` or `SnapshotResp`) holding the
+    /// table lock once and rebuilding vnodes at most once, avoiding O(members)
+    /// vnode-tree rebuild amplification from a single packet.
+    ///
+    /// `direct_id` is the authenticated sender of the packet; only that member's
+    /// descriptor is treated as a direct contact.
+    pub fn merge_members<I>(&self, members: I, direct_id: Option<u32>)
+    where
+        I: IntoIterator<Item = NodeDescriptor>,
+    {
+        let mut g = self.inner.write();
+        let now = Instant::now();
+        let mut any_changed = false;
+        for m in members {
+            let direct = direct_id.is_some_and(|id| id == m.node_id);
+            any_changed |= merge_one_locked(&mut g, m, direct, now);
         }
-
-        if accept {
-            let changed_status_or_new = g
-                .ring
-                .nodes
-                .get(&desc.node_id)
-                .map(|c| {
-                    c.status != desc.status
-                        || c.incarnation != desc.incarnation
-                        || c.shm_name != desc.shm_name
-                        || c.arena_id != desc.arena_id
-                        || c.data_addr != desc.data_addr
-                })
-                .unwrap_or(true);
-            if desc.status == NodeStatus::Alive {
-                g.last_heard.entry(desc.node_id).or_insert(now);
-                g.suspect_since.remove(&desc.node_id);
-            } else if desc.status == NodeStatus::Suspect {
-                g.suspect_since.entry(desc.node_id).or_insert(now);
-            }
-            if changed_status_or_new {
-                g.ring.nodes.insert(desc.node_id, desc);
-                g.ring.epoch = g.ring.epoch.wrapping_add(1);
-                g.ring.rebuild_vnodes();
-            }
+        if any_changed {
+            bump_epoch_locked(&mut g);
         }
     }
 
@@ -144,14 +119,20 @@ impl MembershipTable {
         if node_id == g.self_id {
             return;
         }
-        g.last_heard.insert(node_id, Instant::now());
-        g.suspect_since.remove(&node_id);
-        if let Some(m) = g.ring.nodes.get_mut(&node_id) {
-            if m.status == NodeStatus::Suspect {
-                m.status = NodeStatus::Alive;
-                g.ring.epoch = g.ring.epoch.wrapping_add(1);
-                g.ring.rebuild_vnodes();
-            }
+        let now = Instant::now();
+        g.last_heard.insert(node_id, now);
+        let is_suspect = g
+            .ring
+            .nodes
+            .get(&node_id)
+            .is_some_and(|m| m.status == NodeStatus::Suspect);
+        if is_suspect {
+            // SWIM rule: Suspect > Alive at equal incarnation. Hearing from a
+            // suspected node refreshes liveness, but only the target itself may
+            // refute with incarnation + 1; never locally resurrect it.
+            g.suspect_since.insert(node_id, now);
+        } else {
+            g.suspect_since.remove(&node_id);
         }
     }
 
@@ -191,10 +172,101 @@ impl MembershipTable {
         }
 
         if changed {
-            g.ring.epoch = g.ring.epoch.wrapping_add(1);
-            g.ring.rebuild_vnodes();
+            bump_epoch_locked(&mut g);
         }
         newly_suspected
+    }
+}
+
+fn bump_epoch_locked(g: &mut TableInner) {
+    g.ring.epoch = g.ring.epoch.wrapping_add(1);
+    g.ring.rebuild_vnodes();
+}
+
+/// Merge one descriptor into the table. Returns `true` when the ring contents
+/// changed and vnodes must be rebuilt by the caller.
+fn merge_one_locked(
+    g: &mut TableInner,
+    desc: NodeDescriptor,
+    direct_contact: bool,
+    now: Instant,
+) -> bool {
+    let self_id = g.self_id;
+    if desc.node_id == self_id {
+        // Reject descriptors that would saturate/wrap incarnation arithmetic.
+        if desc.incarnation == u64::MAX {
+            return false;
+        }
+        let Some(me) = g.ring.nodes.get_mut(&self_id) else {
+            return false;
+        };
+        if desc.status != NodeStatus::Alive {
+            // Refute suspicion only when it is at least as fresh as our state.
+            if desc.incarnation >= me.incarnation {
+                me.incarnation = desc.incarnation.saturating_add(1);
+                me.status = NodeStatus::Alive;
+                return true;
+            }
+            return false;
+        }
+        if desc.incarnation > me.incarnation {
+            // A peer still remembers an older Alive incarnation for us (e.g. we
+            // restarted). Outbid it so peers accept our new descriptor instead
+            // of wedging on the stale high incarnation.
+            me.incarnation = desc.incarnation.saturating_add(1);
+            me.status = NodeStatus::Alive;
+            return true;
+        }
+        return false;
+    }
+
+    let prev = g.ring.nodes.get(&desc.node_id).cloned();
+    let accept = match &prev {
+        None => true,
+        Some(cur) => {
+            if desc.incarnation > cur.incarnation {
+                true
+            } else if desc.incarnation == cur.incarnation {
+                status_rank(desc.status) > status_rank(cur.status)
+                    || (direct_contact
+                        && desc.status == NodeStatus::Alive
+                        && cur.status == NodeStatus::Alive)
+            } else {
+                false
+            }
+        }
+    };
+
+    if direct_contact && desc.status == NodeStatus::Alive {
+        g.last_heard.insert(desc.node_id, now);
+        g.suspect_since.remove(&desc.node_id);
+    }
+
+    if !accept {
+        return false;
+    }
+
+    let higher_incarnation = prev
+        .as_ref()
+        .is_none_or(|cur| desc.incarnation > cur.incarnation);
+    if desc.status == NodeStatus::Alive {
+        if higher_incarnation {
+            // Higher-incarnation Alive is a refutation of prior suspicion/death:
+            // reset the liveness timestamp instead of leaving a stale entry.
+            g.last_heard.insert(desc.node_id, now);
+        } else {
+            g.last_heard.entry(desc.node_id).or_insert(now);
+        }
+        g.suspect_since.remove(&desc.node_id);
+    } else if desc.status == NodeStatus::Suspect {
+        g.suspect_since.entry(desc.node_id).or_insert(now);
+    }
+
+    if prev.as_ref().is_none_or(|cur| cur != &desc) {
+        g.ring.nodes.insert(desc.node_id, desc);
+        true
+    } else {
+        false
     }
 }
 
@@ -204,5 +276,148 @@ fn status_rank(s: NodeStatus) -> u8 {
         NodeStatus::Alive => 1,
         NodeStatus::Suspect => 2,
         NodeStatus::Dead => 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desc(node_id: u32, incarnation: u64, status: NodeStatus) -> NodeDescriptor {
+        NodeDescriptor {
+            node_id,
+            arena_id: node_id as u64,
+            incarnation,
+            status,
+            control_addr: format!("127.0.0.1:{}", 17000 + node_id).parse().unwrap(),
+            data_addr: format!("127.0.0.1:{}", 18000 + node_id).parse().unwrap(),
+            numa_node: -1,
+            rkey: 0,
+            arena_len: 4096,
+            num_slots: 4,
+            slot_stride: 1024,
+            shm_name: String::new(),
+        }
+    }
+
+    fn table() -> MembershipTable {
+        MembershipTable::new(
+            desc(1, 1, NodeStatus::Alive),
+            Duration::from_millis(400),
+            Duration::from_millis(1000),
+        )
+    }
+
+    #[test]
+    fn self_incarnation_ignores_u64_max_suspicion() {
+        let t = table();
+        t.merge_member(desc(1, u64::MAX, NodeStatus::Suspect), false);
+        let me = t.self_descriptor();
+        assert_eq!(me.status, NodeStatus::Alive);
+        assert_eq!(
+            me.incarnation, 1,
+            "u64::MAX suspicion must be ignored, never wrapped/bumped"
+        );
+    }
+
+    #[test]
+    fn self_refutes_only_suspicion_at_or_above_own_incarnation() {
+        let t = table();
+        // Stale suspicion below our incarnation is ignored.
+        t.merge_member(desc(1, 0, NodeStatus::Suspect), false);
+        assert_eq!(t.self_descriptor().incarnation, 1);
+        // Fresh suspicion at our incarnation bumps by one.
+        t.merge_member(desc(1, 1, NodeStatus::Suspect), false);
+        let me = t.self_descriptor();
+        assert_eq!(me.status, NodeStatus::Alive);
+        assert_eq!(me.incarnation, 2);
+    }
+
+    #[test]
+    fn restarted_node_outbids_stale_alive_incarnation() {
+        let t = table();
+        // Restarted node starts at incarnation 1, but peers still remember it at 2.
+        t.merge_member(desc(1, 2, NodeStatus::Alive), false);
+        let me = t.self_descriptor();
+        assert_eq!(me.status, NodeStatus::Alive);
+        assert_eq!(
+            me.incarnation, 3,
+            "restarted node must bump past peers' stale Alive descriptor"
+        );
+        // Equal/lower Alive descriptors never bump us.
+        t.merge_member(desc(1, 3, NodeStatus::Alive), false);
+        assert_eq!(t.self_descriptor().incarnation, 3);
+        t.merge_member(desc(1, 2, NodeStatus::Alive), false);
+        assert_eq!(t.self_descriptor().incarnation, 3);
+    }
+
+    #[test]
+    fn mark_heard_does_not_resurrect_suspect_at_equal_incarnation() {
+        let t = table();
+        t.merge_member(desc(2, 1, NodeStatus::Alive), true);
+        t.merge_member(desc(2, 1, NodeStatus::Suspect), false);
+        assert_eq!(
+            t.ring_snapshot().get_node(2).unwrap().status,
+            NodeStatus::Suspect
+        );
+
+        t.mark_heard(2);
+        let snap = t.ring_snapshot();
+        let peer = snap.get_node(2).unwrap();
+        assert_eq!(peer.status, NodeStatus::Suspect);
+        assert_eq!(peer.incarnation, 1);
+    }
+
+    #[test]
+    fn higher_incarnation_alive_refutation_resets_last_heard_and_clears_suspect() {
+        let t = table();
+        t.merge_member(desc(2, 1, NodeStatus::Suspect), false);
+        {
+            let mut g = t.inner.write();
+            let stale = Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .unwrap_or_else(|| Instant::now() - Duration::from_millis(10));
+            g.last_heard.insert(2, stale);
+            g.suspect_since
+                .insert(2, Instant::now() - Duration::from_millis(500));
+        }
+
+        let before = Instant::now();
+        t.merge_member(desc(2, 2, NodeStatus::Alive), false);
+
+        let snap = t.ring_snapshot();
+        let peer = snap.get_node(2).unwrap();
+        assert_eq!(peer.status, NodeStatus::Alive);
+        assert_eq!(peer.incarnation, 2);
+        let g = t.inner.read();
+        let heard = *g.last_heard.get(&2).unwrap();
+        assert!(
+            heard >= before,
+            "higher-incarnation Alive refutation must reset last_heard"
+        );
+        assert!(
+            !g.suspect_since.contains_key(&2),
+            "suspect_since must be cleared on refutation"
+        );
+    }
+
+    #[test]
+    fn batch_merge_rebuilds_ring_once() {
+        let t = table();
+        let epoch_before = t.epoch();
+        t.merge_members(
+            vec![
+                desc(2, 1, NodeStatus::Alive),
+                desc(3, 1, NodeStatus::Alive),
+                desc(4, 1, NodeStatus::Alive),
+            ],
+            None,
+        );
+        assert_eq!(t.ring_snapshot().alive_count(), 4);
+        assert_eq!(
+            t.epoch(),
+            epoch_before.wrapping_add(1),
+            "batching descriptors must bump/rebuild once, not per member"
+        );
     }
 }

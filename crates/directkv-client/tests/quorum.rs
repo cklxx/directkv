@@ -103,3 +103,29 @@ fn read_quorum_timeout_skips_repair_and_single_read_repairs() {
     strict.shutdown();
     relaxed.shutdown();
 }
+
+#[test]
+fn single_node_put_fails_when_write_quorum_is_two() {
+    let node = start_node(1, Vec::new());
+    let seed = node.control_addr();
+
+    let mut cfg = ClientConfig::new(vec![seed]);
+    cfg.replication_factor = 2;
+    cfg.write_quorum = 2;
+    cfg.read_quorum = 1;
+    cfg.transport_mode = TransportMode::TcpOnly;
+    let client = DirectKvClient::connect(cfg).expect("client connect");
+    assert_eq!(client.alive_nodes(), 1);
+
+    let key = BlockKey::from_bytes(777, b"one-node-quorum");
+    let err = client
+        .put(key, b"payload")
+        .expect_err("put must fail when only 1 replica is alive but W=2");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
+
+    // Nothing may have been committed to the single node.
+    let mut probe = Vec::new();
+    assert!(node.storage.get(key, &mut probe).unwrap().is_none());
+
+    client.shutdown();
+}

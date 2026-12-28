@@ -2,6 +2,7 @@
 //! Completely decoupled from the Data Plane: disseminates node liveness, consistent-hash
 //! membership, and RDMA/SHM Memory Region descriptors (`rkey`, `shm_name`, `arena_len`).
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -9,10 +10,18 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use directkv_core::{ControlMsg, NodeDescriptor};
+use directkv_core::protocol::MAX_CONTROL_MEMBERS;
+use directkv_core::{ControlMsg, NodeDescriptor, NodeStatus};
 use parking_lot::Mutex;
 
 use crate::membership::MembershipTable;
+
+/// Hard preflight cap for a single UDP control datagram (well under the 64 KiB
+/// UDP/IP maximum, leaving headroom for both IPv4 and IPv6 headers).
+pub const MAX_GOSSIP_PACKET_BYTES: usize = 60_000;
+
+/// Upper bound on direct probes sent in a single gossip tick.
+const MAX_PROBE_FANOUT: usize = 128;
 
 #[derive(Debug, Clone)]
 pub struct GossipConfig {
@@ -50,6 +59,7 @@ impl GossipAgent {
         let stop = shutdown.clone();
         let seeds = config.seeds;
         let interval = config.gossip_interval;
+        let suspect_timeout = config.suspect_timeout;
         let seq_gen = Arc::new(AtomicU64::new(1));
 
         let worker = thread::Builder::new()
@@ -58,13 +68,18 @@ impl GossipAgent {
                 let mut rx_buf = vec![0u8; 65_536];
                 let mut last_tick = Instant::now() - interval;
                 let mut rr_idx: usize = 0;
+                // Indirect probes this node is relaying: (target addr, seq) -> (requester addr, sent_at).
+                let mut pending_pings: HashMap<(SocketAddr, u64), (SocketAddr, Instant)> =
+                    HashMap::new();
 
                 while !stop.load(Ordering::Relaxed) {
                     // 1. Drain inbound UDP control packets
                     match sock.recv_from(&mut rx_buf) {
                         Ok((n, src)) => {
-                            if let Ok(msg) = ControlMsg::decode(&rx_buf[..n]) {
-                                handle_control_msg(&sock, &m_arc, src, msg);
+                            if n <= MAX_GOSSIP_PACKET_BYTES {
+                                if let Ok(msg) = ControlMsg::decode(&rx_buf[..n]) {
+                                    handle_control_msg(&sock, &m_arc, src, msg, &mut pending_pings);
+                                }
                             }
                         }
                         Err(e)
@@ -87,30 +102,45 @@ impl GossipAgent {
                         }
                         .encode();
 
-                        // Probe one rotating known peer + bootstrap seeds if still discovering
+                        // Probe a rotating batch sized so that every alive peer is
+                        // directly probed well within half of `suspect_timeout`.
+                        // This prevents linear probe cycles from starving members in
+                        // clusters with >= 12 nodes.
                         let peers = m_arc.alive_peers();
                         if !peers.is_empty() {
-                            let target = &peers[rr_idx % peers.len()];
-                            rr_idx = rr_idx.wrapping_add(1);
-                            let _ = sock.send_to(&ping_bytes, target.control_addr);
+                            let interval_ms = interval.as_millis().max(1);
+                            let budget_ticks =
+                                ((suspect_timeout.as_millis() / 2) / interval_ms).max(1) as usize;
+                            let fanout = peers
+                                .len()
+                                .div_ceil(budget_ticks)
+                                .clamp(1, MAX_PROBE_FANOUT)
+                                .min(peers.len());
+                            for k in 0..fanout {
+                                let target = &peers[(rr_idx + k) % peers.len()];
+                                send_ctrl_bytes(&sock, &ping_bytes, target.control_addr);
+                            }
+                            rr_idx = (rr_idx + fanout) % peers.len();
                         }
                         // Also periodically ping seeds (allows late join & partition heal)
                         if !seeds.is_empty() {
                             let seed = seeds[rr_idx % seeds.len()];
                             if seed != local_addr {
-                                let _ = sock.send_to(&ping_bytes, seed);
-                            }
-                            if peers.is_empty() {
-                                rr_idx = rr_idx.wrapping_add(1);
+                                send_ctrl_bytes(&sock, &ping_bytes, seed);
                             }
                         }
 
                         // Failure detection + SWIM indirect PingReq for newly suspected peers
                         let newly_suspected = m_arc.sweep_timeouts();
-                        if !newly_suspected.is_empty() && !peers.is_empty() {
+                        if !newly_suspected.is_empty() {
                             for susp in newly_suspected {
-                                for helper in
-                                    peers.iter().filter(|p| p.node_id != susp.node_id).take(2)
+                                // Direct-probe the newly suspected node immediately.
+                                send_ctrl_bytes(&sock, &ping_bytes, susp.control_addr);
+                                for helper in m_arc
+                                    .alive_peers()
+                                    .into_iter()
+                                    .filter(|p| p.node_id != susp.node_id)
+                                    .take(2)
                                 {
                                     let pr = ControlMsg::PingReq {
                                         from_id: me.node_id,
@@ -118,10 +148,16 @@ impl GossipAgent {
                                         target_ctrl_addr: susp.control_addr,
                                     }
                                     .encode();
-                                    let _ = sock.send_to(&pr, helper.control_addr);
+                                    send_ctrl_bytes(&sock, &pr, helper.control_addr);
                                 }
                             }
                         }
+
+                        // Expire stale indirect-ping bookkeeping.
+                        let expire = suspect_timeout
+                            .saturating_mul(2)
+                            .max(Duration::from_secs(2));
+                        pending_pings.retain(|_, (_, at)| at.elapsed() < expire);
                     }
                 }
             })?;
@@ -148,11 +184,44 @@ impl Drop for GossipAgent {
     }
 }
 
+/// Send a pre-encoded control message, enforcing the UDP datagram size preflight.
+fn send_ctrl_bytes(sock: &UdpSocket, bytes: &[u8], addr: SocketAddr) {
+    if bytes.len() <= MAX_GOSSIP_PACKET_BYTES {
+        let _ = sock.send_to(bytes, addr);
+    }
+}
+
+/// Build a bounded member list that fits in a single control datagram, keeping
+/// self and Alive members ahead of Suspect/Dead ones when truncation is needed.
+fn bounded_members(membership: &MembershipTable) -> Vec<NodeDescriptor> {
+    let self_id = membership.self_descriptor().node_id;
+    let mut all = membership.all_members();
+    all.sort_by_key(|m| match m.node_id == self_id {
+        true => 0u8,
+        false if m.status == NodeStatus::Alive => 1,
+        false => 2,
+    });
+    // Conservative header overhead: magic(4)+tag(1)+ids+epoch+member count.
+    const HEADER_OVERHEAD: usize = 64;
+    let mut out = Vec::new();
+    let mut size = HEADER_OVERHEAD;
+    for m in all {
+        let add = m.encoded_len();
+        if out.len() >= MAX_CONTROL_MEMBERS || size + add > MAX_GOSSIP_PACKET_BYTES {
+            break;
+        }
+        size += add;
+        out.push(m);
+    }
+    out
+}
+
 fn handle_control_msg(
     sock: &UdpSocket,
     membership: &MembershipTable,
     src: SocketAddr,
     msg: ControlMsg,
+    pending_pings: &mut HashMap<(SocketAddr, u64), (SocketAddr, Instant)>,
 ) {
     match msg {
         ControlMsg::Ping {
@@ -161,6 +230,10 @@ fn handle_control_msg(
             sender_desc,
             ..
         } => {
+            // Reject poisoned/spliced descriptors claiming another sender's identity.
+            if sender_desc.node_id != from_id {
+                return;
+            }
             membership.merge_member(sender_desc, true);
             membership.mark_heard(from_id);
             let me = membership.self_descriptor();
@@ -168,26 +241,45 @@ fn handle_control_msg(
                 from_id: me.node_id,
                 seq,
                 epoch: membership.epoch(),
-                members: membership.all_members(),
+                members: bounded_members(membership),
             }
             .encode();
-            let _ = sock.send_to(&ack, src);
+            send_ctrl_bytes(sock, &ack, src);
         }
         ControlMsg::Ack {
-            from_id, members, ..
+            from_id,
+            seq,
+            members,
+            ..
         } => {
             membership.mark_heard(from_id);
-            for m in members {
-                let direct = m.node_id == from_id;
-                membership.merge_member(m, direct);
+            membership.merge_members(members, Some(from_id));
+            // Relay liveness to the requester if this Ack answers an indirect PingReq.
+            if let Some((requester, _)) = pending_pings.remove(&(src, seq)) {
+                let relay = ControlMsg::Ack {
+                    from_id,
+                    seq,
+                    epoch: membership.epoch(),
+                    members: bounded_members(membership),
+                }
+                .encode();
+                send_ctrl_bytes(sock, &relay, requester);
             }
         }
         ControlMsg::PingReq {
+            from_id: _,
             seq,
             target_ctrl_addr,
-            ..
         } => {
+            // Only ever probe known cluster members; ignore unknown / self / requester
+            // endpoints so PingReq cannot be abused as an arbitrary UDP reflector.
+            let Some(target) = membership.member_by_control_addr(target_ctrl_addr) else {
+                return;
+            };
             let me = membership.self_descriptor();
+            if target.node_id == me.node_id || target_ctrl_addr == src {
+                return;
+            }
             let ping = ControlMsg::Ping {
                 from_id: me.node_id,
                 seq,
@@ -195,21 +287,306 @@ fn handle_control_msg(
                 sender_desc: me,
             }
             .encode();
-            let _ = sock.send_to(&ping, target_ctrl_addr);
+            pending_pings.insert((target_ctrl_addr, seq), (src, Instant::now()));
+            send_ctrl_bytes(sock, &ping, target_ctrl_addr);
         }
         ControlMsg::SnapshotReq { seq } => {
             let resp = ControlMsg::SnapshotResp {
                 seq,
                 epoch: membership.epoch(),
-                members: membership.all_members(),
+                members: bounded_members(membership),
             }
             .encode();
-            let _ = sock.send_to(&resp, src);
+            send_ctrl_bytes(sock, &resp, src);
         }
         ControlMsg::SnapshotResp { members, .. } => {
-            for m in members {
-                membership.merge_member(m, false);
-            }
+            membership.merge_members(members, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desc(node_id: u32, control_addr: SocketAddr) -> NodeDescriptor {
+        NodeDescriptor {
+            node_id,
+            arena_id: node_id as u64,
+            incarnation: 1,
+            status: NodeStatus::Alive,
+            control_addr,
+            data_addr: format!("127.0.0.1:{}", 20000 + node_id).parse().unwrap(),
+            numa_node: -1,
+            rkey: 0,
+            arena_len: 4096,
+            num_slots: 4,
+            slot_stride: 1024,
+            shm_name: String::new(),
+        }
+    }
+
+    fn config(self_desc: NodeDescriptor, seeds: Vec<SocketAddr>) -> GossipConfig {
+        GossipConfig {
+            self_desc,
+            seeds,
+            gossip_interval: Duration::from_millis(40),
+            suspect_timeout: Duration::from_millis(400),
+            dead_timeout: Duration::from_millis(900),
+        }
+    }
+
+    #[test]
+    fn sixteen_node_cluster_stays_alive_past_dead_timeout() {
+        const N: u32 = 16;
+        let bootstrap = desc(1, "127.0.0.1:0".parse().unwrap());
+        let first = GossipAgent::start(config(bootstrap, Vec::new())).expect("start node 1");
+        let seed = first.local_addr;
+        let mut agents = vec![first];
+        for id in 2..=N {
+            let d = desc(id, "127.0.0.1:0".parse().unwrap());
+            agents.push(GossipAgent::start(config(d, vec![seed])).expect("start node"));
+        }
+
+        // Wait until every node sees all 16 members as Alive.
+        let converge_deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let all_converged = agents.iter().all(|a| {
+                let ring = a.membership.ring_snapshot();
+                ring.alive_count() == N as usize && ring.nodes.len() == N as usize
+            });
+            if all_converged {
+                break;
+            }
+            assert!(
+                Instant::now() < converge_deadline,
+                "16-node gossip did not converge in time: alive counts = {:?}",
+                agents
+                    .iter()
+                    .map(|a| a.membership.ring_snapshot().alive_count())
+                    .collect::<Vec<_>>()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Stay alive well past `dead_timeout` (900ms) and `suspect_timeout`.
+        thread::sleep(Duration::from_millis(1500));
+
+        for (i, agent) in agents.iter().enumerate() {
+            let ring = agent.membership.ring_snapshot();
+            let dead = ring
+                .nodes
+                .values()
+                .filter(|m| m.status == NodeStatus::Dead)
+                .count();
+            let suspect = ring
+                .nodes
+                .values()
+                .filter(|m| m.status == NodeStatus::Suspect)
+                .count();
+            assert_eq!(
+                ring.alive_count(),
+                N as usize,
+                "node {} diverged: alive={}, suspect={}, dead={}",
+                i + 1,
+                ring.alive_count(),
+                suspect,
+                dead
+            );
+            assert_eq!(dead, 0, "node {} marked a peer Dead", i + 1);
+            assert_eq!(suspect, 0, "node {} left a peer Suspect", i + 1);
+        }
+
+        for agent in &agents {
+            agent.shutdown();
+        }
+    }
+
+    #[test]
+    fn ping_with_mismatched_sender_id_is_ignored() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let src = sock.local_addr().unwrap();
+        let spoofed = desc(2, src);
+        let msg = ControlMsg::Ping {
+            from_id: 3, // claims a different sender than sender_desc.node_id
+            seq: 1,
+            epoch: 0,
+            sender_desc: spoofed,
+        };
+        let mut pending = HashMap::new();
+        handle_control_msg(&sock, &table, src, msg, &mut pending);
+        assert!(
+            table.ring_snapshot().get_node(2).is_none(),
+            "Ping with mismatched sender identity must be ignored"
+        );
+    }
+
+    #[test]
+    fn pingreq_for_unknown_target_is_ignored() {
+        let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
+        listener
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        let helper = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, helper.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        // Target is NOT a known member.
+        let unknown: SocketAddr = listener.local_addr().unwrap();
+        let msg = ControlMsg::PingReq {
+            from_id: 9,
+            seq: 1,
+            target_ctrl_addr: unknown,
+        };
+        let mut pending = HashMap::new();
+        handle_control_msg(
+            &helper,
+            &table,
+            "127.0.0.1:50000".parse().unwrap(),
+            msg,
+            &mut pending,
+        );
+        let mut buf = [0u8; 1024];
+        let err = listener.recv_from(&mut buf).unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "unknown PingReq target must not be probed"
+        );
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn pingreq_relays_liveness_ack_back_to_requester() {
+        let requester = UdpSocket::bind("127.0.0.1:0").unwrap();
+        requester
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let helper_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        helper_sock
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let target_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        target_sock
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+
+        let helper_table = MembershipTable::new(
+            desc(1, helper_sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let target_desc = desc(2, target_sock.local_addr().unwrap());
+        helper_table.merge_member(target_desc.clone(), false);
+
+        let mut pending = HashMap::new();
+        let pr = ControlMsg::PingReq {
+            from_id: 3,
+            seq: 42,
+            target_ctrl_addr: target_sock.local_addr().unwrap(),
+        };
+        handle_control_msg(
+            &helper_sock,
+            &helper_table,
+            requester.local_addr().unwrap(),
+            pr,
+            &mut pending,
+        );
+
+        // Target receives the helper's Ping and replies with an Ack to the helper.
+        let mut buf = [0u8; 2048];
+        let (n, helper_src) = target_sock.recv_from(&mut buf).unwrap();
+        assert_eq!(helper_src, helper_sock.local_addr().unwrap());
+        let msg = ControlMsg::decode(&buf[..n]).unwrap();
+        match msg {
+            ControlMsg::Ping {
+                from_id,
+                seq,
+                sender_desc,
+                ..
+            } => {
+                assert_eq!(from_id, 1);
+                assert_eq!(seq, 42);
+                let target_table = MembershipTable::new(
+                    target_desc.clone(),
+                    Duration::from_millis(400),
+                    Duration::from_millis(900),
+                );
+                let ack = ControlMsg::Ack {
+                    from_id: 2,
+                    seq,
+                    epoch: target_table.epoch(),
+                    members: vec![target_desc.clone(), sender_desc],
+                };
+                let bytes = ack.encode();
+                target_sock.send_to(&bytes, helper_src).unwrap();
+            }
+            _ => panic!("expected Ping from helper"),
+        }
+
+        // Helper receives the target's Ack from target_sock and relays one to requester.
+        let mut hbuf = [0u8; 2048];
+        let (n, from) = helper_sock.recv_from(&mut hbuf).unwrap();
+        assert_eq!(from, target_sock.local_addr().unwrap());
+        let ack = ControlMsg::decode(&hbuf[..n]).unwrap();
+        handle_control_msg(&helper_sock, &helper_table, from, ack, &mut pending);
+
+        // Requester receives the relayed Ack.
+        let mut rbuf = [0u8; 2048];
+        let (n, from) = requester.recv_from(&mut rbuf).unwrap();
+        assert_eq!(from, helper_sock.local_addr().unwrap());
+        match ControlMsg::decode(&rbuf[..n]).unwrap() {
+            ControlMsg::Ack { from_id, seq, .. } => {
+                assert_eq!(from_id, 2);
+                assert_eq!(seq, 42);
+            }
+            _ => panic!("expected relayed Ack"),
+        }
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn oversized_member_list_is_truncated_and_packet_size_capped() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        // Insert many members with long shm names to stress the 60 KB cap.
+        for id in 2..=600u32 {
+            let mut d = desc(
+                id,
+                format!("127.0.0.1:{}", 17000 + (id % 1000))
+                    .parse()
+                    .unwrap(),
+            );
+            d.shm_name = format!("/very_long_shm_name_for_cap_test_{:0>80}", id);
+            table.merge_member(d, false);
+        }
+        let members = bounded_members(&table);
+        assert!(members.len() <= MAX_CONTROL_MEMBERS);
+        let ack = ControlMsg::Ack {
+            from_id: 1,
+            seq: 1,
+            epoch: table.epoch(),
+            members,
+        };
+        let encoded = ack.encode();
+        assert!(
+            encoded.len() <= MAX_GOSSIP_PACKET_BYTES,
+            "encoded control packet {} exceeds {}",
+            encoded.len(),
+            MAX_GOSSIP_PACKET_BYTES
+        );
     }
 }

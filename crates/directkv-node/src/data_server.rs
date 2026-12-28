@@ -6,10 +6,10 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use directkv_core::protocol::{
     tune_tcp_socket, write_vectored_all, DATA_HEADER_LEN, MAX_DP_PAYLOAD,
@@ -18,11 +18,24 @@ use directkv_core::{BlockKey, DataFrameHeader, DataOp, DataStatus};
 use directkv_storage::StorageEngine;
 use parking_lot::Mutex;
 
+/// Hard cap on concurrently handled data-plane connections.
+const MAX_CONCURRENT_CONNECTIONS: usize = 256;
+
+/// Read payload incrementally in bounded chunks so a forged 64 MiB header
+/// cannot force a multi-megabyte allocation before bytes actually arrive.
+const FRAME_READ_CHUNK: usize = 64 * 1024;
+
+/// Hard overall deadline for a single frame (header + payload). Once the first
+/// header byte arrives, the whole frame must complete within this window.
+pub const FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+
 pub struct DataServer {
     pub local_addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     accept_thread: Mutex<Option<JoinHandle<()>>>,
     pub total_requests: Arc<AtomicU64>,
+    /// High-water mark of the per-connection receive payload buffer capacity.
+    pub peak_rx_payload_bytes: Arc<AtomicUsize>,
 }
 
 impl DataServer {
@@ -37,25 +50,60 @@ impl DataServer {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let total_requests = Arc::new(AtomicU64::new(0));
+        let peak_rx_payload_bytes = Arc::new(AtomicUsize::new(0));
+        let active_connections = Arc::new(AtomicUsize::new(0));
 
         let stop = shutdown.clone();
         let reqs = total_requests.clone();
+        let peak_rx = peak_rx_payload_bytes.clone();
+        let active = active_connections.clone();
 
         let accept_thread = thread::Builder::new()
             .name(format!("dkv-data-accept-{}", node_id))
             .spawn(move || {
+                let mut handles: Vec<JoinHandle<()>> = Vec::new();
                 while !stop.load(Ordering::Relaxed) {
+                    // Reap finished connection threads so tracking stays bounded.
+                    let mut i = 0;
+                    while i < handles.len() {
+                        if handles[i].is_finished() {
+                            let h = handles.swap_remove(i);
+                            let _ = h.join();
+                        } else {
+                            i += 1;
+                        }
+                    }
                     match listener.accept() {
                         Ok((stream, _peer)) => {
                             configure_tcp_socket(&stream);
+                            if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CONNECTIONS {
+                                active.fetch_sub(1, Ordering::AcqRel);
+                                drop(stream);
+                                continue;
+                            }
                             let st = storage.clone();
                             let stop_c = stop.clone();
                             let reqs_c = reqs.clone();
-                            let _ = thread::Builder::new()
+                            let active_c = active.clone();
+                            let peak_c = peak_rx.clone();
+                            let spawned = thread::Builder::new()
                                 .name(format!("dkv-data-conn-{}", node_id))
                                 .spawn(move || {
-                                    handle_connection(stream, st, stop_c, reqs_c);
+                                    struct ActiveGuard(Arc<AtomicUsize>);
+                                    impl Drop for ActiveGuard {
+                                        fn drop(&mut self) {
+                                            self.0.fetch_sub(1, Ordering::AcqRel);
+                                        }
+                                    }
+                                    let _guard = ActiveGuard(active_c);
+                                    handle_connection(stream, st, stop_c, reqs_c, peak_c);
                                 });
+                            match spawned {
+                                Ok(h) => handles.push(h),
+                                Err(_) => {
+                                    active.fetch_sub(1, Ordering::AcqRel);
+                                }
+                            }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(2));
@@ -65,6 +113,10 @@ impl DataServer {
                         }
                     }
                 }
+                // Shutdown: wait for all connection threads to observe the stop flag.
+                for h in handles {
+                    let _ = h.join();
+                }
             })?;
 
         Ok(Self {
@@ -72,6 +124,7 @@ impl DataServer {
             shutdown,
             accept_thread: Mutex::new(Some(accept_thread)),
             total_requests,
+            peak_rx_payload_bytes,
         })
     }
 
@@ -99,6 +152,7 @@ fn handle_connection(
     storage: Arc<StorageEngine>,
     shutdown: Arc<AtomicBool>,
     total_requests: Arc<AtomicU64>,
+    peak_rx_payload_bytes: Arc<AtomicUsize>,
 ) {
     let mut hdr_buf = [0u8; DATA_HEADER_LEN];
     const RETAINED_BYTES: usize = 262_144;
@@ -106,12 +160,12 @@ fn handle_connection(
     let mut tx_payload = Vec::with_capacity(262_144);
 
     while !shutdown.load(Ordering::Relaxed) {
-        // Read fixed 56-byte frame header
-        match read_exact_or_timeout(&mut stream, &mut hdr_buf, &shutdown) {
-            Ok(true) => {}
-            Ok(false) => continue, // read timeout, check shutdown flag
-            Err(_) => break,       // peer closed or error
-        }
+        // Read fixed 56-byte frame header with a deadline once bytes start arriving.
+        let frame_deadline = match read_frame_header(&mut stream, &mut hdr_buf, &shutdown) {
+            Ok(Some(deadline)) => deadline,
+            Ok(None) => continue, // idle timeout, check shutdown flag
+            Err(_) => break,      // peer closed, timed out, or error
+        };
 
         let req = match DataFrameHeader::from_bytes(&hdr_buf) {
             Ok(h) => h,
@@ -135,10 +189,28 @@ fn handle_connection(
             break;
         }
         if plen > 0 {
-            if rx_payload.len() < plen {
-                rx_payload.resize(plen, 0);
+            rx_payload.clear();
+            let mut received = 0usize;
+            let mut failed = false;
+            while received < plen {
+                let chunk = (plen - received).min(FRAME_READ_CHUNK);
+                let start = rx_payload.len();
+                rx_payload.resize(start + chunk, 0);
+                peak_rx_payload_bytes.fetch_max(rx_payload.capacity(), Ordering::Relaxed);
+                if read_exact_deadline(
+                    &mut stream,
+                    &mut rx_payload[start..start + chunk],
+                    &shutdown,
+                    frame_deadline,
+                )
+                .is_err()
+                {
+                    failed = true;
+                    break;
+                }
+                received += chunk;
             }
-            if stream.read_exact(&mut rx_payload[..plen]).is_err() {
+            if failed {
                 break;
             }
         }
@@ -267,31 +339,86 @@ fn handle_connection(
     }
 }
 
-fn read_exact_or_timeout(
+/// Read a fixed frame header. Returns `Ok(None)` when the connection is idle
+/// (no bytes arrived before the socket poll timeout), `Ok(Some(deadline))` when
+/// a complete header arrived (with the shared frame deadline), or an error for
+/// EOF/timeout/shutdown. A partial trickled header is bounded by the deadline.
+fn read_frame_header(
     stream: &mut TcpStream,
     buf: &mut [u8],
     shutdown: &AtomicBool,
-) -> io::Result<bool> {
-    let mut read = 0;
+) -> io::Result<Option<Instant>> {
+    let mut read = 0usize;
+    let mut deadline: Option<Instant> = None;
     while read < buf.len() {
+        if shutdown.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "shutting down"));
+        }
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "frame header deadline exceeded",
+                ));
+            }
+        }
+        match stream.read(&mut buf[read..]) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
+            Ok(n) => {
+                read += n;
+                if deadline.is_none() {
+                    deadline = Some(Instant::now() + FRAME_TIMEOUT);
+                }
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                if read == 0 {
+                    return Ok(None);
+                }
+                // Partial header: keep waiting until the hard deadline.
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(
+        deadline.unwrap_or_else(|| Instant::now() + FRAME_TIMEOUT),
+    ))
+}
+
+/// Read exactly `buf.len()` bytes while enforcing a hard overall deadline and
+/// honoring shutdown so slowloris trickle clients cannot hold workers forever.
+fn read_exact_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    shutdown: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut read = 0usize;
+    while read < buf.len() {
+        if shutdown.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "shutting down"));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "frame deadline exceeded",
+            ));
+        }
         match stream.read(&mut buf[read..]) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
             Ok(n) => read += n,
             Err(e)
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
-                if read == 0 {
-                    return Ok(false);
-                }
-                if shutdown.load(Ordering::Relaxed) {
-                    return Err(e);
-                }
+                // Re-check the deadline and shutdown flag on the next iteration.
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -320,5 +447,70 @@ mod tests {
         assert_eq!(reply.status, DataStatus::BadRequest as u16);
         assert_eq!(client.read(&mut [0]).unwrap(), 0);
         assert_eq!(exchange(DataOp::Ping, 0).1.status, DataStatus::Ok as u16);
+    }
+
+    #[test]
+    fn slowloris_payload_trickle_times_out_without_allocating_64mib() {
+        let mut cfg = NodeConfig::local_default(1, 8, 4096);
+        cfg.enable_shm_rdma = false;
+        cfg.try_mlock = false;
+        let node = DirectKvNode::start(cfg).unwrap();
+        let mut client = TcpStream::connect(node.data_server.local_addr).unwrap();
+        client
+            .set_read_timeout(Some(FRAME_TIMEOUT + Duration::from_secs(3)))
+            .unwrap();
+
+        // PrefixResolve frames are allowed up to the full 64 MiB MAX_DP_PAYLOAD.
+        let hdr = DataFrameHeader::new(
+            DataOp::PrefixResolve,
+            1,
+            BlockKey::ZERO,
+            MAX_DP_PAYLOAD as u32,
+            0,
+            0,
+        );
+        client.write_all(&hdr.to_bytes()).unwrap();
+
+        // Trickle one byte every 100 ms; the server must enforce its hard frame
+        // deadline and must never size its receive buffer for the whole 64 MiB.
+        let mut writer = client.try_clone().unwrap();
+        let trickle_end = Instant::now() + FRAME_TIMEOUT + Duration::from_millis(800);
+        let trickle = thread::spawn(move || {
+            while Instant::now() < trickle_end {
+                if writer.write_all(&[0u8]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+
+        let started = Instant::now();
+        let mut buf = [0u8; 64];
+        loop {
+            match client.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => break,
+                Err(e) => panic!("unexpected client read error: {e}"),
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed <= FRAME_TIMEOUT + Duration::from_secs(2),
+            "slowloris connection was not timed out promptly: {elapsed:?}"
+        );
+        assert!(
+            elapsed >= FRAME_TIMEOUT / 2,
+            "connection closed too early to prove the deadline: {elapsed:?}"
+        );
+        let peak = node
+            .data_server
+            .peak_rx_payload_bytes
+            .load(Ordering::Relaxed);
+        assert!(
+            peak < 1024 * 1024,
+            "slowloris header must not allocate 64 MiB; peak buffer = {peak} bytes"
+        );
+        trickle.join().unwrap();
     }
 }

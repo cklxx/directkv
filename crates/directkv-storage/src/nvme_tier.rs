@@ -153,7 +153,9 @@ fn submit_batch(
     cqes: &mut [DkvIoCqe],
     short_err: impl FnOnce(usize, usize) -> io::Error,
 ) -> io::Result<usize> {
-    let done = guard.ring.submit_and_wait(reqs, cqes, reqs.len() as u32)?;
+    // SAFETY: `reqs` reference DMA slab buffers owned by `guard` and `cqes`
+    // has at least `reqs.len()` entries (callers allocate one per request).
+    let done = unsafe { guard.ring.submit_and_wait(reqs, cqes, reqs.len() as u32) }?;
     if done != reqs.len() {
         return Err(short_err(reqs.len(), done));
     }
@@ -476,9 +478,13 @@ impl NvmeTier {
             }
 
             let mut cqes = vec![DkvIoCqe::default(); reqs.len()];
-            let done = guard
-                .ring
-                .submit_and_wait(&reqs, &mut cqes, reqs.len() as u32)?;
+            // SAFETY: each request points at a distinct DMA slab slice owned by
+            // `guard` (valid until the call returns), with `cqes.len() == reqs.len()`.
+            let done = unsafe {
+                guard
+                    .ring
+                    .submit_and_wait(&reqs, &mut cqes, reqs.len() as u32)
+            }?;
             if done < reqs.len() {
                 return Err(io::Error::other("short io_uring write completion"));
             }
