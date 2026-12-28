@@ -91,7 +91,7 @@ int dkv_create_shm_arena(const char* shm_name, size_t len, int numa_node, int tr
 
     // Ensure clean recreate
     shm_unlink(shm_name);
-    int fd = shm_open(shm_name, O_CREAT | O_RDWR | O_EXCL, 0600);
+    int fd = shm_open(shm_name, O_CREAT | O_RDWR | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) {
         return -errno;
     }
@@ -140,12 +140,23 @@ int dkv_attach_shm_arena(const char* shm_name, size_t len, int writable, DkvMemR
 
     size_t aligned = 0;
     if (!align_up_page(len, &aligned)) return -EOVERFLOW;
-    int oflags = writable ? O_RDWR : O_RDONLY;
+    int oflags = (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC;
     int prot   = writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
 
     int fd = shm_open(shm_name, oflags, 0600);
     if (fd < 0) {
         return -errno;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+    if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) < aligned) {
+        close(fd);
+        return -EINVAL;
     }
 
     void* ptr = mmap(nullptr, aligned, prot, MAP_SHARED, fd, 0);

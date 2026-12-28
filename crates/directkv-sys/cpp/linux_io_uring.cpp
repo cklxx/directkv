@@ -222,6 +222,9 @@ void dkv_uring_destroy(DkvUring* r) {
 }
 
 int dkv_open_direct_file(const char* path, uint64_t prealloc_bytes, int* out_is_direct) {
+    if (!path) return -EINVAL;
+    struct stat pre_st;
+    bool existed = (stat(path, &pre_st) == 0);
     int flags = O_RDWR | O_CREAT | O_DIRECT | O_CLOEXEC;
     int fd = open(path, flags, 0644);
     int is_direct = 1;
@@ -237,7 +240,19 @@ int dkv_open_direct_file(const char* path, uint64_t prealloc_bytes, int* out_is_
 
     if (prealloc_bytes > 0) {
         struct stat st;
-        if (fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < prealloc_bytes) {
+        if (fstat(fd, &st) != 0) {
+            int e = errno;
+            close(fd);
+            return -e;
+        }
+        uint64_t size = (st.st_size > 0) ? static_cast<uint64_t>(st.st_size) : 0u;
+        if (existed && size < prealloc_bytes) {
+            // An existing slab file smaller than the required geometry was
+            // truncated/corrupted; fail closed instead of silently extending it.
+            close(fd);
+            return -EINVAL;
+        }
+        if (size < prealloc_bytes) {
             if (fallocate(fd, 0, 0, static_cast<off_t>(prealloc_bytes)) != 0) {
                 // Fallback to ftruncate if fallocate unsupported
                 if (ftruncate(fd, static_cast<off_t>(prealloc_bytes)) != 0) {

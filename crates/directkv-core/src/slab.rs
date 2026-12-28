@@ -545,27 +545,34 @@ impl SlabArena {
         // Last-writer-wins by full 64-bit HLC: ignore stale updates without
         // clobbering the newer value or discarding any captured victim.
         if let Some((w, s)) = existing_slot {
-            if s < self.config.num_slots {
-                let slot_ptr = self.slot_base_ptr(s);
-                let header = unsafe { &*(slot_ptr as *const SlotHeader) };
-                let magic = unsafe { ptr::read_volatile(&header.magic) };
-                let existing_hlc = unsafe { ptr::read_volatile(&header.hlc_ts) };
-                if magic == SLOT_MAGIC && hlc_ts < existing_hlc {
-                    let trailer = unsafe {
-                        &*(slot_ptr.add(self.slot_stride - size_of::<SlotTrailer>())
-                            as *const SlotTrailer)
-                    };
-                    let entry = &bucket.ways[w];
-                    let salted = unsafe { ptr::read_volatile(&trailer.salted_crc32c) };
-                    return Ok(SlabPutResult {
-                        slot_idx: s as u32,
-                        slot_gen: entry.slot_gen,
-                        payload_crc32c: entry.payload_crc32c,
-                        salted_crc32c: salted,
-                        evicted: Vec::new(),
-                        applied: false,
-                    });
-                }
+            if s >= self.config.num_slots {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "slab directory entry slot_idx {} exceeds num_slots {}",
+                        s, self.config.num_slots
+                    ),
+                ));
+            }
+            let slot_ptr = self.slot_base_ptr(s);
+            let header = unsafe { &*(slot_ptr as *const SlotHeader) };
+            let magic = unsafe { ptr::read_volatile(&header.magic) };
+            let existing_hlc = unsafe { ptr::read_volatile(&header.hlc_ts) };
+            if magic == SLOT_MAGIC && hlc_ts < existing_hlc {
+                let trailer = unsafe {
+                    &*(slot_ptr.add(self.slot_stride - size_of::<SlotTrailer>())
+                        as *const SlotTrailer)
+                };
+                let entry = &bucket.ways[w];
+                let salted = unsafe { ptr::read_volatile(&trailer.salted_crc32c) };
+                return Ok(SlabPutResult {
+                    slot_idx: s as u32,
+                    slot_gen: entry.slot_gen,
+                    payload_crc32c: entry.payload_crc32c,
+                    salted_crc32c: salted,
+                    evicted: Vec::new(),
+                    applied: false,
+                });
             }
         }
 
@@ -2126,5 +2133,32 @@ mod tests {
             total_evicted += evicted.len();
         }
         assert!(total_evicted > 0);
+    }
+
+    #[test]
+    fn p2_4_put_rejects_out_of_bounds_directory_slot_idx() {
+        let arena = SlabArena::create(test_config(8)).expect("create arena");
+        let key = BlockKey::from_bytes(88, b"oob-slot");
+        let v1 = payload(1, 256);
+        arena.put(key, &v1, None, 1, false).expect("initial put");
+
+        let bidx = key.bucket_index(arena.num_buckets());
+        let bucket = unsafe { &mut *arena.bucket_ptr(bidx) };
+        let mut found = false;
+        for w in 0..ASSOC_WAYS {
+            let e = &mut bucket.ways[w];
+            if (e.flags & DIR_FLAG_VALID) != 0 && e.key_lo == key.lo && e.key_hi == key.hi {
+                e.slot_idx = u32::MAX;
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "directory entry for key must exist");
+
+        let v2 = payload(2, 256);
+        let err = arena
+            .put(key, &v2, None, 2, false)
+            .expect_err("out-of-bounds directory slot_idx must be rejected safely");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

@@ -1,9 +1,13 @@
 //! Crash-safe append-only L2 index log + compacted snapshot next to the slab.
 //!
-//! Record (44B LE): magic|seq|key_lo|key_hi|slot|len|flags|crc32c, CRC32C over the
-//! first 40B via the hardware path. A torn tail (partial/bad-CRC record) stops
-//! replay and is truncated to the last good offset. Records are appended only
-//! after `io_uring` completion, so a truncated tail never indexes a torn payload.
+//! V2 record (52B LE): magic|seq|key_lo|key_hi|slot|len|flags|hlc_ts|crc32c,
+//! CRC32C over the first 48B via the hardware path. Legacy V1 records (44B,
+//! no `hlc_ts`) are still parsed so existing slabs upgrade transparently.
+//! `flags` distinguishes an upsert (0), a durable delete tombstone (1), and a
+//! durable ring-eviction intent (2). A torn tail (partial/bad-CRC record)
+//! stops replay and is truncated to the last good offset. Records are appended
+//! only after `io_uring` completion, so a truncated tail never indexes a torn
+//! payload.
 //!
 //! Periodically the full index is atomically snapshotted (tmp+rename+dir fsync)
 //! and the log truncated; a crash between rename and truncation is handled by
@@ -16,16 +20,21 @@ use std::path::{Path, PathBuf};
 use directkv_core::BlockKey;
 use directkv_sys::crc32c_hw;
 
-const LOG_MAGIC: u32 = 0x444B_564C; // "DKVL"
+const LOG_MAGIC_V1: u32 = 0x444B_564C; // "DKVL" (legacy, 44B records)
+const LOG_MAGIC_V2: u32 = 0x444B_564E; // "DKVN" (versioned, 52B records)
 const SNAP_MAGIC: u32 = 0x444B_5653; // "DKVS"
-const SNAP_VERSION: u32 = 1;
-const RECORD_LEN: usize = 44;
+const SNAP_VERSION_V1: u32 = 1;
+const SNAP_VERSION: u32 = 2;
+const RECORD_V1_LEN: usize = 44;
+const RECORD_LEN: usize = 52;
 pub const INDEX_RECORD_LEN: usize = RECORD_LEN;
-const RECORD_CRC_OFF: usize = 40;
+const RECORD_CRC_OFF: usize = 48;
 const FLAG_UPSERT: u32 = 0;
 const FLAG_DELETE: u32 = 1;
+const FLAG_EVICT: u32 = 2;
 const SNAP_HEADER_LEN: usize = 20;
-const SNAP_ENTRY_LEN: usize = 24;
+const SNAP_ENTRY_V1_LEN: usize = 24;
+const SNAP_ENTRY_LEN: usize = 36;
 const SNAP_CRC_LEN: usize = 4;
 pub const DEFAULT_SNAPSHOT_EVERY: u64 = 2048;
 const POISONED_ERR_MSG: &str = "index log poisoned after prior I/O failure";
@@ -36,27 +45,59 @@ pub struct IndexRecord {
     pub key: BlockKey,
     pub disk_slot: u32,
     pub payload_len: u32,
+    pub hlc_ts: u64,
     pub delete: bool,
+    pub evict: bool,
 }
 
 impl IndexRecord {
     pub fn upsert(seq: u64, key: BlockKey, disk_slot: u32, payload_len: u32) -> Self {
+        Self::upsert_hlc(seq, key, disk_slot, payload_len, 0)
+    }
+
+    pub fn upsert_hlc(
+        seq: u64,
+        key: BlockKey,
+        disk_slot: u32,
+        payload_len: u32,
+        hlc_ts: u64,
+    ) -> Self {
         Self {
             seq,
             key,
             disk_slot,
             payload_len,
+            hlc_ts,
             delete: false,
+            evict: false,
         }
     }
 
     pub fn delete(seq: u64, key: BlockKey) -> Self {
+        Self::delete_hlc(seq, key, 0)
+    }
+
+    pub fn delete_hlc(seq: u64, key: BlockKey, hlc_ts: u64) -> Self {
         Self {
             seq,
             key,
             disk_slot: 0,
             payload_len: 0,
+            hlc_ts,
             delete: true,
+            evict: false,
+        }
+    }
+
+    pub fn evict_hlc(seq: u64, key: BlockKey, hlc_ts: u64) -> Self {
+        Self {
+            seq,
+            key,
+            disk_slot: 0,
+            payload_len: 0,
+            hlc_ts,
+            delete: false,
+            evict: true,
         }
     }
 }
@@ -66,6 +107,44 @@ pub struct SnapshotEntry {
     pub key: BlockKey,
     pub disk_slot: u32,
     pub payload_len: u32,
+    pub hlc_ts: u64,
+    pub delete: bool,
+    pub evict: bool,
+}
+
+impl SnapshotEntry {
+    pub fn upsert(key: BlockKey, disk_slot: u32, payload_len: u32, hlc_ts: u64) -> Self {
+        Self {
+            key,
+            disk_slot,
+            payload_len,
+            hlc_ts,
+            delete: false,
+            evict: false,
+        }
+    }
+
+    pub fn delete(key: BlockKey, hlc_ts: u64) -> Self {
+        Self {
+            key,
+            disk_slot: 0,
+            payload_len: 0,
+            hlc_ts,
+            delete: true,
+            evict: false,
+        }
+    }
+
+    pub fn evict(key: BlockKey, hlc_ts: u64) -> Self {
+        Self {
+            key,
+            disk_slot: 0,
+            payload_len: 0,
+            hlc_ts,
+            delete: false,
+            evict: true,
+        }
+    }
 }
 
 /// Fully recovered index state returned by [`IndexLog::recover`].
@@ -118,44 +197,100 @@ fn tmp_path_for(slab: &Path) -> PathBuf {
     slab.with_file_name(format!("{}.idx.snap.tmp", name))
 }
 
+fn record_flags(rec: &IndexRecord) -> u32 {
+    if rec.delete {
+        FLAG_DELETE
+    } else if rec.evict {
+        FLAG_EVICT
+    } else {
+        FLAG_UPSERT
+    }
+}
+
 pub fn encode_record(rec: &IndexRecord) -> [u8; RECORD_LEN] {
     let mut b = [0u8; RECORD_LEN];
-    b[0..4].copy_from_slice(&LOG_MAGIC.to_le_bytes());
+    b[0..4].copy_from_slice(&LOG_MAGIC_V2.to_le_bytes());
     b[4..12].copy_from_slice(&rec.seq.to_le_bytes());
     b[12..20].copy_from_slice(&rec.key.lo.to_le_bytes());
     b[20..28].copy_from_slice(&rec.key.hi.to_le_bytes());
     b[28..32].copy_from_slice(&rec.disk_slot.to_le_bytes());
     b[32..36].copy_from_slice(&rec.payload_len.to_le_bytes());
-    b[36..40].copy_from_slice(&(if rec.delete { FLAG_DELETE } else { FLAG_UPSERT }).to_le_bytes());
+    b[36..40].copy_from_slice(&record_flags(rec).to_le_bytes());
+    b[40..48].copy_from_slice(&rec.hlc_ts.to_le_bytes());
     let crc = crc32c_hw(&b[..RECORD_CRC_OFF]);
-    b[RECORD_CRC_OFF..44].copy_from_slice(&crc.to_le_bytes());
+    b[RECORD_CRC_OFF..RECORD_LEN].copy_from_slice(&crc.to_le_bytes());
     b
 }
 
+/// Parse one complete V2 or legacy V1 record from `buf`.
 pub fn parse_record(buf: &[u8]) -> Option<IndexRecord> {
-    if buf.len() < RECORD_LEN {
+    if buf.len() < 4 {
         return None;
     }
-    if u32::from_le_bytes(buf[0..4].try_into().ok()?) != LOG_MAGIC {
-        return None;
+    let magic = u32::from_le_bytes(buf[0..4].try_into().ok()?);
+    match magic {
+        LOG_MAGIC_V2 => {
+            if buf.len() < RECORD_LEN {
+                return None;
+            }
+            let stored_crc = u32::from_le_bytes(buf[48..52].try_into().ok()?);
+            if crc32c_hw(&buf[..48]) != stored_crc {
+                return None;
+            }
+            let seq = u64::from_le_bytes(buf[4..12].try_into().ok()?);
+            let lo = u64::from_le_bytes(buf[12..20].try_into().ok()?);
+            let hi = u64::from_le_bytes(buf[20..28].try_into().ok()?);
+            let disk_slot = u32::from_le_bytes(buf[28..32].try_into().ok()?);
+            let payload_len = u32::from_le_bytes(buf[32..36].try_into().ok()?);
+            let flags = u32::from_le_bytes(buf[36..40].try_into().ok()?);
+            let hlc_ts = u64::from_le_bytes(buf[40..48].try_into().ok()?);
+            let (delete, evict) = match flags {
+                FLAG_UPSERT => (false, false),
+                FLAG_DELETE => (true, false),
+                FLAG_EVICT => (false, true),
+                _ => return None,
+            };
+            Some(IndexRecord {
+                seq,
+                key: BlockKey::new(lo, hi),
+                disk_slot,
+                payload_len,
+                hlc_ts,
+                delete,
+                evict,
+            })
+        }
+        LOG_MAGIC_V1 => {
+            if buf.len() < RECORD_V1_LEN {
+                return None;
+            }
+            let stored_crc = u32::from_le_bytes(buf[40..44].try_into().ok()?);
+            if crc32c_hw(&buf[..40]) != stored_crc {
+                return None;
+            }
+            let seq = u64::from_le_bytes(buf[4..12].try_into().ok()?);
+            let lo = u64::from_le_bytes(buf[12..20].try_into().ok()?);
+            let hi = u64::from_le_bytes(buf[20..28].try_into().ok()?);
+            let disk_slot = u32::from_le_bytes(buf[28..32].try_into().ok()?);
+            let payload_len = u32::from_le_bytes(buf[32..36].try_into().ok()?);
+            let flags = u32::from_le_bytes(buf[36..40].try_into().ok()?);
+            let delete = match flags {
+                FLAG_UPSERT => false,
+                FLAG_DELETE => true,
+                _ => return None,
+            };
+            Some(IndexRecord {
+                seq,
+                key: BlockKey::new(lo, hi),
+                disk_slot,
+                payload_len,
+                hlc_ts: 0,
+                delete,
+                evict: false,
+            })
+        }
+        _ => None,
     }
-    let stored_crc = u32::from_le_bytes(buf[40..44].try_into().ok()?);
-    if crc32c_hw(&buf[..40]) != stored_crc {
-        return None;
-    }
-    let seq = u64::from_le_bytes(buf[4..12].try_into().ok()?);
-    let lo = u64::from_le_bytes(buf[12..20].try_into().ok()?);
-    let hi = u64::from_le_bytes(buf[20..28].try_into().ok()?);
-    let disk_slot = u32::from_le_bytes(buf[28..32].try_into().ok()?);
-    let payload_len = u32::from_le_bytes(buf[32..36].try_into().ok()?);
-    let flags = u32::from_le_bytes(buf[36..40].try_into().ok()?);
-    Some(IndexRecord {
-        seq,
-        key: BlockKey::new(lo, hi),
-        disk_slot,
-        payload_len,
-        delete: flags == FLAG_DELETE,
-    })
 }
 
 fn load_snapshot(path: &Path) -> io::Result<Option<(u64, Vec<SnapshotEntry>)>> {
@@ -176,13 +311,18 @@ fn load_snapshot(path: &Path) -> io::Result<Option<(u64, Vec<SnapshotEntry>)>> {
     }
     let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
     let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    if magic != SNAP_MAGIC || version != SNAP_VERSION {
+    if magic != SNAP_MAGIC || (version != SNAP_VERSION && version != SNAP_VERSION_V1) {
         return Err(bad("index snapshot has bad magic/version"));
     }
+    let entry_len = if version == SNAP_VERSION {
+        SNAP_ENTRY_LEN
+    } else {
+        SNAP_ENTRY_V1_LEN
+    };
     let last_seq = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
     let count = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
     let entries_bytes = count
-        .checked_mul(SNAP_ENTRY_LEN)
+        .checked_mul(entry_len)
         .ok_or_else(|| bad("index snapshot entry count overflow"))?;
     let body_len = SNAP_HEADER_LEN
         .checked_add(entries_bytes)
@@ -204,12 +344,28 @@ fn load_snapshot(path: &Path) -> io::Result<Option<(u64, Vec<SnapshotEntry>)>> {
         let hi = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
         let disk_slot = u32::from_le_bytes(bytes[off + 16..off + 20].try_into().unwrap());
         let payload_len = u32::from_le_bytes(bytes[off + 20..off + 24].try_into().unwrap());
+        let (hlc_ts, delete, evict) = if version == SNAP_VERSION {
+            let hlc_ts = u64::from_le_bytes(bytes[off + 24..off + 32].try_into().unwrap());
+            let flags = u32::from_le_bytes(bytes[off + 32..off + 36].try_into().unwrap());
+            let (delete, evict) = match flags {
+                FLAG_UPSERT => (false, false),
+                FLAG_DELETE => (true, false),
+                FLAG_EVICT => (false, true),
+                _ => return Err(bad("index snapshot entry has unknown flags")),
+            };
+            (hlc_ts, delete, evict)
+        } else {
+            (0, false, false)
+        };
         entries.push(SnapshotEntry {
             key: BlockKey::new(lo, hi),
             disk_slot,
             payload_len,
+            hlc_ts,
+            delete,
+            evict,
         });
-        off += SNAP_ENTRY_LEN;
+        off += entry_len;
     }
     Ok(Some((last_seq, entries)))
 }
@@ -249,8 +405,29 @@ impl IndexLog {
         let mut applied = 0u64;
         let mut good_len = 0usize;
         let mut off = 0usize;
-        while off + RECORD_LEN <= raw.len() {
-            match parse_record(&raw[off..off + RECORD_LEN]) {
+        while off < raw.len() {
+            if raw.len() - off < 4 {
+                break; // torn tail
+            }
+            let magic = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            let rec_len = match magic {
+                LOG_MAGIC_V2 => RECORD_LEN,
+                LOG_MAGIC_V1 => RECORD_V1_LEN,
+                _ => {
+                    // Unknown magic: only acceptable as a torn trailing record.
+                    if raw.len() - off < RECORD_V1_LEN {
+                        break;
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("corrupt index log record at offset {off}"),
+                    ));
+                }
+            };
+            if raw.len() - off < rec_len {
+                break; // partial trailing record
+            }
+            match parse_record(&raw[off..off + rec_len]) {
                 Some(rec) => {
                     if rec.seq > snap_seq {
                         ops.push(rec);
@@ -259,14 +436,14 @@ impl IndexLog {
                     if rec.seq > last_seq {
                         last_seq = rec.seq;
                     }
-                    good_len = off + RECORD_LEN;
-                    off += RECORD_LEN;
+                    good_len = off + rec_len;
+                    off += rec_len;
                 }
                 None => {
                     // Only a torn record at the physical tail may be truncated;
                     // corruption strictly inside the log fails closed so later
                     // committed records are never silently discarded.
-                    if off + RECORD_LEN >= raw.len() {
+                    if off + rec_len >= raw.len() {
                         break;
                     }
                     return Err(io::Error::new(
@@ -381,10 +558,19 @@ impl IndexLog {
         body.extend_from_slice(&self.last_seq.to_le_bytes());
         body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
         for e in entries {
+            let flags = if e.delete {
+                FLAG_DELETE
+            } else if e.evict {
+                FLAG_EVICT
+            } else {
+                FLAG_UPSERT
+            };
             body.extend_from_slice(&e.key.lo.to_le_bytes());
             body.extend_from_slice(&e.key.hi.to_le_bytes());
             body.extend_from_slice(&e.disk_slot.to_le_bytes());
             body.extend_from_slice(&e.payload_len.to_le_bytes());
+            body.extend_from_slice(&e.hlc_ts.to_le_bytes());
+            body.extend_from_slice(&flags.to_le_bytes());
         }
         let crc = crc32c_hw(&body);
         body.extend_from_slice(&crc.to_le_bytes());
@@ -449,6 +635,10 @@ mod tests {
         (dir.join("node.slab"), TempDir(dir))
     }
 
+    fn snap_entry(key: BlockKey, disk_slot: u32, payload_len: u32) -> SnapshotEntry {
+        SnapshotEntry::upsert(key, disk_slot, payload_len, 0)
+    }
+
     #[test]
     fn compact_parent_dir_fsync_error_preserves_wal_and_is_retryable() {
         let (slab, _guard) = temp_slab("dir-fsync");
@@ -465,16 +655,8 @@ mod tests {
         assert_eq!(wal_len_before, (2 * RECORD_LEN) as u64);
 
         let entries = vec![
-            SnapshotEntry {
-                key: BlockKey::new(1, 0),
-                disk_slot: 0,
-                payload_len: 128,
-            },
-            SnapshotEntry {
-                key: BlockKey::new(2, 0),
-                disk_slot: 1,
-                payload_len: 256,
-            },
+            snap_entry(BlockKey::new(1, 0), 0, 128),
+            snap_entry(BlockKey::new(2, 0), 1, 256),
         ];
         log.faults.fail_dir_sync = true;
         let err = log
@@ -597,16 +779,8 @@ mod tests {
             ];
             log.append_batch(&mut recs).unwrap();
             let entries = vec![
-                SnapshotEntry {
-                    key: BlockKey::new(1, 0),
-                    disk_slot: 0,
-                    payload_len: 64,
-                },
-                SnapshotEntry {
-                    key: BlockKey::new(2, 0),
-                    disk_slot: 1,
-                    payload_len: 64,
-                },
+                snap_entry(BlockKey::new(1, 0), 0, 64),
+                snap_entry(BlockKey::new(2, 0), 1, 64),
             ];
             log.compact(&entries).unwrap();
             drop(log);
@@ -669,7 +843,7 @@ mod tests {
         let mut raw = std::fs::read(&log_path).unwrap();
         let clean_len = raw.len();
         let mut torn = [0u8; RECORD_LEN];
-        torn[0..4].copy_from_slice(&LOG_MAGIC.to_le_bytes());
+        torn[0..4].copy_from_slice(&LOG_MAGIC_V2.to_le_bytes());
         raw.extend_from_slice(&torn);
         std::fs::write(&log_path, &raw).unwrap();
 
@@ -680,5 +854,30 @@ mod tests {
             std::fs::metadata(&log_path).unwrap().len(),
             clean_len as u64
         );
+    }
+
+    #[test]
+    fn v1_record_is_parsed_with_zero_hlc() {
+        let rec = IndexRecord::upsert_hlc(7, BlockKey::new(3, 4), 5, 99, 1234);
+        let v2 = encode_record(&rec);
+        let parsed = parse_record(&v2).expect("v2 parse");
+        assert_eq!(parsed.hlc_ts, 1234);
+        assert_eq!(parsed.seq, 7);
+        assert!(!parsed.delete && !parsed.evict);
+
+        // Hand-build a legacy V1 record (magic DKVL, 44 bytes).
+        let mut v1 = [0u8; RECORD_V1_LEN];
+        v1[0..4].copy_from_slice(&LOG_MAGIC_V1.to_le_bytes());
+        v1[4..12].copy_from_slice(&9u64.to_le_bytes());
+        v1[12..20].copy_from_slice(&11u64.to_le_bytes());
+        v1[20..28].copy_from_slice(&22u64.to_le_bytes());
+        v1[28..32].copy_from_slice(&3u32.to_le_bytes());
+        v1[32..36].copy_from_slice(&64u32.to_le_bytes());
+        v1[36..40].copy_from_slice(&FLAG_UPSERT.to_le_bytes());
+        let crc = crc32c_hw(&v1[..40]);
+        v1[40..44].copy_from_slice(&crc.to_le_bytes());
+        let parsed_v1 = parse_record(&v1).expect("v1 parse");
+        assert_eq!(parsed_v1.seq, 9);
+        assert_eq!(parsed_v1.hlc_ts, 0);
     }
 }

@@ -33,9 +33,8 @@ struct ibv_mr_compat {
     uint32_t            rkey;
 };
 
-constexpr int kIbvAccessLocalWrite  = 1;
-constexpr int kIbvAccessRemoteWrite = (1 << 1);
-constexpr int kIbvAccessRemoteRead  = (1 << 2);
+constexpr int kIbvAccessLocalWrite = 1;
+constexpr int kIbvAccessRemoteRead = (1 << 2);
 
 using fn_get_device_list  = ibv_device_compat** (*)(int* num_devices);
 using fn_free_device_list = void (*)(ibv_device_compat** list);
@@ -185,7 +184,7 @@ DkvIbContext* dkv_rdma_open_and_reg(int dev_index, void* addr, size_t len, uint3
         return nullptr;
     }
 
-    int access = kIbvAccessLocalWrite | kIbvAccessRemoteWrite | kIbvAccessRemoteRead;
+    int access = kIbvAccessLocalWrite | kIbvAccessRemoteRead;
     ibv_mr_compat* mr = api.reg_mr(pd, addr, len, access);
     if (!mr) {
         api.dealloc_pd(pd);

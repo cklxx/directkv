@@ -622,6 +622,34 @@ mod tests {
     }
 
     #[test]
+    fn attach_shm_rejects_truncated_shm_file() {
+        let name = format!("/dkv_sys_trunc_{}_{}", std::process::id(), 1);
+        let cname = CString::new(name.clone()).unwrap();
+        unsafe {
+            libc::shm_unlink(cname.as_ptr());
+        }
+        let fd = unsafe {
+            libc::shm_open(
+                cname.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_EXCL,
+                0o600,
+            )
+        };
+        assert!(fd >= 0, "shm_open failed: {}", io::Error::last_os_error());
+        assert_eq!(unsafe { libc::ftruncate(fd, 4096) }, 0);
+        unsafe {
+            libc::close(fd);
+        }
+        let err = OwnedMemRegion::attach_shm(&name, 8192, false)
+            .err()
+            .expect("attached shm smaller than requested length must be rejected");
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+        unsafe {
+            libc::shm_unlink(cname.as_ptr());
+        }
+    }
+
+    #[test]
     fn pin_thread_cpu_rejects_out_of_bounds_cpu_ids() {
         for cpu in [10_000usize, 100_000, 1 << 20] {
             let err = pin_thread_cpu(cpu).expect_err("out-of-range cpu id must fail");

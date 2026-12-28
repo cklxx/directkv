@@ -104,7 +104,7 @@ fn striped_write_and_verify_reads_routed_to_owner_disk() {
 
     // Delete routes to owner disk; subsequent read misses.
     let victim = keys[0];
-    assert!(tier.delete(victim).unwrap());
+    assert!(tier.delete(victim, 1_000_000).unwrap());
     assert!(!tier.contains(victim));
     assert!(tier.read_one(victim, &mut buf).unwrap().is_none());
     assert_eq!(tier.stats().stored_keys, n - 1);
@@ -240,4 +240,50 @@ fn partial_striped_open_failure_preserves_primary_disk_data() {
     assert_eq!(buf, data);
     assert_eq!(hlc, 7);
     assert_eq!(crc, directkv_sys::crc32c_hw(&data));
+}
+
+#[test]
+fn duplicate_extra_dirs_matching_primary_or_each_other_are_deduped() {
+    let (d0, d1, _g) = two_dirs("dedup");
+    let cfg = NvmeConfig {
+        path: d0.join("node.slab"),
+        extra_dirs: vec![d0.clone(), d1.clone(), d0.clone(), d1.clone()],
+        num_slots: 64,
+        max_payload_len: 4096,
+        queue_depth: 16,
+        numa_node: None,
+        remove_on_drop: true,
+        snapshot_every: 0,
+    };
+    let tier = NvmeStripedTier::open(cfg).unwrap();
+    assert_eq!(
+        tier.disk_count(),
+        2,
+        "primary and duplicate extra dirs must be deduplicated to one tier per real directory"
+    );
+    let keys = [
+        BlockKey::new(1, 11),
+        BlockKey::new(2, 22),
+        BlockKey::new(3, 33),
+    ];
+    let payloads: Vec<Vec<u8>> = (0..keys.len()).map(|i| payload(i, 512)).collect();
+    let items: Vec<NvmeBatchItem<'_>> = keys
+        .iter()
+        .zip(payloads.iter())
+        .enumerate()
+        .map(|(i, (k, p))| NvmeBatchItem {
+            key: *k,
+            payload: p,
+            payload_crc32c: 0,
+            hlc_ts: i as u64 + 1,
+        })
+        .collect();
+    assert_eq!(tier.write_batch(&items).unwrap(), keys.len());
+    let mut buf = Vec::new();
+    for (i, k) in keys.iter().enumerate() {
+        tier.read_one(*k, &mut buf)
+            .unwrap()
+            .expect("key readable on deduped striped tier");
+        assert_eq!(buf, payloads[i]);
+    }
 }

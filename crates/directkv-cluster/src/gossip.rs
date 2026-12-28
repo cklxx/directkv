@@ -68,6 +68,7 @@ impl GossipAgent {
                 let mut rx_buf = vec![0u8; 65_536];
                 let mut last_tick = Instant::now() - interval;
                 let mut rr_idx: usize = 0;
+                let mut seed_rr: usize = 0;
                 // Indirect probes this node is relaying: (target addr, seq) -> (requester addr, sent_at).
                 let mut pending_pings: HashMap<(SocketAddr, u64), (SocketAddr, Instant)> =
                     HashMap::new();
@@ -122,9 +123,12 @@ impl GossipAgent {
                             }
                             rr_idx = (rr_idx + fanout) % peers.len();
                         }
-                        // Also periodically ping seeds (allows late join & partition heal)
+                        // Also periodically ping seeds (allows late join & partition heal).
+                        // Seed rotation is independent of `rr_idx` so a node with no
+                        // alive peers still rotates across all configured seeds.
                         if !seeds.is_empty() {
-                            let seed = seeds[rr_idx % seeds.len()];
+                            let seed = seeds[seed_rr % seeds.len()];
+                            seed_rr = seed_rr.wrapping_add(1);
                             if seed != local_addr {
                                 send_ctrl_bytes(&sock, &ping_bytes, seed);
                             }
@@ -588,5 +592,42 @@ mod tests {
             encoded.len(),
             MAX_GOSSIP_PACKET_BYTES
         );
+    }
+
+    #[test]
+    fn dead_first_seed_still_rotates_to_live_second_seed_with_no_peers() {
+        // Keep a socket bound (but silent) as the dead first seed.
+        let dead_seed = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_seed.local_addr().unwrap();
+
+        let live = GossipAgent::start(config(desc(1, "127.0.0.1:0".parse().unwrap()), Vec::new()))
+            .expect("start live seed");
+        let live_addr = live.local_addr;
+
+        // Node 2 has no alive peers initially and seeds = [dead, live].
+        let node2 = GossipAgent::start(config(
+            desc(2, "127.0.0.1:0".parse().unwrap()),
+            vec![dead_addr, live_addr],
+        ))
+        .expect("start node 2");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let ring = node2.membership.ring_snapshot();
+            if ring
+                .get_node(1)
+                .is_some_and(|d| d.status == NodeStatus::Alive)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "node 2 never contacted live seed[1] when seed[0] was dead"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        node2.shutdown();
+        live.shutdown();
+        drop(dead_seed);
     }
 }

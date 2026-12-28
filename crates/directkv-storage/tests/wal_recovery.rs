@@ -107,7 +107,7 @@ fn torn_log_tail_is_truncated_and_later_keys_are_not_served() {
         write_keys(&tier, &keys, maxlen, 0);
     }
     let clean_len = std::fs::metadata(&log_path).unwrap().len();
-    assert_eq!(clean_len, (n * 44) as u64);
+    assert_eq!(clean_len, (n * INDEX_RECORD_LEN) as u64);
 
     // 1) Partial record (crash mid-append): 7 trailing bytes.
     {
@@ -353,16 +353,8 @@ fn snapshot_rename_window_skips_stale_log_records() {
     let log_path = dir.join("node.slab.idx.log");
 
     let entries = vec![
-        SnapshotEntry {
-            key: BlockKey::new(1, 0),
-            disk_slot: 0,
-            payload_len: 10,
-        },
-        SnapshotEntry {
-            key: BlockKey::new(2, 0),
-            disk_slot: 1,
-            payload_len: 20,
-        },
+        SnapshotEntry::upsert(BlockKey::new(1, 0), 0, 10, 0),
+        SnapshotEntry::upsert(BlockKey::new(2, 0), 1, 20, 0),
     ];
     let (mut log, _) = IndexLog::recover(&slab, 0).unwrap();
     let mut recs = vec![
@@ -610,8 +602,8 @@ fn restart_fills_free_slots_before_reusing_l2_blocks() {
     {
         let tier = NvmeTier::open(cfg.clone()).unwrap();
         write_keys(&tier, &keys[..14], 512, 0);
-        tier.delete(keys[2]).unwrap();
-        tier.delete(keys[7]).unwrap();
+        tier.delete(keys[2], 10_000).unwrap();
+        tier.delete(keys[7], 10_000).unwrap();
     }
 
     let tier = NvmeTier::open(cfg).unwrap();
@@ -632,12 +624,8 @@ fn invalid_recovered_geometry_fails_open() {
             log.append_batch(&mut [IndexRecord::upsert(0, key, disk_slot, payload_len)])
                 .unwrap();
             if snapshot {
-                log.compact(&[SnapshotEntry {
-                    key,
-                    disk_slot,
-                    payload_len,
-                }])
-                .unwrap();
+                log.compact(&[SnapshotEntry::upsert(key, disk_slot, payload_len, 0)])
+                    .unwrap();
             }
             drop(log);
             assert_eq!(
@@ -668,7 +656,7 @@ fn readers_and_mutations_survive_repeated_compaction() {
         for i in 1..keys.len() {
             write_keys(&tier, &keys[i..=i], 512, i);
             if i % 2 == 0 {
-                assert!(tier.delete(keys[i]).unwrap());
+                assert!(tier.delete(keys[i], (i as u64 + 1) * 1000 + 1).unwrap());
             }
         }
     });
@@ -682,4 +670,22 @@ fn readers_and_mutations_survive_repeated_compaction() {
             verify_keys(&tier, std::slice::from_ref(key), 512, i);
         }
     }
+}
+
+#[test]
+fn truncated_existing_slab_file_is_rejected_on_reopen() {
+    let (dir, _guard) = unique_dir("trunc-reopen");
+    let cfg = config(&dir, "node.slab", 16, 4096, false);
+    let tier = NvmeTier::open(cfg.clone()).unwrap();
+    let path = tier.slab_path().to_path_buf();
+    drop(tier);
+    {
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(4096).unwrap();
+        f.sync_all().unwrap();
+    }
+    let err = NvmeTier::open(cfg)
+        .err()
+        .expect("truncated existing slab must fail closed on reopen");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 }
