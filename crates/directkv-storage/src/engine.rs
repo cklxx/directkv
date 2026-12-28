@@ -190,12 +190,13 @@ pub struct StorageEngine {
     commit_gate: Arc<Mutex<()>>,
     /// First background spill write failure, surfaced by `flush_spills`.
     spill_error: Arc<Mutex<Option<io::Error>>>,
-    /// Eviction handoff fence: a victim cleared from the slab is visible via
-    /// `in_flight_spills` before `eviction_pending` reaches zero, so concurrent
-    /// `get` retries instead of returning a false miss. Per-key invalidation is
-    /// fenced by `KeyState.gen` (bumped by `enqueue_evicted`), never a global
-    /// eviction epoch, so unrelated evictions cannot cause spurious retries.
-    eviction_pending: AtomicU64,
+    /// Eviction handoff fence: writers hold the read guard across `slab.put`
+    /// plus `enqueue_evicted`; `get` uses `try_write` to detect/wait out an
+    /// in-progress handoff, and key-state GC takes `try_write` so it can never
+    /// race a victim that was cleared from L1 but not yet published to
+    /// `in_flight_spills`. Per-key invalidation is fenced by `KeyState.gen`,
+    /// so unrelated evictions cannot cause spurious retries.
+    eviction_fence: RwLock<()>,
     /// Durable GC HLC floor: stale mutations with `hlc_ts <= floor` are rejected
     /// so pruned tombstones/watermarks can never be resurrected.
     gc_floor_hlc: AtomicU64,
@@ -367,26 +368,40 @@ impl StorageEngine {
                                     hlc_ts: b.ev.hlc_ts,
                                 })
                                 .collect();
-                            match nvme_arc.write_batch(&refs) {
-                                Ok(n) => {
-                                    counter.fetch_add(n as u64, Ordering::Relaxed);
-                                    // Only remove from in-flight AFTER NVMe index commit,
-                                    // and only if no newer in-flight generation replaced us.
-                                    let mut map = inflight.write();
-                                    for b in &batch {
-                                        if map.get(&b.ev.key).is_some_and(|cur| cur.gen == b.gen) {
-                                            map.remove(&b.ev.key);
-                                        }
+                            let outcome = nvme_arc.write_spill_batch(&refs);
+                            counter.fetch_add(outcome.written as u64, Ordering::Relaxed);
+                            // Only remove settled entries from in-flight AFTER NVMe
+                            // commit, and only if no newer generation replaced them.
+                            // Unsettled entries stay fail-closed and surface an error.
+                            let mut map = inflight.write();
+                            let mut unsettled = false;
+                            for (i, b) in batch.iter().enumerate() {
+                                let settled = outcome.settled.get(i).copied().unwrap_or(false);
+                                if settled {
+                                    if map.get(&b.ev.key).is_some_and(|cur| cur.gen == b.gen) {
+                                        map.remove(&b.ev.key);
                                     }
+                                } else {
+                                    unsettled = true;
                                 }
-                                Err(e) => {
-                                    // Report explicitly through flush_spills.
-                                    // Entries stay in `in_flight_spills` so get()
-                                    // can still serve them; no automatic retry.
-                                    let mut slot = error_slot.lock();
-                                    if slot.is_none() {
-                                        *slot = Some(e);
-                                    }
+                            }
+                            drop(map);
+                            let err = outcome.error.or_else(|| {
+                                unsettled.then(|| {
+                                    io::Error::other(format!(
+                                        "spill batch committed {} of {} items; uncommitted entries retained in-flight",
+                                        outcome.written,
+                                        batch.len()
+                                    ))
+                                })
+                            });
+                            if let Some(e) = err {
+                                // Report explicitly through flush_spills. Entries
+                                // stay in `in_flight_spills` so get() can still
+                                // serve them; no automatic retry.
+                                let mut slot = error_slot.lock();
+                                if slot.is_none() {
+                                    *slot = Some(e);
                                 }
                             }
                         }
@@ -408,7 +423,7 @@ impl StorageEngine {
             key_state_ops: AtomicU64::new(0),
             commit_gate,
             spill_error,
-            eviction_pending: AtomicU64::new(0),
+            eviction_fence: RwLock::new(()),
             gc_floor_hlc: AtomicU64::new(initial_gc_floor),
             #[cfg(test)]
             eviction_gap_hook: Mutex::new(None),
@@ -419,14 +434,6 @@ impl StorageEngine {
             misses: AtomicU64::new(0),
             async_spills,
         })
-    }
-
-    fn begin_eviction_handoff(&self) {
-        self.eviction_pending.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn end_eviction_handoff(&self) {
-        self.eviction_pending.fetch_sub(1, Ordering::SeqCst);
     }
 
     pub fn gc_floor_hlc(&self) -> u64 {
@@ -465,10 +472,12 @@ impl StorageEngine {
     /// watermarks are pruned before tombstones; active keys are never dropped.
     fn gc_key_states_with_cap(&self, cap: usize) -> usize {
         // Never prune while an eviction handoff is in progress: a victim may be
-        // cleared from L1 but not yet published to `in_flight_spills`.
-        if self.eviction_pending.load(Ordering::SeqCst) != 0 {
+        // cleared from L1 but not yet published to `in_flight_spills`. Holding
+        // the write fence for the whole pass also fences the NVMe floor fsync
+        // against new evictions.
+        let Some(_handoff_fence) = self.eviction_fence.try_write() else {
             return 0;
-        }
+        };
         let total = self.key_state_total();
         if total <= cap {
             return 0;
@@ -493,9 +502,6 @@ impl StorageEngine {
                 for (_, k) in candidates {
                     if remaining == 0 {
                         break;
-                    }
-                    if self.eviction_pending.load(Ordering::SeqCst) != 0 {
-                        return removed;
                     }
                     if self.slab.lookup_hint(k).is_some() {
                         continue;
@@ -572,6 +578,9 @@ impl StorageEngine {
         hlc_ts: u64,
     ) -> io::Result<SlabPutResult> {
         let capture = self.nvme.is_some();
+        // Acquire the handoff fence before the key-state shard lock so the
+        // lock order matches GC (fence -> shard).
+        let handoff_fence = capture.then(|| self.eviction_fence.read());
         let (res, evicted) = {
             let shard = &self.key_states[key_shard_idx(key)];
             let mut states = shard.lock();
@@ -585,18 +594,7 @@ impl StorageEngine {
                     return Ok(ignored_put_result());
                 }
             }
-            if capture {
-                self.begin_eviction_handoff();
-            }
-            let mut res = match self.slab.put(key, payload, expected_crc, hlc_ts, capture) {
-                Ok(r) => r,
-                Err(e) => {
-                    if capture {
-                        self.end_eviction_handoff();
-                    }
-                    return Err(e);
-                }
-            };
+            let mut res = self.slab.put(key, payload, expected_crc, hlc_ts, capture)?;
             if res.applied {
                 let st = states.entry(key).or_default();
                 st.gen = st.gen.wrapping_add(1);
@@ -619,9 +617,7 @@ impl StorageEngine {
             }
         }
         self.enqueue_evicted(evicted);
-        if capture {
-            self.end_eviction_handoff();
-        }
+        drop(handoff_fence);
         self.maybe_gc_key_states();
         Ok(res)
     }
@@ -720,15 +716,15 @@ impl StorageEngine {
             // be returned or promoted during an eviction handoff. Per-key
             // invalidation is handled by `KeyState.gen` below, so unrelated
             // evictions never force a spurious retry.
-            if self.eviction_pending.load(Ordering::SeqCst) != 0 {
-                while self.eviction_pending.load(Ordering::SeqCst) != 0 {
-                    thread::yield_now();
-                }
+            if self.eviction_fence.try_write().is_none() {
+                let _handoff_wait = self.eviction_fence.write();
                 continue;
             }
 
             match source {
                 Some((crc, hlc_ts)) => {
+                    // Hold the handoff read fence across slab.put + enqueue_evicted.
+                    let handoff_fence = capture.then(|| self.eviction_fence.read());
                     let promoted = {
                         let shard = &self.key_states[key_shard_idx(key)];
                         let mut states = shard.lock();
@@ -743,16 +739,8 @@ impl StorageEngine {
                         if stale {
                             None // Stale source: discard promotion and retry L1.
                         } else {
-                            if capture {
-                                self.begin_eviction_handoff();
-                            }
                             match self.slab.put(key, out_buf, Some(crc), hlc_ts, capture) {
-                                Err(e) => {
-                                    if capture {
-                                        self.end_eviction_handoff();
-                                    }
-                                    return Err(e);
-                                }
+                                Err(e) => return Err(e),
                                 Ok(mut pr) => {
                                     if pr.applied {
                                         let st = states.entry(key).or_default();
@@ -760,22 +748,17 @@ impl StorageEngine {
                                             st.last_hlc = hlc_ts;
                                         }
                                         let evicted = std::mem::take(&mut pr.evicted);
-                                        Some((pr, evicted, capture))
+                                        Some((pr, evicted))
                                     } else {
-                                        if capture {
-                                            self.end_eviction_handoff();
-                                        }
                                         None
                                     }
                                 }
                             }
                         }
                     };
-                    if let Some((pr, evicted, handoff)) = promoted {
+                    if let Some((pr, evicted)) = promoted {
                         self.enqueue_evicted(evicted);
-                        if handoff {
-                            self.end_eviction_handoff();
-                        }
+                        drop(handoff_fence);
                         self.l2_promotions.fetch_add(1, Ordering::Relaxed);
                         return Ok(Some(GetResult {
                             len: out_buf.len(),
@@ -799,10 +782,8 @@ impl StorageEngine {
                     if cur_gen != miss_gen || cur_tomb_ts.is_some() {
                         continue;
                     }
-                    if self.eviction_pending.load(Ordering::SeqCst) != 0 {
-                        while self.eviction_pending.load(Ordering::SeqCst) != 0 {
-                            thread::yield_now();
-                        }
+                    if self.eviction_fence.try_write().is_none() {
+                        let _handoff_wait = self.eviction_fence.write();
                         continue;
                     }
                     self.misses.fetch_add(1, Ordering::Relaxed);
@@ -929,6 +910,7 @@ impl Drop for StorageEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nvme_tier::SpillWriteResult;
     use directkv_sys::crc32c_hw;
     use std::collections::HashMap;
     use std::sync::{Condvar, Mutex as StdMutex};
@@ -945,6 +927,7 @@ mod tests {
         released: bool,
         fail: bool,
         fail_delete: bool,
+        fail_spill_keys: HashSet<BlockKey>,
         block_read: Option<BlockKey>,
         read_blocked: bool,
         read_release: bool,
@@ -969,6 +952,7 @@ mod tests {
                     released: false,
                     fail,
                     fail_delete: false,
+                    fail_spill_keys: HashSet::new(),
                     block_read: None,
                     read_blocked: false,
                     read_release: false,
@@ -1017,6 +1001,10 @@ mod tests {
 
         fn set_fail_delete(&self, fail: bool) {
             self.state.lock().unwrap().fail_delete = fail;
+        }
+
+        fn fail_spill_key(&self, key: BlockKey) {
+            self.state.lock().unwrap().fail_spill_keys.insert(key);
         }
 
         fn release(&self) {
@@ -1085,6 +1073,51 @@ mod tests {
                 );
             }
             Ok(items.len())
+        }
+
+        fn write_spill_batch(&self, items: &[NvmeBatchItem<'_>]) -> SpillWriteResult {
+            let mut st = self.state.lock().unwrap();
+            st.writes += 1;
+            st.last_keys = items.iter().map(|i| i.key).collect();
+            self.cv.notify_all();
+            if st.fail {
+                return SpillWriteResult {
+                    settled: vec![false; items.len()],
+                    written: 0,
+                    error: Some(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "fake NVMe write failure",
+                    )),
+                };
+            }
+            while st.block && !st.released {
+                st = self.cv.wait(st).unwrap();
+            }
+            let mut settled = vec![false; items.len()];
+            let mut written = 0usize;
+            let mut error = None;
+            for (i, item) in items.iter().enumerate() {
+                if st.fail_spill_keys.contains(&item.key) {
+                    if error.is_none() {
+                        error = Some(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "fake partial NVMe spill failure",
+                        ));
+                    }
+                    continue;
+                }
+                st.store.insert(
+                    item.key,
+                    (item.payload.to_vec(), item.payload_crc32c, item.hlc_ts),
+                );
+                settled[i] = true;
+                written += 1;
+            }
+            SpillWriteResult {
+                settled,
+                written,
+                error,
+            }
         }
 
         fn read_one(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<Option<(u32, u64)>> {
@@ -1858,10 +1891,11 @@ mod tests {
         assert_eq!(engine.tombstone_ts(key), Some(200));
 
         // Skipping while an eviction handoff is open must preserve key state.
-        engine.eviction_pending.store(1, Ordering::SeqCst);
-        assert_eq!(engine.gc_key_states_with_cap(0), 0);
-        assert!(engine.key_state_total() >= 1);
-        engine.eviction_pending.store(0, Ordering::SeqCst);
+        {
+            let _handoff = engine.eviction_fence.read();
+            assert_eq!(engine.gc_key_states_with_cap(0), 0);
+            assert!(engine.key_state_total() >= 1);
+        }
 
         let removed = engine.gc_key_states_with_cap(0);
         assert!(removed >= 1, "absent tombstone state must be pruned");
@@ -1931,5 +1965,253 @@ mod tests {
         let gr = engine.get(active, &mut buf).unwrap().expect("active key");
         assert_eq!(gr.hlc_ts, 500);
         assert_eq!(buf, active_val);
+    }
+
+    struct EngineTempDir(std::path::PathBuf);
+    impl Drop for EngineTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn unique_engine_dir(tag: &str) -> (std::path::PathBuf, EngineTempDir) {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "dkv-engine-unit-{}-{}-{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        (dir.clone(), EngineTempDir(dir))
+    }
+
+    #[test]
+    fn p0_1_spill_migration_bypasses_gc_floor_and_live_key_survives_eviction() {
+        let (dir, _guard) = unique_engine_dir("spill-floor");
+        let slab = SlabConfig {
+            node_id: 1,
+            num_slots: 2,
+            max_payload_len: 4096,
+            subchunk_size: 65_536,
+            numa_node: None,
+            try_mlock: false,
+            shm_name: None,
+        };
+        let nvme = NvmeConfig {
+            path: dir.join("node.slab"),
+            extra_dirs: Vec::new(),
+            num_slots: 8,
+            max_payload_len: 4096,
+            queue_depth: 8,
+            numa_node: None,
+            remove_on_drop: false,
+            snapshot_every: 0,
+        };
+        let engine = Arc::new(
+            StorageEngine::open(StorageConfig {
+                slab,
+                nvme: Some(nvme),
+                spill_batch_size: 4,
+            })
+            .expect("engine"),
+        );
+        let key = test_key(300);
+        let value = test_payload(300, 256);
+        engine.put(key, &value, None, 100).unwrap();
+
+        // Durable GC floor advances past the live key's HLC.
+        engine.raise_gc_floor(200).unwrap();
+        assert_eq!(engine.gc_floor_hlc(), 200);
+
+        // Evict the live L1 key by filling the slab with newer keys.
+        for i in 0..8usize {
+            engine
+                .put(
+                    test_key(310 + i),
+                    &test_payload(310 + i, 256),
+                    None,
+                    300 + i as u64,
+                )
+                .unwrap();
+        }
+        engine
+            .flush_spills()
+            .expect("spill must persist the live key despite the GC floor");
+        assert!(
+            engine.slab.lookup_hint(key).is_none(),
+            "live key must have been evicted from L1"
+        );
+
+        let backend = engine.nvme.as_ref().expect("nvme backend");
+        assert!(
+            backend.contains(key),
+            "live key must be persisted to L2 despite floor > hlc"
+        );
+        let mut buf = Vec::new();
+        let gr = engine
+            .get(key, &mut buf)
+            .expect("get")
+            .expect("live key survives eviction + spill after GC floor advance");
+        assert_eq!(buf, value);
+        assert_eq!(gr.hlc_ts, 100);
+
+        // Client-originated public write_batch still enforces the durable floor.
+        let rejected = backend
+            .write_batch(&[NvmeBatchItem {
+                key: test_key(400),
+                payload: &value,
+                payload_crc32c: 0,
+                hlc_ts: 150,
+            }])
+            .expect("write_batch");
+        assert_eq!(
+            rejected, 0,
+            "stale below-floor client write must be rejected"
+        );
+    }
+
+    #[test]
+    fn p1_4_gc_key_state_handoff_fence_preserves_states_during_eviction_gap() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 1, 4);
+        let victim = test_key(500);
+        let victim_payload = test_payload(500, 256);
+        for i in 0..4usize {
+            let k = test_key(510 + i);
+            engine
+                .put(k, &test_payload(510 + i, 256), None, 110 + i as u64)
+                .unwrap();
+            engine.delete(k, 150 + i as u64).unwrap();
+        }
+        engine.flush_spills().unwrap();
+        // Victim is live in the single L1 slot so the next put evicts it.
+        engine.put(victim, &victim_payload, None, 100).unwrap();
+
+        let hook = EvictionGapHook::new();
+        *engine.eviction_gap_hook.lock() = Some(hook.clone());
+        let writer_engine = engine.clone();
+        let other = test_key(520);
+        let other_payload = test_payload(520, 256);
+        let writer = thread::spawn(move || writer_engine.put(other, &other_payload, None, 600));
+        assert!(
+            hook.wait_until_reached(Duration::from_secs(2)),
+            "writer must pause in the eviction handoff gap"
+        );
+
+        let before = engine.key_state_total();
+        assert_eq!(
+            engine.gc_key_states_with_cap(0),
+            0,
+            "GC must skip while an eviction handoff read fence is held"
+        );
+        assert_eq!(
+            engine.key_state_total(),
+            before,
+            "GC must not prune key state during the handoff gap"
+        );
+
+        hook.release();
+        writer.join().unwrap().expect("writer put");
+        engine.flush_spills().unwrap();
+
+        // After the handoff the victim is durable in L2 and its LWW state survives GC.
+        let removed = engine.gc_key_states_with_cap(0);
+        assert!(removed >= 1, "absent tombstone states must be prunable");
+        let mut buf = Vec::new();
+        let gr = engine
+            .get(victim, &mut buf)
+            .expect("get")
+            .expect("victim retained");
+        assert_eq!(buf, victim_payload);
+        assert_eq!(gr.hlc_ts, 100);
+    }
+
+    #[test]
+    fn p2_4_partial_spill_failure_releases_committed_and_keeps_failed_inflight() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 4, 4);
+        let good = test_key(600);
+        let bad = test_key(601);
+        let good_payload = test_payload(600, 256);
+        let bad_payload = test_payload(601, 256);
+        let gen1 = engine
+            .next_spill_gen
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        let gen2 = engine
+            .next_spill_gen
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        {
+            let mut map = engine.in_flight_spills.write();
+            let mut q = engine.spill_q.buf.lock();
+            map.insert(
+                good,
+                InFlightSpill {
+                    ev: EvictedBlock {
+                        key: good,
+                        payload_crc32c: crc32c_hw(&good_payload),
+                        payload: good_payload.clone(),
+                        hlc_ts: 100,
+                    },
+                    gen: gen1,
+                },
+            );
+            map.insert(
+                bad,
+                InFlightSpill {
+                    ev: EvictedBlock {
+                        key: bad,
+                        payload_crc32c: crc32c_hw(&bad_payload),
+                        payload: bad_payload.clone(),
+                        hlc_ts: 150,
+                    },
+                    gen: gen2,
+                },
+            );
+            q.push_back(good);
+            q.push_back(bad);
+        }
+        fake.fail_spill_key(bad);
+        engine.spill_q.cv.notify_one();
+        let err = engine
+            .flush_spills()
+            .expect_err("partial spill failure must surface an error");
+        assert!(
+            err.to_string().contains("failed") || err.to_string().contains("partial"),
+            "unexpected error: {err}"
+        );
+        {
+            let map = engine.in_flight_spills.read();
+            assert!(
+                !map.contains_key(&good),
+                "committed key must be released from in-flight spills"
+            );
+            assert!(
+                map.contains_key(&bad),
+                "failed key must remain pinned in in-flight spills"
+            );
+        }
+        {
+            let st = fake.state.lock().unwrap();
+            assert!(st.store.contains_key(&good));
+            assert!(!st.store.contains_key(&bad));
+        }
+        let mut buf = Vec::new();
+        let gr = engine
+            .get(good, &mut buf)
+            .unwrap()
+            .expect("good readable from L2");
+        assert_eq!(buf, good_payload);
+        assert_eq!(gr.hlc_ts, 100);
+        let mut buf2 = Vec::new();
+        let gr2 = engine
+            .get(bad, &mut buf2)
+            .unwrap()
+            .expect("failed key still served from in-flight buffer");
+        assert_eq!(buf2, bad_payload);
+        assert_eq!(gr2.hlc_ts, 150);
     }
 }

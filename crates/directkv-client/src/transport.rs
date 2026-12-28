@@ -129,6 +129,13 @@ pub const MAX_IDLE_PER_NODE: usize = 16;
 /// sockets are normally avoided; a pooled connection that still fails is
 /// retried once on a fresh TCP connection.
 pub const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Shared wall-clock deadline for one RPC including a pooled-connection retry,
+/// so a stalled pooled socket followed by a fresh retry cannot double the
+/// worst-case stall.
+pub const DEFAULT_RPC_DEADLINE: Duration = Duration::from_secs(3);
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+/// Minimum remaining budget required to even attempt the fresh retry.
+const MIN_RETRY_WINDOW: Duration = Duration::from_millis(10);
 
 struct PooledConn {
     stream: TcpStream,
@@ -139,6 +146,7 @@ pub struct TcpPool {
     pools: RwLock<HashMap<SocketAddr, Arc<Mutex<Vec<PooledConn>>>>>,
     max_idle_per_node: usize,
     idle_timeout: Duration,
+    rpc_deadline: Duration,
 }
 
 impl TcpPool {
@@ -151,6 +159,7 @@ impl TcpPool {
             pools: RwLock::new(HashMap::new()),
             max_idle_per_node,
             idle_timeout,
+            rpc_deadline: DEFAULT_RPC_DEADLINE,
         }
     }
 
@@ -164,20 +173,51 @@ impl TcpPool {
             .clone()
     }
 
-    fn connect_fresh(&self, addr: SocketAddr) -> io::Result<TcpStream> {
-        let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
-        tune_tcp_socket(&stream, Duration::from_secs(3), Duration::from_secs(3));
+    fn remaining_before(deadline: Instant) -> io::Result<Duration> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "RPC deadline exceeded",
+            ))
+        } else {
+            Ok(remaining)
+        }
+    }
+
+    fn apply_deadline(stream: &TcpStream, deadline: Instant) -> io::Result<()> {
+        let remaining = Self::remaining_before(deadline)?;
+        stream.set_read_timeout(Some(remaining))?;
+        stream.set_write_timeout(Some(remaining))?;
+        Ok(())
+    }
+
+    fn connect_fresh_before(&self, addr: SocketAddr, deadline: Instant) -> io::Result<TcpStream> {
+        let remaining = Self::remaining_before(deadline)?;
+        let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT.min(remaining))?;
+        tune_tcp_socket(&stream, remaining, remaining);
+        Self::apply_deadline(&stream, deadline)?;
         Ok(stream)
     }
 
     /// Check out a connection, reporting whether it came from the idle pool.
     fn checkout_inner(&self, addr: SocketAddr) -> io::Result<(TcpStream, bool)> {
+        let deadline = Instant::now() + self.rpc_deadline;
+        self.checkout_inner_before(addr, deadline)
+    }
+
+    fn checkout_inner_before(
+        &self,
+        addr: SocketAddr,
+        deadline: Instant,
+    ) -> io::Result<(TcpStream, bool)> {
         let bucket = self.get_bucket(addr);
         loop {
             let popped = bucket.lock().pop();
             match popped {
                 Some(conn) => {
                     if conn.idle_since.elapsed() < self.idle_timeout {
+                        Self::apply_deadline(&conn.stream, deadline)?;
                         return Ok((conn.stream, true));
                     }
                     // Expired idle socket: drop it and try the next/new one.
@@ -185,7 +225,7 @@ impl TcpPool {
                 None => break,
             }
         }
-        Ok((self.connect_fresh(addr)?, false))
+        Ok((self.connect_fresh_before(addr, deadline)?, false))
     }
 
     pub fn checkout(&self, addr: SocketAddr) -> io::Result<TcpStream> {
@@ -194,7 +234,8 @@ impl TcpPool {
 
     /// Run one RPC attempt. A pooled connection that fails before producing a
     /// valid response (e.g. the server closed an idle socket) is dropped and
-    /// retried ONCE on a freshly opened TCP connection.
+    /// retried ONCE on a freshly opened TCP connection, all within one shared
+    /// deadline so the retry cannot double the worst-case stall.
     fn rpc_with_retry<T>(
         &self,
         addr: SocketAddr,
@@ -203,14 +244,24 @@ impl TcpPool {
     where
         T: ResponseStatus,
     {
-        let (mut stream, from_pool) = self.checkout_inner(addr)?;
+        let deadline = Instant::now() + self.rpc_deadline;
+        let (mut stream, from_pool) = self.checkout_inner_before(addr, deadline)?;
+        Self::apply_deadline(&stream, deadline)?;
         let res = attempt(&mut stream);
         if res.is_ok() || !from_pool {
             return self.finish_rpc(addr, stream, res);
         }
         // Drop the stale pooled socket; never return it to the pool.
         drop(stream);
-        let mut fresh = self.connect_fresh(addr)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < MIN_RETRY_WINDOW {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "RPC deadline exceeded before retry",
+            ));
+        }
+        let mut fresh = self.connect_fresh_before(addr, deadline)?;
+        Self::apply_deadline(&fresh, deadline)?;
         let res = attempt(&mut fresh);
         self.finish_rpc(addr, fresh, res)
     }
@@ -770,6 +821,48 @@ mod tests {
         assert_eq!(out, payload);
         drop(pool);
         server.shutdown();
+    }
+
+    #[test]
+    fn pooled_retry_attempts_share_one_rpc_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut c1, _) = listener.accept().unwrap();
+            let mut hdr = [0u8; DATA_HEADER_LEN];
+            c1.read_exact(&mut hdr).unwrap();
+            // Keep the pooled connection stalled past the client's deadline.
+            std::thread::sleep(Duration::from_millis(450));
+            listener.set_nonblocking(true).unwrap();
+            let second_attempt = listener.accept().is_ok();
+            drop(c1);
+            second_attempt
+        });
+        let mut pool = TcpPool::new(2);
+        pool.rpc_deadline = Duration::from_millis(200);
+        let s1 = pool.checkout(addr).expect("connect pooled socket");
+        pool.checkin(addr, s1);
+        assert_eq!(pool.get_bucket(addr).lock().len(), 1);
+
+        let started = Instant::now();
+        let mut out = Vec::new();
+        let err = pool
+            .rpc_get(addr, 1, BlockKey::ZERO, &mut out)
+            .expect_err("stalled pooled attempt must respect the shared deadline");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::TimedOut,
+            "unexpected error: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "retry must not reset/double the RPC deadline: elapsed {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !server.join().unwrap(),
+            "no fresh retry connection may be opened after the shared deadline expires"
+        );
     }
 
     #[test]

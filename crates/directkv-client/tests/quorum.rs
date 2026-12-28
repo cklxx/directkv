@@ -397,6 +397,69 @@ fn l0_cache_ttl_config_expires_stale_client_entries() {
 }
 
 #[test]
+fn tombstone_repair_treats_delete_not_found_with_matching_tombstone_as_success() {
+    let node1 = start_node(1, Vec::new());
+    let seed = node1.control_addr();
+    let node2 = start_node(2, vec![seed]);
+    let nodes = [node1, node2];
+
+    let mut cfg = ClientConfig::new(vec![seed]);
+    cfg.replication_factor = 2;
+    cfg.write_quorum = 2;
+    cfg.read_quorum = 2;
+    cfg.transport_mode = TransportMode::TcpOnly;
+    let client = DirectKvClient::connect(cfg).expect("connect");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while client.alive_nodes() < 2 && Instant::now() < deadline {
+        let _ = client.refresh_topology();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(client.alive_nodes(), 2);
+
+    let key = BlockKey::from_bytes(920, b"idempotent-tombstone-repair");
+    let ring = client.ring_snapshot();
+    let replicas = ring.preference_list(key, 2);
+    assert_eq!(replicas.len, 2);
+    let tomb_node = nodes
+        .iter()
+        .find(|n| n.node_id == replicas.ids[0])
+        .expect("replica 0 node");
+    let empty_node = nodes
+        .iter()
+        .find(|n| n.node_id == replicas.ids[1])
+        .expect("replica 1 node");
+    let tomb_ts = u64::MAX - 11;
+    // Winning replica has a tombstone but no value; the other replica has
+    // neither key nor tombstone (NotFound hlc=0). Repairing the other replica
+    // with Delete at tomb_ts sets its tombstone but returns NotFound + matching
+    // tombstone HLC, which must count as a successful read-repair.
+    assert!(!tomb_node.storage.delete(key, tomb_ts).unwrap());
+    assert_eq!(tomb_node.storage.tombstone_ts(key), Some(tomb_ts));
+    assert_eq!(empty_node.storage.tombstone_ts(key), None);
+
+    let repairs_before = client
+        .metrics
+        .read_repairs
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let mut out = vec![0xAAu8; 8];
+    assert!(client
+        .get_quorum_with_repair(key, &mut out)
+        .expect("tombstone quorum read succeeds")
+        .is_none());
+    assert!(out.is_empty());
+    assert_eq!(empty_node.storage.tombstone_ts(key), Some(tomb_ts));
+    assert_eq!(
+        client
+            .metrics
+            .read_repairs
+            .load(std::sync::atomic::Ordering::Relaxed),
+        repairs_before + 1,
+        "idempotent NotFound delete with matching tombstone must count as a repair"
+    );
+    client.shutdown();
+}
+
+#[test]
 fn single_read_surfaces_storage_error_instead_of_false_not_found() {
     let node = start_node(1, Vec::new());
     let seed = node.control_addr();

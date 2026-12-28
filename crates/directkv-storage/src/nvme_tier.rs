@@ -46,10 +46,28 @@ pub struct NvmeConfig {
     pub snapshot_every: u64,
 }
 
+/// Per-item outcome of an internal L1->L2 spill batch write.
+///
+/// `settled[i]` is true when item `i` was durably persisted OR definitively
+/// rejected as superseded by durable newer state (so it is safe to drop from
+/// the in-flight spill map). Unsettled items must stay in-flight and be
+/// surfaced through `error`. `written` counts actually persisted items.
+#[derive(Debug, Default)]
+pub struct SpillWriteResult {
+    pub settled: Vec<bool>,
+    pub written: usize,
+    pub error: Option<io::Error>,
+}
+
 /// Common storage surface used by [`crate::engine::StorageEngine`], implemented
 /// by both a single [`NvmeTier`] and a multi-disk [`crate::striped::NvmeStripedTier`].
 pub trait NvmeBackend: Send + Sync {
     fn write_batch(&self, items: &[NvmeBatchItem<'_>]) -> io::Result<usize>;
+    /// Internal spill migration: like `write_batch` but exempt from the durable
+    /// GC HLC floor, since live L1 blocks predating the floor must still be
+    /// able to migrate to L2. Returns per-item outcomes so partial failures are
+    /// never silently deleted from the in-flight spill map.
+    fn write_spill_batch(&self, items: &[NvmeBatchItem<'_>]) -> SpillWriteResult;
     fn read_one(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<Option<(u32, u64)>>;
     fn delete(&self, key: BlockKey, hlc_ts: u64) -> io::Result<bool>;
     fn stats(&self) -> NvmeStats;
@@ -71,6 +89,9 @@ pub trait NvmeBackend: Send + Sync {
 impl NvmeBackend for NvmeTier {
     fn write_batch(&self, items: &[NvmeBatchItem<'_>]) -> io::Result<usize> {
         NvmeTier::write_batch(self, items)
+    }
+    fn write_spill_batch(&self, items: &[NvmeBatchItem<'_>]) -> SpillWriteResult {
+        NvmeTier::write_spill_batch(self, items)
     }
     fn read_one(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<Option<(u32, u64)>> {
         NvmeTier::read_one(self, key, out_buf)
@@ -466,6 +487,10 @@ fn gc_lww_with_cap(
 
 impl NvmeTier {
     pub fn open(config: NvmeConfig) -> io::Result<Self> {
+        Self::open_inner(config, false)
+    }
+
+    fn open_inner(config: NvmeConfig, fail_new_slab_dir_sync: bool) -> io::Result<Self> {
         let geom = compute_geometry(&config)?;
         if let Some(parent) = config.path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -492,7 +517,27 @@ impl NvmeTier {
                 }
             }
         }
+        let slab_existed = match std::fs::metadata(&config.path) {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
         let (fd, is_direct) = IoUringEngine::open_direct_file(&path_str, geom.prealloc_bytes)?;
+        if !slab_existed {
+            let sync_res = if fail_new_slab_dir_sync {
+                Err(io::Error::other(
+                    "injected new slab parent dir sync_all failure",
+                ))
+            } else {
+                index_log::sync_parent_dir_for(&config.path)
+            };
+            if let Err(e) = sync_res {
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                }
+                return Err(e);
+            }
+        }
         match Self::open_with_fd(config, fd, is_direct, geom) {
             Ok(tier) => Ok(tier),
             Err(e) => {
@@ -815,6 +860,36 @@ impl NvmeTier {
 
     /// Write a batch of KV blocks to NVMe in a single `io_uring_enter` syscall with `O_DIRECT`.
     pub fn write_batch(&self, items: &[NvmeBatchItem<'_>]) -> io::Result<usize> {
+        let mut settled = vec![false; items.len()];
+        let mut written = 0usize;
+        self.write_batch_impl(items, false, &mut settled, &mut written)?;
+        Ok(written)
+    }
+
+    /// Internal L1->L2 spill migration: exempt from the durable GC HLC floor so
+    /// live L1 blocks older than a floor raised by key-state GC still persist.
+    /// Per-item settled outcomes let the spiller keep uncommitted in-flight
+    /// entries fail-closed instead of silently dropping them.
+    pub fn write_spill_batch(&self, items: &[NvmeBatchItem<'_>]) -> SpillWriteResult {
+        let mut settled = vec![false; items.len()];
+        let mut written = 0usize;
+        let error = self
+            .write_batch_impl(items, true, &mut settled, &mut written)
+            .err();
+        SpillWriteResult {
+            settled,
+            written,
+            error,
+        }
+    }
+
+    fn write_batch_impl(
+        &self,
+        items: &[NvmeBatchItem<'_>],
+        allow_older_than_floor: bool,
+        settled: &mut [bool],
+        written_total: &mut usize,
+    ) -> io::Result<()> {
         if self.io_dead.load(Ordering::Acquire) {
             return Err(Self::io_dead_error());
         }
@@ -828,17 +903,23 @@ impl NvmeTier {
             ));
         }
         if items.is_empty() {
-            return Ok(0);
+            return Ok(());
+        }
+        if settled.len() != items.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "settled outcome slice length mismatch",
+            ));
         }
         let mut lww = self.lww.lock();
         let floor_hlc = self.gc_floor_hlc.load(Ordering::Acquire);
 
         // Enforce LWW ordering defensively and collapse duplicate keys within
         // the batch to the final accepted item.
-        let mut accepted: Vec<&NvmeBatchItem<'_>> = Vec::with_capacity(items.len());
+        let mut accepted: Vec<(usize, &NvmeBatchItem<'_>)> = Vec::with_capacity(items.len());
         let mut accepted_pos: HashMap<BlockKey, usize> = HashMap::with_capacity(items.len());
         let mut pending: HashMap<BlockKey, LwwState> = HashMap::with_capacity(items.len());
-        for item in items {
+        for (orig_idx, item) in items.iter().enumerate() {
             if item.payload.len() > self.config.max_payload_len {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -849,10 +930,16 @@ impl NvmeTier {
                 .get(&item.key)
                 .copied()
                 .unwrap_or_else(|| lww.get(&item.key).copied().unwrap_or_default());
-            let stale = (floor_hlc > 0 && item.hlc_ts <= floor_hlc)
+            let floor_stale = !allow_older_than_floor && floor_hlc > 0 && item.hlc_ts <= floor_hlc;
+            let stale = floor_stale
                 || state.tombstone_ts.is_some_and(|ts| item.hlc_ts <= ts)
                 || item.hlc_ts < state.last_hlc;
             if stale {
+                if allow_older_than_floor && !floor_stale {
+                    // Durable NVMe state already supersedes this spill item;
+                    // it is safe for the spiller to stop tracking it.
+                    settled[orig_idx] = true;
+                }
                 continue;
             }
             pending.insert(
@@ -863,17 +950,16 @@ impl NvmeTier {
                 },
             );
             if let Some(&pos) = accepted_pos.get(&item.key) {
-                accepted[pos] = item;
+                accepted[pos] = (orig_idx, item);
             } else {
                 accepted_pos.insert(item.key, accepted.len());
-                accepted.push(item);
+                accepted.push((orig_idx, item));
             }
         }
         if accepted.is_empty() {
-            return Ok(0);
+            return Ok(());
         }
 
-        let mut written = 0usize;
         let mut cursor = 0usize;
         while cursor < accepted.len() {
             let mut guard = self.worker.lock();
@@ -887,7 +973,7 @@ impl NvmeTier {
             // 1. Prepare DMA buffers + validate ingress CRCs BEFORE mutating
             //    any slot/free-list/WAL state.
             let mut io_lens = Vec::with_capacity(chunk_len);
-            for (i, item) in chunk.iter().enumerate() {
+            for (i, &(_, item)) in chunk.iter().enumerate() {
                 let buf_ptr = unsafe { guard.dma_pool.as_mut_ptr().add(i * self.slot_bytes) };
                 let payload_dst = unsafe { buf_ptr.add(DISK_HEADER_OFFSET) };
                 let crc = unsafe {
@@ -1078,7 +1164,7 @@ impl NvmeTier {
             let mut records: Vec<IndexRecord> = chunk
                 .iter()
                 .enumerate()
-                .map(|(i, item)| {
+                .map(|(i, &(_, item))| {
                     IndexRecord::upsert_hlc(
                         0,
                         item.key,
@@ -1115,7 +1201,8 @@ impl NvmeTier {
                     st.tombstone_ts = None;
                     guard.age_clock = guard.age_clock.wrapping_add(1);
                     guard.slot_age[slot] = guard.age_clock;
-                    written += 1;
+                    *written_total += 1;
+                    settled[chunk[i].0] = true;
                     self.total_writes.fetch_add(1, Ordering::Relaxed);
                     self.total_bytes_written
                         .fetch_add(io_lens[i] as u64, Ordering::Relaxed);
@@ -1137,7 +1224,7 @@ impl NvmeTier {
         }
         self.gc_lww_locked(&mut log, &mut lww, MAX_LWW_STATES);
         self.compact_if_needed(&mut log, &lww);
-        Ok(written)
+        Ok(())
     }
 
     /// Read a single KV block from NVMe via `io_uring` `O_DIRECT` and verify end-to-end CRC32C.
@@ -1146,6 +1233,9 @@ impl NvmeTier {
             return Err(Self::io_dead_error());
         }
         let mut guard = self.worker.lock();
+        if self.io_dead.load(Ordering::Acquire) {
+            return Err(Self::io_dead_error());
+        }
         let entry = match self.index.read().get(&key).copied() {
             Some(e) => e,
             None => return Ok(None),
@@ -1209,6 +1299,9 @@ impl NvmeTier {
             return Err(Self::io_dead_error());
         }
         let mut guard = self.worker.lock();
+        if self.io_dead.load(Ordering::Acquire) {
+            return Err(Self::io_dead_error());
+        }
         let locs: Vec<Option<NvmeIndexEntry>> = {
             let idx = self.index.read();
             keys.iter().map(|k| idx.get(k).copied()).collect()
@@ -1301,6 +1394,9 @@ impl NvmeTier {
         }
         let mut results = vec![None; keys.len()];
         let mut guard = self.worker.lock();
+        if self.io_dead.load(Ordering::Acquire) {
+            return Err(Self::io_dead_error());
+        }
         let locs: Vec<Option<NvmeIndexEntry>> = {
             let idx = self.index.read();
             keys.iter().map(|k| idx.get(k).copied()).collect()
@@ -2326,5 +2422,240 @@ mod tests {
             .expect("fresh zero-byte slab without sidecars works");
         tier.write_batch(&[batch_item(key, &payload, 10)]).unwrap();
         assert!(tier.contains(key));
+    }
+
+    #[test]
+    fn p0_1_spill_batch_bypasses_gc_floor_while_public_write_batch_enforces_it() {
+        let (dir, _guard) = unique_dir("spill-floor-tier");
+        let cfg = small_cfg(dir.join("node.slab"), 8, 0);
+        let tier = NvmeTier::open(cfg).unwrap();
+        let payload = sample_payload(7);
+        tier.advance_gc_floor_hlc(200).unwrap();
+        let key = BlockKey::new(0x71, 3);
+
+        assert_eq!(
+            tier.write_batch(&[batch_item(key, &payload, 100)]).unwrap(),
+            0,
+            "public write_batch must reject below-floor client writes"
+        );
+        assert!(!tier.contains(key));
+
+        let res = tier.write_spill_batch(&[batch_item(key, &payload, 100)]);
+        assert!(res.error.is_none());
+        assert_eq!(res.written, 1);
+        assert_eq!(res.settled, vec![true]);
+        assert!(tier.contains(key));
+        let mut buf = Vec::new();
+        let (crc, hlc) = tier
+            .read_one(key, &mut buf)
+            .unwrap()
+            .expect("spilled key readable");
+        assert_eq!(buf, payload);
+        assert_eq!(hlc, 100);
+        assert_ne!(crc, 0);
+    }
+
+    #[test]
+    fn post_commit_compact_failure_does_not_fail_write_batch_and_survives_restart() {
+        let (dir, _guard) = unique_dir("compact-iso-unit");
+        let path = dir.join("node.slab");
+        let cfg = small_cfg(path, 64, 4);
+        let keys: Vec<BlockKey> = (0..8)
+            .map(|i| BlockKey::new(0x500 + i as u64, 0xAA))
+            .collect();
+        let payloads: Vec<Vec<u8>> = (0..8).map(|i| sample_payload(i as u8)).collect();
+        let log_path = crate::index_log::log_path_for(&cfg.path);
+        let snap_path = crate::index_log::snapshot_path_for(&cfg.path);
+
+        {
+            let tier = NvmeTier::open(cfg.clone()).unwrap();
+            tier.log.lock().faults.fail_snapshot_rename = true;
+            let refs: Vec<NvmeBatchItem<'_>> = keys[..4]
+                .iter()
+                .zip(payloads[..4].iter())
+                .enumerate()
+                .map(|(i, (k, p))| NvmeBatchItem {
+                    key: *k,
+                    payload: p,
+                    payload_crc32c: 0,
+                    hlc_ts: 100 + i as u64,
+                })
+                .collect();
+            let written = tier
+                .write_batch(&refs)
+                .expect("post-commit compact failure must not fail committed write_batch");
+            assert_eq!(written, 4);
+            assert_eq!(tier.stats().compact_errors, 1);
+            assert!(!tier.is_poisoned());
+            assert_eq!(
+                std::fs::metadata(&log_path).unwrap().len(),
+                (4 * crate::index_log::INDEX_RECORD_LEN) as u64,
+                "WAL must stay intact when compaction fails"
+            );
+            assert!(
+                !snap_path.exists(),
+                "failed rename must clean up the temporary snapshot"
+            );
+        }
+
+        // Reopen recovers all 4 committed keys via the intact WAL.
+        let reopened = NvmeTier::open(cfg.clone()).unwrap();
+        assert_eq!(reopened.stats().stored_keys, 4);
+        let mut buf = Vec::new();
+        for i in 0..4 {
+            reopened
+                .read_one(keys[i], &mut buf)
+                .unwrap()
+                .expect("committed key recovered from WAL");
+            assert_eq!(buf, payloads[i]);
+        }
+
+        // With the fault flag cleared on the fresh tier, the next compaction succeeds.
+        let refs: Vec<NvmeBatchItem<'_>> = keys[4..8]
+            .iter()
+            .zip(payloads[4..8].iter())
+            .enumerate()
+            .map(|(i, (k, p))| NvmeBatchItem {
+                key: *k,
+                payload: p,
+                payload_crc32c: 0,
+                hlc_ts: 104 + i as u64,
+            })
+            .collect();
+        reopened.write_batch(&refs).unwrap();
+        assert!(
+            snap_path.is_file(),
+            "compaction should succeed once unblocked"
+        );
+        assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
+        drop(reopened);
+
+        let after = NvmeTier::open(cfg).unwrap();
+        assert_eq!(after.stats().stored_keys, 8);
+        for i in 0..8 {
+            after
+                .read_one(keys[i], &mut buf)
+                .unwrap()
+                .expect("key recovered after compaction");
+            assert_eq!(buf, payloads[i]);
+        }
+    }
+
+    #[test]
+    fn p2_1_io_dead_rechecked_after_worker_lock_for_read_paths() {
+        for mode in 0..3u8 {
+            let tag = match mode {
+                0 => "read-one-dead",
+                1 => "read-verify-dead",
+                _ => "read-batch-dead",
+            };
+            let (dir, _guard) = unique_dir(tag);
+            let tier = std::sync::Arc::new(
+                NvmeTier::open(small_cfg(dir.join("node.slab"), 4, 0)).unwrap(),
+            );
+            let k0 = BlockKey::new(11, 11);
+            let p0 = sample_payload(11);
+            tier.write_batch(&[batch_item(k0, &p0, 10)]).unwrap();
+
+            let holder = tier.worker.lock();
+            let runner = tier.clone();
+            let handle = std::thread::spawn(move || -> io::Result<()> {
+                match mode {
+                    0 => {
+                        let mut buf = Vec::new();
+                        runner.read_one(k0, &mut buf).map(|_| ())
+                    }
+                    1 => {
+                        let mut scratch = Vec::new();
+                        runner.read_batch_verify(&[k0], &mut scratch).map(|_| ())
+                    }
+                    _ => runner.read_batch(&[k0]).map(|_| ()),
+                }
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            tier.mark_io_dead();
+            drop(holder);
+            let err = handle
+                .join()
+                .unwrap()
+                .expect_err("lock-blocked read must fail closed after mark_io_dead");
+            assert!(
+                err.to_string().contains("poisoned"),
+                "mode {mode}: unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn p2_3_new_slab_creation_fsyncs_parent_dir_and_propagates_failure() {
+        let (dir, _guard) = unique_dir("slab-dirsync");
+        let path = dir.join("node.slab");
+        let cfg = small_cfg(path.clone(), 4, 0);
+        let err = NvmeTier::open_inner(cfg.clone(), true)
+            .err()
+            .expect("injected new-slab parent dir fsync failure must propagate");
+        assert!(err.to_string().contains("injected new slab parent dir"));
+        // A subsequent open sees the existing slab and skips creation sync.
+        let tier = NvmeTier::open_inner(cfg, true).expect("existing slab skips create sync");
+        assert!(!tier.is_poisoned());
+    }
+
+    #[test]
+    fn p2_4_striped_spill_batch_surfaces_per_disk_settled_outcomes() {
+        let (dir, _guard) = unique_dir("striped-spill-partial");
+        let d0 = dir.join("d0");
+        let d1 = dir.join("d1");
+        std::fs::create_dir_all(&d0).unwrap();
+        std::fs::create_dir_all(&d1).unwrap();
+        let striped = NvmeStripedTier::open(make_cfg(d0.join("node.slab"), vec![d1])).unwrap();
+        assert_eq!(striped.disk_count(), 2);
+        let mut k0 = None;
+        let mut k1 = None;
+        for i in 0..1000u64 {
+            let k = BlockKey::new(0x900 + i, 0x1234);
+            match striped.placement_disk(k) {
+                0 if k0.is_none() => k0 = Some(k),
+                1 if k1.is_none() => k1 = Some(k),
+                _ => {}
+            }
+            if k0.is_some() && k1.is_some() {
+                break;
+            }
+        }
+        let (k0, k1) = (k0.unwrap(), k1.unwrap());
+        let p0 = sample_payload(1);
+        let p1 = sample_payload(2);
+        let bad_disk = striped.placement_disk(k1);
+        striped.tier(bad_disk).log.lock().faults.fail_append_sync = true;
+        let items = [
+            NvmeBatchItem {
+                key: k0,
+                payload: &p0,
+                payload_crc32c: 0,
+                hlc_ts: 10,
+            },
+            NvmeBatchItem {
+                key: k1,
+                payload: &p1,
+                payload_crc32c: 0,
+                hlc_ts: 20,
+            },
+        ];
+        let res = NvmeBackend::write_spill_batch(&striped, &items);
+        assert!(res.error.is_some(), "poisoned disk must surface an error");
+        assert!(
+            res.settled[0],
+            "key on healthy disk must be settled/committed"
+        );
+        assert!(!res.settled[1], "key on failed disk must remain unsettled");
+        assert_eq!(res.written, 1);
+        assert!(striped.contains(k0));
+        assert!(!striped.contains(k1));
+        let mut buf = Vec::new();
+        striped
+            .read_one(k0, &mut buf)
+            .unwrap()
+            .expect("healthy disk key readable");
+        assert_eq!(buf, p0);
     }
 }

@@ -859,7 +859,13 @@ impl DirectKvClient {
                 let target = &responses[si];
                 let req_id = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
                 if let Ok(resp) = self.tcp.rpc_delete(target.addr, req_id, key, best_hlc) {
-                    if DataStatus::from_u16(resp.status) == DataStatus::Ok {
+                    let status = DataStatus::from_u16(resp.status);
+                    if status == DataStatus::Ok
+                        || (status == DataStatus::NotFound && resp.hlc_ts >= best_hlc)
+                    {
+                        // Delete is idempotent: NotFound carrying a matching or
+                        // newer tombstone means the target already has the
+                        // winning tombstone state.
                         self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
                     }
                 }

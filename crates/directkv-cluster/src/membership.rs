@@ -90,13 +90,21 @@ impl MembershipTable {
     /// Merge a remote member descriptor using SWIM incarnation CRDT rules:
     /// - Higher incarnation always wins.
     /// - Equal incarnation: Dead > Suspect > Alive.
+    /// - Direct-contact Alive from a restarted node rejoins a Suspect/Dead entry
+    ///   at equal incarnation; Alive endpoints cannot be hijacked at equal
+    ///   incarnation.
     /// - If someone suspects/kills US, we refute by incrementing our own incarnation!
-    pub fn merge_member(&self, desc: NodeDescriptor, direct_contact: bool) {
+    ///
+    /// Returns true when the descriptor was accepted (timers were refreshed);
+    /// false when rejected.
+    pub fn merge_member(&self, desc: NodeDescriptor, direct_contact: bool) -> bool {
         let mut g = self.inner.write();
         let now = Instant::now();
-        if merge_one_locked(&mut g, desc, direct_contact, now) {
+        let outcome = merge_one_locked(&mut g, desc, direct_contact, now);
+        if outcome.changed {
             bump_epoch_locked(&mut g);
         }
+        outcome.accepted
     }
 
     /// Merge a batch of descriptors (from an `Ack` or `SnapshotResp`) holding the
@@ -114,7 +122,7 @@ impl MembershipTable {
         let mut any_changed = false;
         for m in members {
             let direct = direct_id.is_some_and(|id| id == m.node_id);
-            any_changed |= merge_one_locked(&mut g, m, direct, now);
+            any_changed |= merge_one_locked(&mut g, m, direct, now).changed;
         }
         if any_changed {
             bump_epoch_locked(&mut g);
@@ -280,53 +288,82 @@ fn try_evict_oldest_locked(g: &mut TableInner, status: NodeStatus) -> bool {
     }
 }
 
-/// Merge one descriptor into the table. Returns `true` when the ring contents
-/// changed and vnodes must be rebuilt by the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MergeOutcome {
+    accepted: bool,
+    changed: bool,
+}
+
+impl MergeOutcome {
+    const REJECTED: Self = Self {
+        accepted: false,
+        changed: false,
+    };
+}
+
+fn endpoint_fields_differ(a: &NodeDescriptor, b: &NodeDescriptor) -> bool {
+    a.control_addr != b.control_addr
+        || a.data_addr != b.data_addr
+        || a.arena_id != b.arena_id
+        || a.shm_name != b.shm_name
+}
+
+/// Merge one descriptor into the table.
 fn merge_one_locked(
     g: &mut TableInner,
     desc: NodeDescriptor,
     direct_contact: bool,
     now: Instant,
-) -> bool {
+) -> MergeOutcome {
     let self_id = g.self_id;
     if desc.node_id == self_id {
         // Reject descriptors that would saturate/wrap incarnation arithmetic.
         if desc.incarnation == u64::MAX {
-            return false;
+            return MergeOutcome::REJECTED;
         }
         let Some(me) = g.ring.nodes.get_mut(&self_id) else {
-            return false;
+            return MergeOutcome::REJECTED;
         };
         if desc.status != NodeStatus::Alive {
             // Refute suspicion only when it is at least as fresh as our state.
             if desc.incarnation >= me.incarnation {
                 me.incarnation = desc.incarnation.saturating_add(1);
                 me.status = NodeStatus::Alive;
-                return true;
+                return MergeOutcome {
+                    accepted: true,
+                    changed: true,
+                };
             }
-            return false;
+            return MergeOutcome::REJECTED;
         }
-        if desc.incarnation > me.incarnation {
-            // A peer still remembers an older Alive incarnation for us (e.g. we
-            // restarted). Outbid it so peers accept our new descriptor instead
-            // of wedging on the stale high incarnation.
+        let self_endpoint_differs = endpoint_fields_differ(me, &desc);
+        if desc.incarnation > me.incarnation
+            || (desc.incarnation == me.incarnation && self_endpoint_differs)
+        {
+            // A peer still remembers an older Alive incarnation (or endpoint)
+            // for us (e.g. we restarted with a fresh socket). Outbid it so
+            // peers accept our new descriptor instead of wedging on the stale
+            // high incarnation / endpoint.
             me.incarnation = desc.incarnation.saturating_add(1);
             me.status = NodeStatus::Alive;
-            return true;
+            return MergeOutcome {
+                accepted: true,
+                changed: true,
+            };
         }
-        return false;
+        return MergeOutcome::REJECTED;
     }
 
     let prev = g.ring.nodes.get(&desc.node_id).cloned();
-    if prev.is_none()
-        && g.ring
-            .nodes
-            .values()
-            .any(|m| m.node_id != desc.node_id && m.control_addr == desc.control_addr)
+    if g.ring
+        .nodes
+        .values()
+        .any(|m| m.node_id != desc.node_id && m.control_addr == desc.control_addr)
     {
-        // One control endpoint may only own one node identity, so a single
-        // spoofed source cannot fill the bounded table with fake node_ids.
-        return false;
+        // One control endpoint may only own one node identity for ALL merges,
+        // so neither new spoofed IDs nor an existing node can take an endpoint
+        // already owned by another node_id.
+        return MergeOutcome::REJECTED;
     }
     if prev.is_none() && g.ring.nodes.len() >= MAX_MEMBERS {
         // Bounded table: reclaim the oldest Dead entry first. Verified direct
@@ -336,42 +373,44 @@ fn merge_one_locked(
             let _ = try_evict_oldest_locked(g, NodeStatus::Suspect);
         }
         if g.ring.nodes.len() >= MAX_MEMBERS {
-            return false;
+            return MergeOutcome::REJECTED;
         }
     }
+    let endpoint_changed = prev
+        .as_ref()
+        .is_some_and(|cur| endpoint_fields_differ(cur, &desc));
     let accept = match &prev {
         None => true,
         Some(cur) => {
             if desc.incarnation > cur.incarnation {
                 true
             } else if desc.incarnation == cur.incarnation {
-                status_rank(desc.status) > status_rank(cur.status)
-                    || (direct_contact
-                        && desc.status == NodeStatus::Alive
-                        && cur.status == NodeStatus::Alive)
+                if endpoint_changed && cur.status == NodeStatus::Alive {
+                    // Existing live node: reject equal-incarnation endpoint
+                    // hijack from a fresh socket.
+                    false
+                } else {
+                    // Equal incarnation: Dead > Suspect > Alive, plus direct
+                    // contact Alive lets a restarted Suspect/Dead entry rejoin.
+                    status_rank(desc.status) > status_rank(cur.status)
+                        || (direct_contact && desc.status == NodeStatus::Alive)
+                }
             } else {
                 false
             }
         }
     };
-
-    if direct_contact && desc.status == NodeStatus::Alive {
-        g.last_heard.insert(desc.node_id, now);
-        g.suspect_since.remove(&desc.node_id);
-        g.dead_since.remove(&desc.node_id);
-    }
-
     if !accept {
-        return false;
+        return MergeOutcome::REJECTED;
     }
 
     let higher_incarnation = prev
         .as_ref()
         .is_none_or(|cur| desc.incarnation > cur.incarnation);
     if desc.status == NodeStatus::Alive {
-        if higher_incarnation {
-            // Higher-incarnation Alive is a refutation of prior suspicion/death:
-            // reset the liveness timestamp instead of leaving a stale entry.
+        if direct_contact || higher_incarnation {
+            // Direct contact or higher-incarnation Alive refutation resets the
+            // liveness timestamp instead of leaving a stale entry.
             g.last_heard.insert(desc.node_id, now);
         } else {
             g.last_heard.entry(desc.node_id).or_insert(now);
@@ -385,11 +424,13 @@ fn merge_one_locked(
         g.dead_since.entry(desc.node_id).or_insert(now);
     }
 
-    if prev.as_ref().is_none_or(|cur| cur != &desc) {
+    let changed = prev.as_ref().is_none_or(|cur| cur != &desc);
+    if changed {
         g.ring.nodes.insert(desc.node_id, desc);
-        true
-    } else {
-        false
+    }
+    MergeOutcome {
+        accepted: true,
+        changed,
     }
 }
 
@@ -646,5 +687,114 @@ mod tests {
         assert!(!g.last_heard.contains_key(&2));
         assert!(!g.suspect_since.contains_key(&2));
         assert!(!g.dead_since.contains_key(&2));
+    }
+
+    #[test]
+    fn duplicate_control_addr_is_rejected_for_existing_node_ids_too() {
+        let t = table();
+        let addr_a: SocketAddr = "127.0.0.1:24001".parse().unwrap();
+        let addr_b: SocketAddr = "127.0.0.1:24002".parse().unwrap();
+        let mut node2 = desc(2, 1, NodeStatus::Alive);
+        node2.control_addr = addr_a;
+        let mut node3 = desc(3, 1, NodeStatus::Alive);
+        node3.control_addr = addr_b;
+        assert!(t.merge_member(node2.clone(), false));
+        assert!(t.merge_member(node3, false));
+        assert_eq!(t.ring_snapshot().get_node(2).unwrap().control_addr, addr_a);
+        assert_eq!(t.ring_snapshot().get_node(3).unwrap().control_addr, addr_b);
+
+        // Existing node2 cannot take node3's control_addr even at higher incarnation.
+        let mut hijack = node2;
+        hijack.incarnation = 5;
+        hijack.control_addr = addr_b;
+        assert!(
+            !t.merge_member(hijack, true),
+            "existing node_id must not steal another member's control_addr"
+        );
+        let snap = t.ring_snapshot();
+        assert_eq!(snap.get_node(2).unwrap().control_addr, addr_a);
+        assert_eq!(snap.get_node(2).unwrap().incarnation, 1);
+        assert_eq!(snap.get_node(3).unwrap().control_addr, addr_b);
+    }
+
+    #[test]
+    fn alive_node_endpoint_hijack_at_equal_incarnation_is_rejected_without_timer_refresh() {
+        let t = table();
+        let original = desc(2, 1, NodeStatus::Alive);
+        assert!(t.merge_member(original.clone(), true));
+        let stale = Instant::now() - Duration::from_secs(30);
+        t.set_last_heard(2, stale);
+
+        let mut hijacked = original.clone();
+        hijacked.control_addr = "127.0.0.1:25001".parse().unwrap();
+        hijacked.data_addr = "127.0.0.1:26001".parse().unwrap();
+        hijacked.arena_id = 999;
+        hijacked.shm_name = "/hijacked".into();
+        assert!(
+            !t.merge_member(hijacked.clone(), true),
+            "equal-incarnation endpoint change of an Alive node must be rejected"
+        );
+        let snap = t.ring_snapshot();
+        let kept = snap.get_node(2).unwrap();
+        assert_eq!(kept.control_addr, original.control_addr);
+        assert_eq!(kept.data_addr, original.data_addr);
+        assert_eq!(kept.arena_id, original.arena_id);
+        assert_eq!(kept.shm_name, original.shm_name);
+        assert_eq!(
+            t.last_heard_at(2),
+            Some(stale),
+            "rejected descriptor must not refresh liveness timers"
+        );
+
+        // Strictly higher incarnation may legitimately move the endpoint.
+        hijacked.incarnation = 2;
+        assert!(t.merge_member(hijacked.clone(), true));
+        let snap = t.ring_snapshot();
+        let moved = snap.get_node(2).unwrap();
+        assert_eq!(moved.control_addr, hijacked.control_addr);
+        assert_eq!(moved.incarnation, 2);
+        assert_eq!(moved.arena_id, 999);
+    }
+
+    #[test]
+    fn restarted_node_rejoins_from_suspect_and_dead_at_equal_incarnation() {
+        for status in [NodeStatus::Suspect, NodeStatus::Dead] {
+            let t = table();
+            let mut stale = desc(2, 1, NodeStatus::Alive);
+            assert!(t.merge_member(stale.clone(), true));
+            stale.status = status;
+            assert!(t.merge_member(stale.clone(), false));
+            assert_eq!(t.ring_snapshot().get_node(2).unwrap().status, status);
+            assert_eq!(
+                t.ring_snapshot().get_node(2).unwrap().control_addr,
+                stale.control_addr
+            );
+
+            let mut restarted = desc(2, 1, NodeStatus::Alive);
+            restarted.control_addr = "127.0.0.1:27001".parse().unwrap();
+            restarted.data_addr = "127.0.0.1:28001".parse().unwrap();
+            assert!(
+                t.merge_member(restarted.clone(), true),
+                "direct-contact Alive must rejoin a {status:?} entry at equal incarnation"
+            );
+            let snap = t.ring_snapshot();
+            let cur = snap.get_node(2).unwrap();
+            assert_eq!(cur.status, NodeStatus::Alive);
+            assert_eq!(cur.control_addr, restarted.control_addr);
+            let g = t.inner.read();
+            assert!(!g.suspect_since.contains_key(&2));
+            assert!(!g.dead_since.contains_key(&2));
+        }
+    }
+
+    #[test]
+    fn self_bumps_incarnation_when_peer_reports_equal_inc_stale_endpoint() {
+        let t = table();
+        let mut stale_self = desc(1, 1, NodeStatus::Alive);
+        stale_self.control_addr = "127.0.0.1:29999".parse().unwrap();
+        assert!(t.merge_member(stale_self, false));
+        let me = t.self_descriptor();
+        assert_eq!(me.incarnation, 2);
+        assert_eq!(me.status, NodeStatus::Alive);
     }
 }

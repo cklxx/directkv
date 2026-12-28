@@ -169,5 +169,11 @@ impl DirectKvNode {
     pub fn shutdown(&self) {
         self.gossip.shutdown();
         self.data_server.shutdown();
+        if let Err(e) = self.storage.flush_spills() {
+            eprintln!(
+                "[DirectKV Node {}] flush_spills on shutdown failed: {e}",
+                self.node_id
+            );
+        }
     }
 }
