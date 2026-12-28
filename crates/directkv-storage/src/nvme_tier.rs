@@ -145,6 +145,71 @@ fn validate_cqe_user_data(cqe: &DkvIoCqe, bound: usize) -> io::Result<usize> {
     Ok(cqe.user_data as usize)
 }
 
+/// Submit `reqs` and wait for every request to complete into `cqes`.
+/// `short_err` builds the error returned when fewer CQEs than requests arrive.
+fn submit_batch(
+    guard: &mut RingWorker,
+    reqs: &[DkvIoReq],
+    cqes: &mut [DkvIoCqe],
+    short_err: impl FnOnce(usize, usize) -> io::Error,
+) -> io::Result<usize> {
+    let done = guard.ring.submit_and_wait(reqs, cqes, reqs.len() as u32)?;
+    if done != reqs.len() {
+        return Err(short_err(reqs.len(), done));
+    }
+    Ok(done)
+}
+
+/// Validate a completed slot read against `key`, then fused copy+CRC the
+/// payload into `dst` (`grow_only` keeps `dst` at least `plen` long; otherwise
+/// it is sized exactly to `plen`). Returns `None` when the slot header does
+/// not match `key` because the slot was reused or cleared.
+fn decode_verify_block(
+    slot_buf: *mut u8,
+    key: BlockKey,
+    io_len: usize,
+    max_payload_len: usize,
+    dst: &mut Vec<u8>,
+    grow_only: bool,
+    batch: bool,
+) -> io::Result<Option<(u32, u64)>> {
+    let hdr = unsafe { *(slot_buf as *const DiskSlotHeader) };
+    if hdr.magic != NVME_SLOT_MAGIC || hdr.key_lo != key.lo || hdr.key_hi != key.hi {
+        return Ok(None);
+    }
+    let plen = hdr.payload_len as usize;
+    if plen > max_payload_len || DISK_HEADER_OFFSET + plen > io_len {
+        let what = if batch { "batch " } else { "" };
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "NVMe {what}payload_len {} exceeds bounds (max={}, io_len={})",
+                plen, max_payload_len, io_len
+            ),
+        ));
+    }
+    if !grow_only || dst.len() < plen {
+        dst.resize(plen, 0);
+    }
+    let src_ptr = unsafe { slot_buf.add(DISK_HEADER_OFFSET) };
+    let crc = unsafe { memcpy_crc32c_raw(dst.as_mut_ptr(), src_ptr, plen, false) };
+    if crc != hdr.payload_crc32c || crc != hdr.bridge_whole_crc {
+        let msg = if batch {
+            format!(
+                "NVMe batch CRC32C mismatch: payload={:#x}, bridge={:#x}, got={:#x}",
+                hdr.payload_crc32c, hdr.bridge_whole_crc, crc
+            )
+        } else {
+            format!(
+                "NVMe CRC32C corruption detected: expected {:#x}, got {:#x}",
+                hdr.payload_crc32c, crc
+            )
+        };
+        return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+    }
+    Ok(Some((crc, hdr.hlc_ts)))
+}
+
 /// Apply an upsert to the reconstructed index and reverse slot map, evicting
 /// the previous occupant of the reused slot (same logic as live writes).
 fn apply_upsert(
@@ -504,13 +569,12 @@ impl NvmeTier {
             pad: [0; 7],
         }];
         let mut cqe = [DkvIoCqe::default(); 1];
-        let done = guard.ring.submit_and_wait(&req, &mut cqe, 1)?;
-        if done == 1 {
-            validate_cqe_user_data(&cqe[0], req.len())?;
-        }
-        if done != 1 || cqe[0].res < 0 {
-            let err = if done == 1 { -cqe[0].res } else { libc::EIO };
-            return Err(io::Error::from_raw_os_error(err));
+        submit_batch(&mut guard, &req, &mut cqe, |_, _| {
+            io::Error::from_raw_os_error(libc::EIO)
+        })?;
+        validate_cqe_user_data(&cqe[0], req.len())?;
+        if cqe[0].res < 0 {
+            return Err(io::Error::from_raw_os_error(-cqe[0].res));
         }
         if (cqe[0].res as usize) != io_len {
             return Err(io::Error::new(
@@ -522,37 +586,23 @@ impl NvmeTier {
             ));
         }
 
-        let hdr = unsafe { *(buf_ptr as *const DiskSlotHeader) };
-        if hdr.magic != NVME_SLOT_MAGIC || hdr.key_lo != key.lo || hdr.key_hi != key.hi {
+        let Some((computed_crc, hlc_ts)) = decode_verify_block(
+            buf_ptr,
+            key,
+            io_len,
+            self.config.max_payload_len,
+            out_buf,
+            false,
+            false,
+        )?
+        else {
             return Ok(None);
-        }
-        let plen = hdr.payload_len as usize;
-        if plen > self.config.max_payload_len || DISK_HEADER_OFFSET + plen > io_len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "NVMe payload_len {} exceeds bounds (max={}, io_len={})",
-                    plen, self.config.max_payload_len, io_len
-                ),
-            ));
-        }
-        out_buf.resize(plen, 0);
-        let src_ptr = unsafe { buf_ptr.add(DISK_HEADER_OFFSET) };
-        let computed_crc = unsafe { memcpy_crc32c_raw(out_buf.as_mut_ptr(), src_ptr, plen, false) };
-        if computed_crc != hdr.payload_crc32c || computed_crc != hdr.bridge_whole_crc {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "NVMe CRC32C corruption detected: expected {:#x}, got {:#x}",
-                    hdr.payload_crc32c, computed_crc
-                ),
-            ));
-        }
+        };
 
         self.total_reads.fetch_add(1, Ordering::Relaxed);
         self.total_bytes_read
             .fetch_add(io_len as u64, Ordering::Relaxed);
-        Ok(Some((computed_crc, hdr.hlc_ts)))
+        Ok(Some((computed_crc, hlc_ts)))
     }
 
     /// Zero-alloc high-throughput batched NVMe `io_uring` read + hardware CRC32C verification.
@@ -600,16 +650,12 @@ impl NvmeTier {
                 break;
             }
             let mut cqes = vec![DkvIoCqe::default(); reqs.len()];
-            let done = guard
-                .ring
-                .submit_and_wait(&reqs, &mut cqes, reqs.len() as u32)?;
-            if done != reqs.len() {
-                return Err(io::Error::other(format!(
+            let done = submit_batch(&mut guard, &reqs, &mut cqes, |expected, got| {
+                io::Error::other(format!(
                     "short io_uring read completion: expected {}, got {}",
-                    reqs.len(),
-                    done
-                )));
-            }
+                    expected, got
+                ))
+            })?;
             for cqe in &cqes[..done] {
                 if cqe.res < 0 {
                     return Err(io::Error::from_raw_os_error(-cqe.res));
@@ -626,33 +672,15 @@ impl NvmeTier {
                     ));
                 }
                 let buf_ptr = unsafe { guard.dma_pool.as_mut_ptr().add(slot_i * self.slot_bytes) };
-                let hdr = unsafe { *(buf_ptr as *const DiskSlotHeader) };
-                if hdr.magic == NVME_SLOT_MAGIC && hdr.key_lo == key.lo && hdr.key_hi == key.hi {
-                    let plen = hdr.payload_len as usize;
-                    if plen > self.config.max_payload_len || DISK_HEADER_OFFSET + plen > io_len {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "NVMe batch payload_len {} exceeds bounds (max={}, io_len={})",
-                                plen, self.config.max_payload_len, io_len
-                            ),
-                        ));
-                    }
-                    if scratch.len() < plen {
-                        scratch.resize(plen, 0);
-                    }
-                    let src_ptr = unsafe { buf_ptr.add(DISK_HEADER_OFFSET) };
-                    let crc =
-                        unsafe { memcpy_crc32c_raw(scratch.as_mut_ptr(), src_ptr, plen, false) };
-                    if crc != hdr.payload_crc32c || crc != hdr.bridge_whole_crc {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "NVMe batch CRC32C mismatch: payload={:#x}, bridge={:#x}, got={:#x}",
-                                hdr.payload_crc32c, hdr.bridge_whole_crc, crc
-                            ),
-                        ));
-                    }
+                if let Some((crc, _)) = decode_verify_block(
+                    buf_ptr,
+                    key,
+                    io_len,
+                    self.config.max_payload_len,
+                    scratch,
+                    true,
+                    true,
+                )? {
                     verified_count += 1;
                     xor_crcs ^= crc as u64;
                 }
@@ -704,16 +732,12 @@ impl NvmeTier {
                 break;
             }
             let mut cqes = vec![DkvIoCqe::default(); reqs.len()];
-            let done = guard
-                .ring
-                .submit_and_wait(&reqs, &mut cqes, reqs.len() as u32)?;
-            if done != reqs.len() {
-                return Err(io::Error::other(format!(
+            let done = submit_batch(&mut guard, &reqs, &mut cqes, |expected, got| {
+                io::Error::other(format!(
                     "short io_uring read completion: expected {}, got {}",
-                    reqs.len(),
-                    done
-                )));
-            }
+                    expected, got
+                ))
+            })?;
             for cqe in &cqes[..done] {
                 if cqe.res < 0 {
                     return Err(io::Error::from_raw_os_error(-cqe.res));
@@ -730,30 +754,16 @@ impl NvmeTier {
                     ));
                 }
                 let buf_ptr = unsafe { guard.dma_pool.as_mut_ptr().add(slot_i * self.slot_bytes) };
-                let hdr = unsafe { *(buf_ptr as *const DiskSlotHeader) };
-                if hdr.magic == NVME_SLOT_MAGIC && hdr.key_lo == key.lo && hdr.key_hi == key.hi {
-                    let plen = hdr.payload_len as usize;
-                    if plen > self.config.max_payload_len || DISK_HEADER_OFFSET + plen > io_len {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "NVMe batch payload_len {} exceeds bounds (max={}, io_len={})",
-                                plen, self.config.max_payload_len, io_len
-                            ),
-                        ));
-                    }
-                    let mut out = vec![0u8; plen];
-                    let src_ptr = unsafe { buf_ptr.add(DISK_HEADER_OFFSET) };
-                    let crc = unsafe { memcpy_crc32c_raw(out.as_mut_ptr(), src_ptr, plen, false) };
-                    if crc != hdr.payload_crc32c || crc != hdr.bridge_whole_crc {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "NVMe batch CRC32C mismatch: payload={:#x}, bridge={:#x}, got={:#x}",
-                                hdr.payload_crc32c, hdr.bridge_whole_crc, crc
-                            ),
-                        ));
-                    }
+                let mut out = Vec::new();
+                if let Some((crc, _)) = decode_verify_block(
+                    buf_ptr,
+                    key,
+                    io_len,
+                    self.config.max_payload_len,
+                    &mut out,
+                    false,
+                    true,
+                )? {
                     results[orig_idx] = Some((out, crc));
                 }
                 self.total_reads.fetch_add(1, Ordering::Relaxed);

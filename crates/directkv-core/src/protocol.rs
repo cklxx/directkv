@@ -1,7 +1,9 @@
 //! Separated Control-Plane (SWIM Gossip + MR Exchange) and Data-Plane Binary Wire Protocol.
 
 use std::io::{self, IoSlice, Write};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpStream};
+use std::os::unix::io::AsRawFd;
+use std::time::Duration;
 
 use crate::key::BlockKey;
 
@@ -540,6 +542,26 @@ pub fn write_vectored_all<W: Write + ?Sized>(
         }
     }
     Ok(())
+}
+
+/// Apply low-latency data-plane TCP tuning to an established connection:
+/// `TCP_NODELAY`, the given read/write timeouts, and 4 MiB socket buffers.
+pub fn tune_tcp_socket(stream: &TcpStream, read_timeout: Duration, write_timeout: Duration) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(read_timeout));
+    let _ = stream.set_write_timeout(Some(write_timeout));
+    let buf_sz: libc::c_int = 4 * 1024 * 1024;
+    let apply = |opt| unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            opt,
+            &buf_sz as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    };
+    apply(libc::SO_SNDBUF);
+    apply(libc::SO_RCVBUF);
 }
 
 #[cfg(test)]

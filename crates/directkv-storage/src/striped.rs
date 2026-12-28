@@ -79,16 +79,14 @@ impl NvmeStripedTier {
         counts
     }
 
-    /// Concurrent per-disk batched verify read with independent scratch buffers.
-    pub fn read_batch_verify(&self, keys: &[BlockKey]) -> io::Result<(usize, u64)> {
-        let mut groups: Vec<Vec<BlockKey>> = vec![Vec::new(); self.tiers.len()];
-        for k in keys {
-            groups[self.placement_disk(*k)].push(*k);
-        }
-        let verified = AtomicU64::new(0);
-        let xor_crcs = AtomicU64::new(0);
+    /// Fan out per-disk groups across scoped threads and return the first
+    /// per-disk error (if any) after every disk thread has finished.
+    fn for_each_disk<T: Send>(
+        &self,
+        groups: Vec<Vec<T>>,
+        f: impl Fn(&Arc<NvmeTier>, &[T]) -> io::Result<()> + Sync,
+    ) -> io::Result<()> {
         let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
-
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(self.tiers.len());
             for (disk, group) in groups.into_iter().enumerate() {
@@ -96,21 +94,13 @@ impl NvmeStripedTier {
                     continue;
                 }
                 let tier = self.tiers[disk].clone();
-                let verified = &verified;
-                let xor_crcs = &xor_crcs;
+                let f = &f;
                 let err_slot = &first_err;
                 handles.push(scope.spawn(move || {
-                    let mut scratch = Vec::new();
-                    match tier.read_batch_verify(&group, &mut scratch) {
-                        Ok((cnt, xor)) => {
-                            verified.fetch_add(cnt as u64, Ordering::Relaxed);
-                            xor_crcs.fetch_xor(xor, Ordering::Relaxed);
-                        }
-                        Err(e) => {
-                            if let Ok(mut g) = err_slot.lock() {
-                                if g.is_none() {
-                                    *g = Some(e);
-                                }
+                    if let Err(e) = f(&tier, &group) {
+                        if let Ok(mut g) = err_slot.lock() {
+                            if g.is_none() {
+                                *g = Some(e);
                             }
                         }
                     }
@@ -120,10 +110,27 @@ impl NvmeStripedTier {
                 let _ = h.join();
             }
         });
-
-        if let Some(e) = first_err.into_inner().unwrap() {
-            return Err(e);
+        match first_err.into_inner().unwrap() {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
+    }
+
+    /// Concurrent per-disk batched verify read with independent scratch buffers.
+    pub fn read_batch_verify(&self, keys: &[BlockKey]) -> io::Result<(usize, u64)> {
+        let mut groups: Vec<Vec<BlockKey>> = vec![Vec::new(); self.tiers.len()];
+        for k in keys {
+            groups[self.placement_disk(*k)].push(*k);
+        }
+        let verified = AtomicU64::new(0);
+        let xor_crcs = AtomicU64::new(0);
+        self.for_each_disk(groups, |tier, group| {
+            let mut scratch = Vec::new();
+            let (cnt, xor) = tier.read_batch_verify(group, &mut scratch)?;
+            verified.fetch_add(cnt as u64, Ordering::Relaxed);
+            xor_crcs.fetch_xor(xor, Ordering::Relaxed);
+            Ok(())
+        })?;
         Ok((
             verified.load(Ordering::Relaxed) as usize,
             xor_crcs.load(Ordering::Relaxed),
@@ -142,49 +149,20 @@ impl NvmeBackend for NvmeStripedTier {
         }
 
         let written = AtomicU64::new(0);
-        let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
-
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(self.tiers.len());
-            for (disk, indices) in groups.into_iter().enumerate() {
-                if indices.is_empty() {
-                    continue;
-                }
-                let tier = self.tiers[disk].clone();
-                let written = &written;
-                let err_slot = &first_err;
-                handles.push(scope.spawn(move || {
-                    let batch: Vec<NvmeBatchItem<'_>> = indices
-                        .iter()
-                        .map(|&i| NvmeBatchItem {
-                            key: items[i].key,
-                            payload: items[i].payload,
-                            payload_crc32c: items[i].payload_crc32c,
-                            hlc_ts: items[i].hlc_ts,
-                        })
-                        .collect();
-                    match tier.write_batch(&batch) {
-                        Ok(n) => {
-                            written.fetch_add(n as u64, Ordering::Relaxed);
-                        }
-                        Err(e) => {
-                            if let Ok(mut g) = err_slot.lock() {
-                                if g.is_none() {
-                                    *g = Some(e);
-                                }
-                            }
-                        }
-                    }
-                }));
-            }
-            for h in handles {
-                let _ = h.join();
-            }
-        });
-
-        if let Some(e) = first_err.into_inner().unwrap() {
-            return Err(e);
-        }
+        self.for_each_disk(groups, |tier, indices| {
+            let batch: Vec<NvmeBatchItem<'_>> = indices
+                .iter()
+                .map(|&i| NvmeBatchItem {
+                    key: items[i].key,
+                    payload: items[i].payload,
+                    payload_crc32c: items[i].payload_crc32c,
+                    hlc_ts: items[i].hlc_ts,
+                })
+                .collect();
+            let n = tier.write_batch(&batch)?;
+            written.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(())
+        })?;
         Ok(written.load(Ordering::Relaxed) as usize)
     }
 

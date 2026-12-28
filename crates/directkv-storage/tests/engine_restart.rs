@@ -2,41 +2,14 @@
 //! L2 NVMe must survive a full `StorageEngine` drop/reopen via the replayed index.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use directkv_core::{BlockKey, SlabConfig};
 use directkv_storage::{NvmeConfig, StorageConfig, StorageEngine};
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
+mod common;
 
-fn test_root() -> PathBuf {
-    for cand in ["/data01/autoprogram/tmp", "/data00/autoprogram/tmp"] {
-        let p = PathBuf::from(cand);
-        if p.parent().map(|x| x.exists()).unwrap_or(false) {
-            let _ = std::fs::create_dir_all(&p);
-            return p;
-        }
-    }
-    std::env::temp_dir()
-}
-
-struct Guard(PathBuf);
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn unique_dir(tag: &str) -> (PathBuf, Guard) {
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let p = test_root().join(format!(
-        "dkv-engine-restart-{}-{}-{}",
-        std::process::id(),
-        tag,
-        n
-    ));
-    std::fs::create_dir_all(&p).unwrap();
-    (p.clone(), Guard(p))
+fn unique_dir(tag: &str) -> (PathBuf, common::TempDir) {
+    common::unique_dir("dkv-engine-restart", tag)
 }
 
 fn payload(i: usize, len: usize) -> Vec<u8> {

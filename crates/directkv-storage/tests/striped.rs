@@ -2,46 +2,21 @@
 //! concurrent batched verify reads, delete routing, and engine integration.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use directkv_core::{BlockKey, SlabConfig};
 use directkv_storage::{
     NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeStripedTier, NvmeTier, StorageConfig, StorageEngine,
 };
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
+mod common;
 
-fn test_root() -> PathBuf {
-    if let Ok(d) = std::env::var("DKV_TEST_TMP") {
-        if !d.is_empty() {
-            return PathBuf::from(d);
-        }
-    }
-    for cand in ["/data01/autoprogram/tmp", "/data00/autoprogram/tmp"] {
-        let p = PathBuf::from(cand);
-        if p.parent().map(|x| x.exists()).unwrap_or(false) {
-            let _ = std::fs::create_dir_all(&p);
-            return p;
-        }
-    }
-    std::env::temp_dir()
-}
-
-struct Guard(PathBuf);
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn two_dirs(tag: &str) -> (PathBuf, PathBuf, Guard) {
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let base = test_root().join(format!("dkv-stripe-{}-{}-{}", std::process::id(), tag, n));
+fn two_dirs(tag: &str) -> (PathBuf, PathBuf, common::TempDir) {
+    let (base, guard) = common::unique_dir("dkv-stripe", tag);
     let d0 = base.join("disk0");
     let d1 = base.join("disk1");
     std::fs::create_dir_all(&d0).unwrap();
     std::fs::create_dir_all(&d1).unwrap();
-    (d0, d1, Guard(base))
+    (d0, d1, guard)
 }
 
 fn config(d0: &Path, d1: &Path, slots: usize, remove: bool) -> NvmeConfig {

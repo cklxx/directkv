@@ -5,7 +5,6 @@
 //! without those mounts.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use directkv_core::BlockKey;
@@ -14,47 +13,10 @@ use directkv_storage::{
     SnapshotEntry, INDEX_RECORD_LEN,
 };
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
+mod common;
 
-fn test_root() -> PathBuf {
-    if let Ok(d) = std::env::var("DKV_TEST_TMP") {
-        if !d.is_empty() {
-            return PathBuf::from(d);
-        }
-    }
-    for cand in ["/data01/autoprogram/tmp", "/data00/autoprogram/tmp"] {
-        let p = PathBuf::from(cand);
-        if p.parent().map(|x| x.exists()).unwrap_or(false) {
-            let _ = std::fs::create_dir_all(&p);
-            return p;
-        }
-    }
-    std::env::temp_dir()
-}
-
-struct TempDir(PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn unique_dir(tag: &str) -> (PathBuf, TempDir) {
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let p = test_root().join(format!(
-        "dkv-wal-{}-{}-{}-{}",
-        std::process::id(),
-        tag,
-        n,
-        nanos
-    ));
-    std::fs::create_dir_all(&p).expect("create temp dir");
-    (p.clone(), TempDir(p))
+fn unique_dir(tag: &str) -> (PathBuf, common::TempDir) {
+    common::unique_dir("dkv-wal", tag)
 }
 
 fn config(dir: &Path, name: &str, slots: usize, max_payload: usize, remove: bool) -> NvmeConfig {

@@ -7,11 +7,12 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
 
-use directkv_core::protocol::{write_vectored_all, DATA_HEADER_LEN, MAX_DP_PAYLOAD};
+use directkv_core::protocol::{
+    tune_tcp_socket, write_vectored_all, DATA_HEADER_LEN, MAX_DP_PAYLOAD,
+};
 use directkv_core::{
     BlockKey, DataFrameHeader, DataOp, DataStatus, NodeDescriptor, RemoteSlabReader,
 };
@@ -121,7 +122,7 @@ impl TcpPool {
             return Ok(s);
         }
         let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
-        configure_client_tcp(&stream);
+        tune_tcp_socket(&stream, Duration::from_secs(3), Duration::from_secs(3));
         Ok(stream)
     }
 
@@ -268,30 +269,6 @@ impl TcpPool {
             }
             Err(e) => Err(e),
         }
-    }
-}
-
-fn configure_client_tcp(stream: &TcpStream) {
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let fd = stream.as_raw_fd();
-    let buf_sz: libc::c_int = 4 * 1024 * 1024;
-    unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            &buf_sz as *const _ as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            &buf_sz as *const _ as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
     }
 }
 

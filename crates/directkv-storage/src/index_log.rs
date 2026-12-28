@@ -110,6 +110,14 @@ pub fn snapshot_path_for(slab: &Path) -> PathBuf {
     sidecar_for(slab, ".idx.snap")
 }
 
+fn tmp_path_for(slab: &Path) -> PathBuf {
+    let name = slab
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    slab.with_file_name(format!("{}.idx.snap.tmp", name))
+}
+
 pub fn encode_record(rec: &IndexRecord) -> [u8; RECORD_LEN] {
     let mut b = [0u8; RECORD_LEN];
     b[0..4].copy_from_slice(&LOG_MAGIC.to_le_bytes());
@@ -220,13 +228,7 @@ impl IndexLog {
     pub fn recover(slab: &Path, snapshot_every: u64) -> io::Result<(Self, ReplayedIndex)> {
         let log_path = log_path_for(slab);
         let snap_path = snapshot_path_for(slab);
-        let tmp_path = {
-            let name = slab
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            slab.with_file_name(format!("{}.idx.snap.tmp", name))
-        };
+        let tmp_path = tmp_path_for(slab);
 
         let (snap_seq, snapshot) = match load_snapshot(&snap_path)? {
             Some((seq, entries)) => (seq, entries),
@@ -418,14 +420,7 @@ pub fn remove_sidecars(slab: &Path) {
     for p in [log_path_for(slab), snapshot_path_for(slab)] {
         let _ = std::fs::remove_file(p);
     }
-    let tmp = {
-        let name = slab
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        slab.with_file_name(format!("{}.idx.snap.tmp", name))
-    };
-    let _ = std::fs::remove_file(tmp);
+    let _ = std::fs::remove_file(tmp_path_for(slab));
 }
 
 #[cfg(test)]

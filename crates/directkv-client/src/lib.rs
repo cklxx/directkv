@@ -110,6 +110,42 @@ fn rdma_read_with_retry(
     outcome
 }
 
+fn rdma_outcome_hit(outcome: SlabReadOutcome, node_id: u32) -> Option<(u32, ClientReadResult)> {
+    let (slot_idx, len, crc32c, hlc_ts, path) = match outcome {
+        SlabReadOutcome::HitPrimaryDirect {
+            slot_idx,
+            len,
+            crc32c,
+            hlc_ts,
+            ..
+        } => (
+            slot_idx,
+            len,
+            crc32c,
+            hlc_ts,
+            ReadPath::OneHopRdmaPrimaryDirect,
+        ),
+        SlabReadOutcome::HitAssociativeDir {
+            slot_idx,
+            len,
+            crc32c,
+            hlc_ts,
+            ..
+        } => (slot_idx, len, crc32c, hlc_ts, ReadPath::OneHopRdmaAssocDir),
+        _ => return None,
+    };
+    Some((
+        slot_idx,
+        ClientReadResult {
+            len,
+            crc32c,
+            hlc_ts,
+            served_by_node: node_id,
+            path,
+        },
+    ))
+}
+
 const HINT_SHARDS: usize = 64;
 
 /// Immutable lock-free routing snapshot shared across all client threads via epoch caching.
@@ -479,52 +515,17 @@ impl DirectKvClient {
                     let idx = (start_idx + attempt) % replicas.len;
                     let node_id = replicas.ids[idx];
                     if let Some(reader) = snap.get_rdma(node_id) {
-                        match rdma_read_with_retry(reader, key, None, out_buf) {
-                            SlabReadOutcome::HitPrimaryDirect {
-                                len,
-                                crc32c,
-                                hlc_ts,
-                                ..
-                            } => {
-                                if attempt > 0 {
-                                    self.metrics
-                                        .replica_failovers
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
-                                if let Some(l0) = &self.l0 {
-                                    l0.put(key, out_buf.clone(), crc32c);
-                                }
-                                return FastResult::Hit(ClientReadResult {
-                                    len,
-                                    crc32c,
-                                    hlc_ts,
-                                    served_by_node: node_id,
-                                    path: ReadPath::OneHopRdmaPrimaryDirect,
-                                });
+                        let outcome = rdma_read_with_retry(reader, key, None, out_buf);
+                        if let Some((_slot_idx, res)) = rdma_outcome_hit(outcome, node_id) {
+                            if attempt > 0 {
+                                self.metrics
+                                    .replica_failovers
+                                    .fetch_add(1, Ordering::Relaxed);
                             }
-                            SlabReadOutcome::HitAssociativeDir {
-                                len,
-                                crc32c,
-                                hlc_ts,
-                                ..
-                            } => {
-                                if attempt > 0 {
-                                    self.metrics
-                                        .replica_failovers
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
-                                if let Some(l0) = &self.l0 {
-                                    l0.put(key, out_buf.clone(), crc32c);
-                                }
-                                return FastResult::Hit(ClientReadResult {
-                                    len,
-                                    crc32c,
-                                    hlc_ts,
-                                    served_by_node: node_id,
-                                    path: ReadPath::OneHopRdmaAssocDir,
-                                });
+                            if let Some(l0) = &self.l0 {
+                                l0.put(key, out_buf.clone(), res.crc32c);
                             }
-                            _ => {}
+                            return FastResult::Hit(res);
                         }
                     }
                 }
@@ -630,46 +631,14 @@ impl DirectKvClient {
             };
             let mut tmp = Vec::new();
             let hit = if self.config.transport_mode == TransportMode::RdmaDirectFirst {
-                if let Some(reader) = self.rdma.get_attached(node_id) {
-                    match rdma_read_with_retry(&reader, key, self.get_hint(key, node_id), &mut tmp)
-                    {
-                        SlabReadOutcome::HitPrimaryDirect {
-                            slot_idx,
-                            len,
-                            crc32c,
-                            hlc_ts,
-                            ..
-                        } => {
-                            self.put_hint(key, node_id, slot_idx);
-                            Some(ClientReadResult {
-                                len,
-                                crc32c,
-                                hlc_ts,
-                                served_by_node: node_id,
-                                path: ReadPath::OneHopRdmaPrimaryDirect,
-                            })
-                        }
-                        SlabReadOutcome::HitAssociativeDir {
-                            slot_idx,
-                            len,
-                            crc32c,
-                            hlc_ts,
-                            ..
-                        } => {
-                            self.put_hint(key, node_id, slot_idx);
-                            Some(ClientReadResult {
-                                len,
-                                crc32c,
-                                hlc_ts,
-                                served_by_node: node_id,
-                                path: ReadPath::OneHopRdmaAssocDir,
-                            })
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
+                self.rdma.get_attached(node_id).and_then(|reader| {
+                    let outcome =
+                        rdma_read_with_retry(&reader, key, self.get_hint(key, node_id), &mut tmp);
+                    rdma_outcome_hit(outcome, node_id).map(|(slot_idx, res)| {
+                        self.put_hint(key, node_id, slot_idx);
+                        res
+                    })
+                })
             } else {
                 None
             };
