@@ -125,7 +125,10 @@ impl Default for ShmRdmaFabric {
 /// Default cap on idle pooled connections kept per remote node.
 pub const MAX_IDLE_PER_NODE: usize = 16;
 /// Idle pooled sockets older than this are discarded instead of reused.
-pub const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Kept below the server's 30s default data-plane idle timeout so stale server
+/// sockets are normally avoided; a pooled connection that still fails is
+/// retried once on a fresh TCP connection.
+pub const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct PooledConn {
     stream: TcpStream,
@@ -161,23 +164,55 @@ impl TcpPool {
             .clone()
     }
 
-    pub fn checkout(&self, addr: SocketAddr) -> io::Result<TcpStream> {
+    fn connect_fresh(&self, addr: SocketAddr) -> io::Result<TcpStream> {
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
+        tune_tcp_socket(&stream, Duration::from_secs(3), Duration::from_secs(3));
+        Ok(stream)
+    }
+
+    /// Check out a connection, reporting whether it came from the idle pool.
+    fn checkout_inner(&self, addr: SocketAddr) -> io::Result<(TcpStream, bool)> {
         let bucket = self.get_bucket(addr);
         loop {
             let popped = bucket.lock().pop();
             match popped {
                 Some(conn) => {
                     if conn.idle_since.elapsed() < self.idle_timeout {
-                        return Ok(conn.stream);
+                        return Ok((conn.stream, true));
                     }
                     // Expired idle socket: drop it and try the next/new one.
                 }
                 None => break,
             }
         }
-        let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
-        tune_tcp_socket(&stream, Duration::from_secs(3), Duration::from_secs(3));
-        Ok(stream)
+        Ok((self.connect_fresh(addr)?, false))
+    }
+
+    pub fn checkout(&self, addr: SocketAddr) -> io::Result<TcpStream> {
+        self.checkout_inner(addr).map(|(stream, _)| stream)
+    }
+
+    /// Run one RPC attempt. A pooled connection that fails before producing a
+    /// valid response (e.g. the server closed an idle socket) is dropped and
+    /// retried ONCE on a freshly opened TCP connection.
+    fn rpc_with_retry<T>(
+        &self,
+        addr: SocketAddr,
+        mut attempt: impl FnMut(&mut TcpStream) -> io::Result<T>,
+    ) -> io::Result<T>
+    where
+        T: ResponseStatus,
+    {
+        let (mut stream, from_pool) = self.checkout_inner(addr)?;
+        let res = attempt(&mut stream);
+        if res.is_ok() || !from_pool {
+            return self.finish_rpc(addr, stream, res);
+        }
+        // Drop the stale pooled socket; never return it to the pool.
+        drop(stream);
+        let mut fresh = self.connect_fresh(addr)?;
+        let res = attempt(&mut fresh);
+        self.finish_rpc(addr, fresh, res)
     }
 
     pub fn checkin(&self, addr: SocketAddr, stream: TcpStream) {
@@ -215,7 +250,6 @@ impl TcpPool {
                 "PUT payload exceeds MAX_DP_PAYLOAD",
             ));
         }
-        let mut stream = self.checkout(addr)?;
         let hdr = DataFrameHeader::new(
             DataOp::Put,
             req_id,
@@ -225,8 +259,8 @@ impl TcpPool {
             hlc_ts,
         );
         let hb = hdr.to_bytes();
-        let res = (|| -> io::Result<DataFrameHeader> {
-            write_vectored_all(&mut stream, &hb, payload)?;
+        self.rpc_with_retry(addr, |stream| {
+            write_vectored_all(stream, &hb, payload)?;
             let mut rh = [0u8; DATA_HEADER_LEN];
             stream.read_exact(&mut rh)?;
             let resp = DataFrameHeader::from_bytes(&rh)?;
@@ -238,8 +272,7 @@ impl TcpPool {
                 ));
             }
             Ok(resp)
-        })();
-        self.finish_rpc(addr, stream, res)
+        })
     }
 
     pub fn rpc_delete(
@@ -249,10 +282,9 @@ impl TcpPool {
         key: BlockKey,
         hlc_ts: u64,
     ) -> io::Result<DataFrameHeader> {
-        let mut stream = self.checkout(addr)?;
         let hdr = DataFrameHeader::new(DataOp::Delete, req_id, key, 0, 0, hlc_ts);
         let hb = hdr.to_bytes();
-        let res = (|| -> io::Result<DataFrameHeader> {
+        self.rpc_with_retry(addr, |stream| {
             stream.write_all(&hb)?;
             let mut rh = [0u8; DATA_HEADER_LEN];
             stream.read_exact(&mut rh)?;
@@ -265,8 +297,7 @@ impl TcpPool {
                 ));
             }
             Ok(resp)
-        })();
-        self.finish_rpc(addr, stream, res)
+        })
     }
 
     pub fn rpc_get(
@@ -276,10 +307,9 @@ impl TcpPool {
         key: BlockKey,
         out_buf: &mut Vec<u8>,
     ) -> io::Result<DataFrameHeader> {
-        let mut stream = self.checkout(addr)?;
         let hdr = DataFrameHeader::new(DataOp::Get, req_id, key, 0, 0, 0);
         let hb = hdr.to_bytes();
-        let res = (|| -> io::Result<DataFrameHeader> {
+        self.rpc_with_retry(addr, |stream| {
             stream.write_all(&hb)?;
             let mut rh = [0u8; DATA_HEADER_LEN];
             stream.read_exact(&mut rh)?;
@@ -299,8 +329,7 @@ impl TcpPool {
                 out_buf.clear();
             }
             Ok(resp)
-        })();
-        self.finish_rpc(addr, stream, res)
+        })
     }
 
     pub fn rpc_prefix_resolve(
@@ -318,7 +347,6 @@ impl TcpPool {
                 "prefix resolve request exceeds key/payload caps",
             ));
         }
-        let mut stream = self.checkout(addr)?;
         let mut req_payload = Vec::with_capacity(keys.len() * 16);
         for k in keys {
             req_payload.extend_from_slice(&k.to_le_bytes());
@@ -332,8 +360,8 @@ impl TcpPool {
             0,
         );
         let hb = hdr.to_bytes();
-        let res = (|| -> io::Result<Vec<Option<(u32, u32)>>> {
-            write_vectored_all(&mut stream, &hb, &req_payload)?;
+        self.rpc_with_retry(addr, |stream| {
+            write_vectored_all(stream, &hb, &req_payload)?;
             let mut rh = [0u8; DATA_HEADER_LEN];
             stream.read_exact(&mut rh)?;
             let resp = DataFrameHeader::from_bytes(&rh)?;
@@ -369,8 +397,7 @@ impl TcpPool {
                 }
             }
             Ok(out)
-        })();
-        self.finish_rpc(addr, stream, res)
+        })
     }
 
     /// Return a response only if the connection is still in a clean framing state.
@@ -692,6 +719,57 @@ mod tests {
         assert_eq!(&buf, b"new");
         assert!(pool.get_bucket(addr).lock().is_empty());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn pooled_connection_stale_after_server_idle_close_retries_once() {
+        use directkv_node::data_server::DataServer;
+        let storage = std::sync::Arc::new(
+            directkv_storage::StorageEngine::open(directkv_storage::StorageConfig {
+                slab: SlabConfig {
+                    node_id: 1,
+                    num_slots: 8,
+                    max_payload_len: 4096,
+                    subchunk_size: 65_536,
+                    numa_node: None,
+                    try_mlock: false,
+                    shm_name: None,
+                },
+                nvme: None,
+                spill_batch_size: 4,
+            })
+            .expect("storage"),
+        );
+        let server = DataServer::start_with_idle_timeout(
+            "127.0.0.1:0".parse().unwrap(),
+            storage,
+            1,
+            Duration::from_millis(60),
+        )
+        .expect("data server");
+        let addr = server.local_addr;
+        // Client pool timeout is far above the server idle timeout (30s vs 60ms).
+        let pool = TcpPool::with_idle_timeout(4, Duration::from_secs(30));
+        let key = BlockKey::from_bytes(33, b"pool-retry");
+        let payload = vec![0xA5u8; 512];
+
+        let put_resp = pool
+            .rpc_put(addr, 1, key, &payload, 0, 10)
+            .expect("put succeeds");
+        assert_eq!(put_resp.status, DataStatus::Ok as u16);
+        assert_eq!(pool.get_bucket(addr).lock().len(), 1, "connection pooled");
+
+        // Let the server close the idle connection.
+        std::thread::sleep(Duration::from_millis(90));
+
+        let mut out = Vec::new();
+        let get_resp = pool
+            .rpc_get(addr, 2, key, &mut out)
+            .expect("get on stale pooled connection must retry on fresh connection");
+        assert_eq!(get_resp.status, DataStatus::Ok as u16);
+        assert_eq!(out, payload);
+        drop(pool);
+        server.shutdown();
     }
 
     #[test]

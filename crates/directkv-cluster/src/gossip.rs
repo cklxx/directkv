@@ -20,8 +20,18 @@ use crate::membership::MembershipTable;
 /// UDP/IP maximum, leaving headroom for both IPv4 and IPv6 headers).
 pub const MAX_GOSSIP_PACKET_BYTES: usize = 60_000;
 
-/// Upper bound on direct probes sent in a single gossip tick.
-const MAX_PROBE_FANOUT: usize = 128;
+/// Upper bound on direct probes sent in a single gossip tick. Scales with the
+/// membership table cap so liveness holds across `MAX_MEMBERS`.
+const MAX_PROBE_FANOUT: usize = crate::membership::MAX_MEMBERS;
+/// Cap on member descriptors included in a gossip `Ack` (bounds reflection
+/// amplification from a tiny `Ping`).
+pub const MAX_ACK_MEMBERS: usize = 64;
+/// Per-source `Ping`/`Ack`-reply budget per second. Sized far above normal SWIM
+/// probing (16 nodes at 40ms interval is ~25 pings/s per peer) while bounding
+/// flood amplification.
+pub const MAX_PINGS_PER_SOURCE_PER_SEC: u32 = 128;
+/// Bound on distinct per-source rate-limit buckets retained in memory.
+const MAX_SOURCE_RATE_BUCKETS: usize = 4096;
 /// Bound on relayed indirect-probe bookkeeping entries.
 pub const MAX_PENDING_PINGS: usize = 1024;
 /// Per-second cap on SnapshotResp replies (reflection/amplification guard).
@@ -73,6 +83,7 @@ struct GossipState {
     pending_pings: HashMap<(SocketAddr, u64), (SocketAddr, Instant)>,
     snapshot_rate: RateWindow,
     pingreq_rate: RateWindow,
+    source_ping_rate: HashMap<SocketAddr, RateWindow>,
 }
 
 impl GossipState {
@@ -81,8 +92,40 @@ impl GossipState {
             pending_pings: HashMap::new(),
             snapshot_rate: RateWindow::new(MAX_SNAPSHOT_RESPONSES_PER_SEC),
             pingreq_rate: RateWindow::new(MAX_PINGREQ_PER_SEC),
+            source_ping_rate: HashMap::new(),
         }
     }
+
+    /// Bounded per-source rate limit for inbound `Ping` handling / `Ack` replies.
+    fn allow_ping_from(&mut self, src: SocketAddr, now: Instant) -> bool {
+        if !self.source_ping_rate.contains_key(&src)
+            && self.source_ping_rate.len() >= MAX_SOURCE_RATE_BUCKETS
+        {
+            self.source_ping_rate
+                .retain(|_, w| now.saturating_duration_since(w.window_start) < RATE_WINDOW);
+            if self.source_ping_rate.len() >= MAX_SOURCE_RATE_BUCKETS {
+                return false;
+            }
+        }
+        self.source_ping_rate
+            .entry(src)
+            .or_insert_with(|| RateWindow::new(MAX_PINGS_PER_SOURCE_PER_SEC))
+            .allow(now)
+    }
+}
+
+/// Rotating probe fanout for one gossip tick: sized so every alive peer is
+/// directly probed well within half of `suspect_timeout`.
+fn probe_fanout(peer_count: usize, interval: Duration, suspect_timeout: Duration) -> usize {
+    if peer_count == 0 {
+        return 0;
+    }
+    let interval_ms = interval.as_millis().max(1);
+    let budget_ticks = ((suspect_timeout.as_millis() / 2) / interval_ms).max(1) as usize;
+    peer_count
+        .div_ceil(budget_ticks)
+        .clamp(1, MAX_PROBE_FANOUT)
+        .min(peer_count)
 }
 
 pub struct GossipAgent {
@@ -160,14 +203,7 @@ impl GossipAgent {
                         // clusters with >= 12 nodes.
                         let peers = m_arc.alive_peers();
                         if !peers.is_empty() {
-                            let interval_ms = interval.as_millis().max(1);
-                            let budget_ticks =
-                                ((suspect_timeout.as_millis() / 2) / interval_ms).max(1) as usize;
-                            let fanout = peers
-                                .len()
-                                .div_ceil(budget_ticks)
-                                .clamp(1, MAX_PROBE_FANOUT)
-                                .min(peers.len());
+                            let fanout = probe_fanout(peers.len(), interval, suspect_timeout);
                             for k in 0..fanout {
                                 let target = &peers[(rr_idx + k) % peers.len()];
                                 send_ctrl_bytes(&sock, &ping_bytes, target.control_addr);
@@ -251,6 +287,10 @@ fn send_ctrl_bytes(sock: &UdpSocket, bytes: &[u8], addr: SocketAddr) {
 /// Build a bounded member list that fits in a single control datagram, keeping
 /// self and Alive members ahead of Suspect/Dead ones when truncation is needed.
 fn bounded_members(membership: &MembershipTable) -> Vec<NodeDescriptor> {
+    bounded_members_capped(membership, MAX_CONTROL_MEMBERS)
+}
+
+fn bounded_members_capped(membership: &MembershipTable, max_members: usize) -> Vec<NodeDescriptor> {
     let self_id = membership.self_descriptor().node_id;
     let mut all = membership.all_members();
     all.sort_by_key(|m| match m.node_id == self_id {
@@ -264,7 +304,8 @@ fn bounded_members(membership: &MembershipTable) -> Vec<NodeDescriptor> {
     let mut size = HEADER_OVERHEAD;
     for m in all {
         let add = m.encoded_len();
-        if out.len() >= MAX_CONTROL_MEMBERS || size + add > MAX_GOSSIP_PACKET_BYTES {
+        if out.len() >= max_members.min(MAX_CONTROL_MEMBERS) || size + add > MAX_GOSSIP_PACKET_BYTES
+        {
             break;
         }
         size += add;
@@ -297,6 +338,15 @@ fn handle_control_msg(
             if sender_desc.control_addr.port() == 0 || sender_desc.control_addr != src {
                 return;
             }
+            let now = Instant::now();
+            if !state.allow_ping_from(src, now) {
+                return;
+            }
+            if let Some(owner) = membership.member_by_control_addr(src) {
+                if owner.node_id != from_id {
+                    return;
+                }
+            }
             membership.merge_member(sender_desc, true);
             membership.mark_heard(from_id);
             let me = membership.self_descriptor();
@@ -304,7 +354,7 @@ fn handle_control_msg(
                 from_id: me.node_id,
                 seq,
                 epoch: membership.epoch(),
-                members: bounded_members(membership),
+                members: bounded_members_capped(membership, MAX_ACK_MEMBERS),
             }
             .encode();
             send_ctrl_bytes(sock, &ack, src);
@@ -315,15 +365,27 @@ fn handle_control_msg(
             members,
             ..
         } => {
+            // Only accept an Ack from a known member's control endpoint (with a
+            // matching identity) or one that answers an outstanding indirect
+            // probe relayed for this source/seq. Unauthenticated Acks must not
+            // refresh liveness or grow membership state.
+            let authenticated = membership
+                .member_by_control_addr(src)
+                .is_some_and(|m| m.node_id == from_id);
+            let pending_key = (src, seq);
+            let pending_match = state.pending_pings.contains_key(&pending_key);
+            if !authenticated && !pending_match {
+                return;
+            }
             membership.mark_heard(from_id);
             membership.merge_members(members, Some(from_id));
             // Relay liveness to the requester if this Ack answers an indirect PingReq.
-            if let Some((requester, _)) = state.pending_pings.remove(&(src, seq)) {
+            if let Some((requester, _)) = state.pending_pings.remove(&pending_key) {
                 let relay = ControlMsg::Ack {
                     from_id,
                     seq,
                     epoch: membership.epoch(),
-                    members: bounded_members(membership),
+                    members: bounded_members_capped(membership, MAX_ACK_MEMBERS),
                 }
                 .encode();
                 send_ctrl_bytes(sock, &relay, requester);
@@ -801,6 +863,216 @@ mod tests {
         assert!(
             replies <= MAX_SNAPSHOT_RESPONSES_PER_SEC as usize,
             "snapshot amplification not rate-limited: {replies} replies"
+        );
+    }
+
+    #[test]
+    fn unauthenticated_ack_cannot_grow_last_heard_or_membership() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let known_addr: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        table.merge_member(desc(2, known_addr), false);
+        let stale_heard = Instant::now() - Duration::from_secs(30);
+        table.set_last_heard(2, stale_heard);
+        let heard_before = table.last_heard_len();
+
+        // Spoofed Ack from an unknown source claiming to be node 2 or a new node.
+        let spoof_src: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        let spoof = ControlMsg::Ack {
+            from_id: 2,
+            seq: 7,
+            epoch: 9,
+            members: vec![
+                desc(2, spoof_src),
+                desc(3, "127.0.0.1:41003".parse().unwrap()),
+            ],
+        };
+        let mut state = GossipState::new();
+        handle_control_msg(&sock, &table, spoof_src, spoof, &mut state);
+        let snap = table.ring_snapshot();
+        assert_eq!(
+            snap.get_node(2).unwrap().control_addr,
+            known_addr,
+            "spoofed Ack must not overwrite known member"
+        );
+        assert!(
+            snap.get_node(3).is_none(),
+            "spoofed Ack must not admit members"
+        );
+        assert_eq!(
+            table.last_heard_len(),
+            heard_before,
+            "spoofed Ack must not grow last_heard"
+        );
+        assert_eq!(
+            table.last_heard_at(2),
+            Some(stale_heard),
+            "spoofed Ack must not refresh an arbitrary from_id's liveness"
+        );
+
+        // Ack from a known member endpoint with a mismatched from_id is rejected too.
+        let bad_id = ControlMsg::Ack {
+            from_id: 3,
+            seq: 8,
+            epoch: 9,
+            members: vec![desc(3, "127.0.0.1:41003".parse().unwrap())],
+        };
+        handle_control_msg(&sock, &table, known_addr, bad_id, &mut state);
+        assert!(table.ring_snapshot().get_node(3).is_none());
+        assert!(!table.last_heard_contains(3));
+        assert_eq!(table.last_heard_len(), heard_before);
+
+        // Unknown from_id without any pending PingReq also cannot insert last_heard.
+        let unknown_id = ControlMsg::Ack {
+            from_id: 99,
+            seq: 9,
+            epoch: 9,
+            members: Vec::new(),
+        };
+        handle_control_msg(&sock, &table, known_addr, unknown_id, &mut state);
+        assert_eq!(table.last_heard_len(), heard_before);
+    }
+
+    #[test]
+    fn ping_flood_from_one_source_is_rate_limited() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .unwrap();
+        let table = MembershipTable::new(
+            desc(1, server.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let src = receiver.local_addr().unwrap();
+        let mut state = GossipState::new();
+        let msg = ControlMsg::Ping {
+            from_id: 2,
+            seq: 1,
+            epoch: 0,
+            sender_desc: desc(2, src),
+        };
+        for _ in 0..(MAX_PINGS_PER_SOURCE_PER_SEC + 60) {
+            handle_control_msg(&server, &table, src, msg.clone(), &mut state);
+        }
+        let mut buf = [0u8; 2048];
+        let mut replies = 0usize;
+        while receiver.recv_from(&mut buf).is_ok() {
+            replies += 1;
+        }
+        assert!(replies > 0, "legitimate Ping must receive an Ack");
+        assert!(
+            replies <= MAX_PINGS_PER_SOURCE_PER_SEC as usize,
+            "per-source Ping rate limit exceeded: {replies} replies"
+        );
+    }
+
+    #[test]
+    fn single_source_cannot_fill_membership_with_fake_node_ids() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let table = MembershipTable::new(
+            desc(1, server.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let src = receiver.local_addr().unwrap();
+        let mut state = GossipState::new();
+        for id in 2..=60u32 {
+            let msg = ControlMsg::Ping {
+                from_id: id,
+                seq: id as u64,
+                epoch: 0,
+                sender_desc: desc(id, src),
+            };
+            handle_control_msg(&server, &table, src, msg, &mut state);
+        }
+        let snap = table.ring_snapshot();
+        assert_eq!(
+            snap.nodes.len(),
+            2,
+            "one control_addr must own at most one node_id"
+        );
+        assert!(snap.get_node(2).is_some());
+        assert!(snap.get_node(3).is_none());
+    }
+
+    #[test]
+    fn ack_member_fanout_is_capped() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let src = receiver.local_addr().unwrap();
+        let table = MembershipTable::new(
+            desc(1, server.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let mut members = Vec::new();
+        for id in 2..=200u32 {
+            let mut d = desc(id, format!("127.0.0.1:{}", 27000 + id).parse().unwrap());
+            if id == 2 {
+                d.control_addr = src;
+            }
+            members.push(d);
+        }
+        table.merge_members(members, None);
+        let mut state = GossipState::new();
+        let msg = ControlMsg::Ping {
+            from_id: 2,
+            seq: 5,
+            epoch: 0,
+            sender_desc: desc(2, src),
+        };
+        handle_control_msg(&server, &table, src, msg, &mut state);
+        let mut buf = [0u8; 8192];
+        let (n, _) = receiver.recv_from(&mut buf).unwrap();
+        match ControlMsg::decode(&buf[..n]).unwrap() {
+            ControlMsg::Ack { members, .. } => {
+                assert!(
+                    members.len() <= MAX_ACK_MEMBERS,
+                    "Ack fanout {} exceeds cap {}",
+                    members.len(),
+                    MAX_ACK_MEMBERS
+                );
+                assert!(!members.is_empty());
+            }
+            _ => panic!("expected Ack"),
+        }
+    }
+
+    #[test]
+    fn probe_fanout_scales_for_901_peers_across_max_members() {
+        let interval = Duration::from_millis(40);
+        let suspect = Duration::from_millis(400);
+        let peers = 901usize;
+        let fanout = probe_fanout(peers, interval, suspect);
+        assert!((1..=MAX_PROBE_FANOUT).contains(&fanout));
+        let cycle_ticks = peers.div_ceil(fanout);
+        let worst_case = cycle_ticks as u128 * interval.as_millis();
+        assert!(
+            worst_case <= suspect.as_millis(),
+            "SWIM liveness violated for 901 peers: fanout={fanout}, worst_case={worst_case}ms > suspect={}ms",
+            suspect.as_millis()
+        );
+
+        // Also verify the worst legal cluster size at MAX_MEMBERS stays live.
+        let max_peers = crate::membership::MAX_MEMBERS - 1;
+        let fanout = probe_fanout(max_peers, interval, suspect);
+        let worst_case = max_peers.div_ceil(fanout) as u128 * interval.as_millis();
+        assert!(
+            worst_case <= suspect.as_millis(),
+            "SWIM liveness violated at MAX_MEMBERS: fanout={fanout}, worst_case={worst_case}ms"
         );
     }
 

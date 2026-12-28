@@ -39,24 +39,6 @@ pub struct CrcBridgeManifest {
 }
 
 impl CrcBridgeManifest {
-    /// Build a manifest from contiguous data in one pass per subchunk, then algebraically
-    /// bridge the subchunk CRCs into `whole_crc32c`.
-    pub fn from_contiguous(data: &[u8], subchunk_size: usize) -> Self {
-        let cs = subchunk_size.max(4096);
-        let mut sub_crcs = Vec::with_capacity(data.len().div_ceil(cs));
-        let mut sub_lens = Vec::with_capacity(sub_crcs.capacity());
-        for chunk in data.chunks(cs) {
-            sub_crcs.push(crc32c_hw(chunk));
-            sub_lens.push(chunk.len());
-        }
-        let whole_crc32c = crc32c_bridge_chunks(&sub_crcs, &sub_lens);
-        Self {
-            sub_crcs,
-            sub_lens,
-            whole_crc32c,
-        }
-    }
-
     /// Fused scatter-gather copy + CRC bridge: copies scattered slices (e.g. K/V tensors across
     /// layers) into a single contiguous RDMA/DDR destination buffer while computing per-slice CRCs
     /// in the same memory pass, then algebraically bridges the whole-block CRC32C.
