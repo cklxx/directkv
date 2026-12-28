@@ -30,9 +30,6 @@ uint32_t dkv_crc32c_combine(uint32_t crc_a, uint32_t crc_b, size_t len_b);
 // Bridge an array of scatter-gather sub-chunk CRCs into one end-to-end CRC32C.
 uint32_t dkv_crc32c_bridge_chunks(const uint32_t* sub_crcs, const size_t* sub_lens, size_t count);
 
-// SIMD fast zero-copy memory copy (uses AVX-512 + optional NT stores).
-void dkv_fast_memcpy(uint8_t* dst, const uint8_t* src, size_t len, int non_temporal);
-
 // ============================================================================
 // 2. Linux NUMA, Hugepage, mlock, and Shared-Memory RDMA Arena Allocation
 // ============================================================================

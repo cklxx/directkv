@@ -176,7 +176,7 @@ void dkv_free_mem_region(DkvMemRegion* reg, const char* unlink_name) {
 }
 
 int dkv_pin_thread_cpu(int cpu_id) {
-    if (cpu_id < 0) return -EINVAL;
+    if (cpu_id < 0 || cpu_id >= CPU_SETSIZE) return -EINVAL;
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(cpu_id, &set);

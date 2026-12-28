@@ -20,11 +20,6 @@ impl BlockKey {
         Self { lo, hi }
     }
 
-    #[inline]
-    pub fn is_zero(&self) -> bool {
-        self.lo == 0 && self.hi == 0
-    }
-
     /// 64-bit mixing token used for consistent-hash ring placement.
     #[inline]
     pub fn ring_token(&self) -> u64 {
@@ -46,8 +41,10 @@ impl BlockKey {
 
     /// Hash arbitrary namespace + byte key into a 128-bit `BlockKey`.
     pub fn from_bytes(namespace: u32, data: &[u8]) -> Self {
-        let mut h1: u64 = 0x9E37_79B9_7F4A_7C15 ^ (namespace as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        let mut h2: u64 = 0xD1B5_4A32_D192_ED03 ^ (data.len() as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let mut h1: u64 =
+            0x9E37_79B9_7F4A_7C15 ^ (namespace as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let mut h2: u64 =
+            0xD1B5_4A32_D192_ED03 ^ (data.len() as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
 
         let chunks = data.chunks_exact(16);
         let rem = chunks.remainder();
@@ -55,9 +52,17 @@ impl BlockKey {
             let k1 = u64::from_le_bytes(c[0..8].try_into().unwrap());
             let k2 = u64::from_le_bytes(c[8..16].try_into().unwrap());
             h1 ^= mix64(k1);
-            h1 = h1.rotate_left(27).wrapping_add(h2).wrapping_mul(5).wrapping_add(0x52DC_E729);
+            h1 = h1
+                .rotate_left(27)
+                .wrapping_add(h2)
+                .wrapping_mul(5)
+                .wrapping_add(0x52DC_E729);
             h2 ^= mix64(k2);
-            h2 = h2.rotate_left(31).wrapping_add(h1).wrapping_mul(5).wrapping_add(0x3849_5AB5);
+            h2 = h2
+                .rotate_left(31)
+                .wrapping_add(h1)
+                .wrapping_mul(5)
+                .wrapping_add(0x3849_5AB5);
         }
         if !rem.is_empty() {
             let mut tail = [0u8; 16];

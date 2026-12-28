@@ -33,8 +33,6 @@ impl SaltedSlotCrc {
 /// alongside the algebraically bridged whole-block CRC32C.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrcBridgeManifest {
-    pub subchunk_size: usize,
-    pub total_len: usize,
     pub sub_crcs: Vec<u32>,
     pub sub_lens: Vec<usize>,
     pub whole_crc32c: u32,
@@ -53,8 +51,6 @@ impl CrcBridgeManifest {
         }
         let whole_crc32c = crc32c_bridge_chunks(&sub_crcs, &sub_lens);
         Self {
-            subchunk_size: cs,
-            total_len: data.len(),
             sub_crcs,
             sub_lens,
             whole_crc32c,
@@ -76,22 +72,6 @@ impl CrcBridgeManifest {
         }
         let whole_crc32c = crc32c_bridge_chunks(&sub_crcs, &sub_lens);
         Self {
-            subchunk_size: slices.first().map(|s| s.len()).unwrap_or(0),
-            total_len: off,
-            sub_crcs,
-            sub_lens,
-            whole_crc32c,
-        }
-    }
-
-    /// Bridge a pre-existing sequence of `(crc, len)` pairs (e.g. across NVMe stripes or
-    /// multi-layer RDMA scatter-gather completions) without touching payload bytes.
-    pub fn from_precomputed(subchunk_size: usize, sub_crcs: Vec<u32>, sub_lens: Vec<usize>) -> Self {
-        let total_len = sub_lens.iter().sum();
-        let whole_crc32c = crc32c_bridge_chunks(&sub_crcs, &sub_lens);
-        Self {
-            subchunk_size,
-            total_len,
             sub_crcs,
             sub_lens,
             whole_crc32c,
@@ -102,21 +82,5 @@ impl CrcBridgeManifest {
     #[inline]
     pub fn verify_bridge(&self) -> bool {
         crc32c_bridge_chunks(&self.sub_crcs, &self.sub_lens) == self.whole_crc32c
-    }
-
-    /// Compact 32-bit digest of the sub-chunk CRC array itself (stored in SlotTrailer).
-    pub fn manifest_digest(&self) -> u32 {
-        let bytes: Vec<u8> = self
-            .sub_crcs
-            .iter()
-            .flat_map(|c| c.to_le_bytes())
-            .collect();
-        crc32c_hw(&bytes)
-    }
-
-    /// Algebraically extend a rolling prefix chain CRC with the next KV block's CRC.
-    #[inline]
-    pub fn bridge_prefix_chain(prev_prefix_crc: u32, block_crc: u32, block_len: usize) -> u32 {
-        crc32c_combine(prev_prefix_crc, block_crc, block_len)
     }
 }

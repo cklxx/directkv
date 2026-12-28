@@ -28,14 +28,27 @@ impl NvmeStripedTier {
             .file_name()
             .map(std::ffi::OsStr::to_os_string)
             .unwrap_or_default();
-        let mut tiers = Vec::with_capacity(1 + config.extra_dirs.len());
-        tiers.push(Arc::new(NvmeTier::open(config.clone())?));
+        let mut pending = Vec::with_capacity(1 + config.extra_dirs.len());
+
+        // Open every disk with deletion disabled first: if a later disk fails,
+        // dropping already-opened tiers must not unlink existing slab data.
+        let mut primary_cfg = config.clone();
+        primary_cfg.remove_on_drop = false;
+        pending.push(NvmeTier::open(primary_cfg)?);
         for dir in &config.extra_dirs {
             let mut disk_cfg = config.clone();
             disk_cfg.path = dir.join(&file_name);
-            tiers.push(Arc::new(NvmeTier::open(disk_cfg)?));
+            disk_cfg.remove_on_drop = false;
+            pending.push(NvmeTier::open(disk_cfg)?);
         }
-        Ok(Self { tiers })
+        if config.remove_on_drop {
+            for tier in &mut pending {
+                tier.set_remove_on_drop(true);
+            }
+        }
+        Ok(Self {
+            tiers: pending.into_iter().map(Arc::new).collect(),
+        })
     }
 
     pub fn disk_count(&self) -> usize {
@@ -111,7 +124,10 @@ impl NvmeStripedTier {
         if let Some(e) = first_err.into_inner().unwrap() {
             return Err(e);
         }
-        Ok((verified.load(Ordering::Relaxed) as usize, xor_crcs.load(Ordering::Relaxed)))
+        Ok((
+            verified.load(Ordering::Relaxed) as usize,
+            xor_crcs.load(Ordering::Relaxed),
+        ))
     }
 }
 

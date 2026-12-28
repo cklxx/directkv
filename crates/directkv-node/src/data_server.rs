@@ -4,7 +4,7 @@
 //! and piggybacks `RemoteSlotHint` on every Put/Get/Promote response so clients upgrade
 //! immediately to 1-hop one-sided RDMA reads.
 
-use std::io::{self, IoSlice, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use directkv_core::protocol::{DATA_HEADER_LEN, MAX_DP_PAYLOAD};
+use directkv_core::protocol::{write_vectored_all, DATA_HEADER_LEN, MAX_DP_PAYLOAD};
 use directkv_core::{BlockKey, DataFrameHeader, DataOp, DataStatus};
 use directkv_storage::StorageEngine;
 use parking_lot::Mutex;
@@ -223,27 +223,6 @@ fn handle_connection(
                 }
             }
 
-            DataOp::PromoteHint => {
-                let mut resp = DataFrameHeader::new(DataOp::PromoteHint, req.req_id, key, 0, 0, 0);
-                match storage.lookup_or_promote_hint(key) {
-                    Ok(Some((sidx, sgen, len))) => {
-                        resp.status = DataStatus::Ok as u16;
-                        resp.payload_len = len;
-                        resp.slot_idx = sidx;
-                        resp.slot_gen_lo = (sgen & 0xFFFF_FFFF) as u32;
-                    }
-                    Ok(None) => {
-                        resp.status = DataStatus::NotFound as u16;
-                    }
-                    Err(_) => {
-                        resp.status = DataStatus::StorageErr as u16;
-                    }
-                }
-                if stream.write_all(&resp.to_bytes()).is_err() {
-                    break;
-                }
-            }
-
             DataOp::PrefixResolve => {
                 // Request payload contains N packed 16-byte BlockKeys.
                 // Response payload contains N packed 12-byte descriptors: (found: u32, slot_idx: u32, len: u32)
@@ -280,7 +259,7 @@ fn handle_connection(
 
             DataOp::Delete => {
                 let mut resp = DataFrameHeader::new(DataOp::Delete, req.req_id, key, 0, 0, 0);
-                resp.status = match storage.delete(key) {
+                resp.status = match storage.delete(key, req.hlc_ts) {
                     Ok(true) => DataStatus::Ok as u16,
                     Ok(false) => DataStatus::NotFound as u16,
                     Err(_) => DataStatus::StorageErr as u16,
@@ -332,35 +311,6 @@ fn read_exact_or_timeout(
         }
     }
     Ok(true)
-}
-
-fn write_vectored_all(stream: &mut TcpStream, hdr: &[u8], payload: &[u8]) -> io::Result<()> {
-    let mut h_off = 0usize;
-    let mut p_off = 0usize;
-    while h_off < hdr.len() || p_off < payload.len() {
-        let mut slices = [IoSlice::new(&[]), IoSlice::new(&[])];
-        let mut count = 0;
-        if h_off < hdr.len() {
-            slices[count] = IoSlice::new(&hdr[h_off..]);
-            count += 1;
-        }
-        if p_off < payload.len() {
-            slices[count] = IoSlice::new(&payload[p_off..]);
-            count += 1;
-        }
-        let n = stream.write_vectored(&slices[..count])?;
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero"));
-        }
-        let h_rem = hdr.len() - h_off;
-        if n <= h_rem {
-            h_off += n;
-        } else {
-            h_off = hdr.len();
-            p_off += n - h_rem;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

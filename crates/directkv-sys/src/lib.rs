@@ -89,9 +89,13 @@ extern "C" {
     fn dkv_memcpy_crc32c(dst: *mut u8, src: *const u8, len: usize, non_temporal: c_int) -> u32;
     fn dkv_crc32c_combine(crc_a: u32, crc_b: u32, len_b: usize) -> u32;
     fn dkv_crc32c_bridge_chunks(sub_crcs: *const u32, sub_lens: *const usize, count: usize) -> u32;
-    fn dkv_fast_memcpy(dst: *mut u8, src: *const u8, len: usize, non_temporal: c_int);
 
-    fn dkv_alloc_ddr_arena(len: usize, numa_node: c_int, try_mlock: c_int, out: *mut DkvMemRegion) -> c_int;
+    fn dkv_alloc_ddr_arena(
+        len: usize,
+        numa_node: c_int,
+        try_mlock: c_int,
+        out: *mut DkvMemRegion,
+    ) -> c_int;
     fn dkv_create_shm_arena(
         shm_name: *const c_char,
         len: usize,
@@ -111,7 +115,11 @@ extern "C" {
 
     fn dkv_uring_create(entries: u32) -> *mut DkvUring;
     fn dkv_uring_destroy(ring: *mut DkvUring);
-    fn dkv_open_direct_file(path: *const c_char, prealloc_bytes: u64, out_is_direct: *mut c_int) -> c_int;
+    fn dkv_open_direct_file(
+        path: *const c_char,
+        prealloc_bytes: u64,
+        out_is_direct: *mut c_int,
+    ) -> c_int;
     fn dkv_uring_submit_and_wait(
         ring: *mut DkvUring,
         reqs: *const DkvIoReq,
@@ -142,11 +150,6 @@ pub fn crc32c_hw(data: &[u8]) -> u32 {
 }
 
 #[inline]
-pub fn crc32c_hw_extend(init_crc: u32, data: &[u8]) -> u32 {
-    unsafe { dkv_crc32c_hw(init_crc, data.as_ptr(), data.len()) }
-}
-
-#[inline]
 pub fn crc32c_ref(data: &[u8]) -> u32 {
     unsafe { dkv_crc32c_ref(0, data.as_ptr(), data.len()) }
 }
@@ -170,21 +173,13 @@ pub fn memcpy_crc32c(dst: &mut [u8], src: &[u8], non_temporal: bool) -> u32 {
 /// # Safety
 /// `dst` and `src` must be valid for `len` bytes and non-overlapping.
 #[inline]
-pub unsafe fn memcpy_crc32c_raw(dst: *mut u8, src: *const u8, len: usize, non_temporal: bool) -> u32 {
+pub unsafe fn memcpy_crc32c_raw(
+    dst: *mut u8,
+    src: *const u8,
+    len: usize,
+    non_temporal: bool,
+) -> u32 {
     dkv_memcpy_crc32c(dst, src, len, if non_temporal { 1 } else { 0 })
-}
-
-#[inline]
-pub fn fast_memcpy(dst: &mut [u8], src: &[u8], non_temporal: bool) {
-    assert_eq!(dst.len(), src.len());
-    unsafe {
-        dkv_fast_memcpy(
-            dst.as_mut_ptr(),
-            src.as_ptr(),
-            src.len(),
-            if non_temporal { 1 } else { 0 },
-        );
-    }
 }
 
 /// Algebraic GF(2) CRC32C bridge: `CRC32C(A || B)` from `CRC32C(A)`, `CRC32C(B)`, `len(B)`.
@@ -266,12 +261,7 @@ impl OwnedMemRegion {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid shm_name"))?;
         let mut raw = DkvMemRegion::default();
         let rc = unsafe {
-            dkv_attach_shm_arena(
-                cname.as_ptr(),
-                len,
-                if writable { 1 } else { 0 },
-                &mut raw,
-            )
+            dkv_attach_shm_arena(cname.as_ptr(), len, if writable { 1 } else { 0 }, &mut raw)
         };
         if rc != 0 {
             return Err(io::Error::from_raw_os_error(-rc));
@@ -293,13 +283,9 @@ impl OwnedMemRegion {
     }
 
     #[inline]
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.raw.len
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.raw.len == 0
     }
 
     #[inline]
@@ -310,11 +296,6 @@ impl OwnedMemRegion {
     #[inline]
     pub fn is_locked(&self) -> bool {
         self.raw.is_locked != 0
-    }
-
-    #[inline]
-    pub fn numa_node(&self) -> i32 {
-        self.raw.numa_node
     }
 }
 
@@ -469,7 +450,9 @@ mod tests {
 
     #[test]
     fn test_crc32c_hw_matches_ref_and_bridge_exact() {
-        let lengths = [0usize, 1, 3, 7, 8, 15, 63, 64, 1000, 4096, 12287, 12288, 12289, 65536, 262144];
+        let lengths = [
+            0usize, 1, 3, 7, 8, 15, 63, 64, 1000, 4096, 12287, 12288, 12289, 65536, 262144,
+        ];
         for &len in &lengths {
             let data: Vec<u8> = (0..len).map(|i| ((i * 131 + 17) & 0xFF) as u8).collect();
             let c_ref = crc32c_ref(&data);
@@ -479,7 +462,11 @@ mod tests {
             // Verify fused memcpy + crc32c
             let mut dst = vec![0u8; len];
             let c_fused = memcpy_crc32c(&mut dst, &data, false);
-            assert_eq!(c_fused, c_ref, "Fused memcpy_crc32c mismatch at len={}", len);
+            assert_eq!(
+                c_fused, c_ref,
+                "Fused memcpy_crc32c mismatch at len={}",
+                len
+            );
             assert_eq!(dst, data);
         }
 
@@ -502,7 +489,10 @@ mod tests {
         }
         assert_eq!(off, total.len());
         let bridged = crc32c_bridge_chunks(&sub_crcs, &sub_lens);
-        assert_eq!(bridged, whole_crc, "Algebraic CRC32C bridge must equal whole-buffer CRC");
+        assert_eq!(
+            bridged, whole_crc,
+            "Algebraic CRC32C bridge must equal whole-buffer CRC"
+        );
     }
 
     #[test]
@@ -515,7 +505,8 @@ mod tests {
 
         // Create & cross-attach POSIX SHM-RDMA arena
         let shm_name = format!("/dkv_sys_test_{}", std::process::id());
-        let srv = OwnedMemRegion::create_shm(&shm_name, 1024 * 1024, Some(0), true).expect("create_shm");
+        let srv =
+            OwnedMemRegion::create_shm(&shm_name, 1024 * 1024, Some(0), true).expect("create_shm");
         let cli = OwnedMemRegion::attach_shm(&shm_name, 1024 * 1024, false).expect("attach_shm");
         unsafe {
             ptr::write_bytes(srv.as_mut_ptr(), 0xA5, 4096);
@@ -536,7 +527,8 @@ mod tests {
             .join(format!("dkv_uring_unit_{}.bin", std::process::id()))
             .to_string_lossy()
             .into_owned();
-        let (fd, _is_direct) = IoUringEngine::open_direct_file(&test_file, 1024 * 1024).expect("open_direct");
+        let (fd, _is_direct) =
+            IoUringEngine::open_direct_file(&test_file, 1024 * 1024).expect("open_direct");
 
         let wbuf = OwnedMemRegion::alloc_ddr(65536, Some(0), false).unwrap();
         let rbuf = OwnedMemRegion::alloc_ddr(65536, Some(0), false).unwrap();
@@ -546,7 +538,7 @@ mod tests {
             }
         }
         let wreq = [DkvIoReq {
-            user_data: 1,
+            user_data: 0,
             fd,
             len: 65536,
             offset: 0,
@@ -555,12 +547,14 @@ mod tests {
             pad: [0; 7],
         }];
         let mut cqes = [DkvIoCqe::default(); 4];
-        let n = ring.submit_and_wait(&wreq, &mut cqes, 1).expect("uring write");
+        let n = ring
+            .submit_and_wait(&wreq, &mut cqes, 1)
+            .expect("uring write");
         assert_eq!(n, 1);
         assert_eq!(cqes[0].res, 65536);
 
         let rreq = [DkvIoReq {
-            user_data: 2,
+            user_data: 0,
             fd,
             len: 65536,
             offset: 0,
@@ -568,7 +562,9 @@ mod tests {
             is_write: 0,
             pad: [0; 7],
         }];
-        let n = ring.submit_and_wait(&rreq, &mut cqes, 1).expect("uring read");
+        let n = ring
+            .submit_and_wait(&rreq, &mut cqes, 1)
+            .expect("uring read");
         assert_eq!(n, 1);
         assert_eq!(cqes[0].res, 65536);
 
@@ -584,5 +580,15 @@ mod tests {
         // Probe libibverbs.so.1 dynamically (should succeed with 0 devices on VM without HCA)
         let devs = probe_rdma_devices().expect("libibverbs.so.1 probe should succeed");
         eprintln!("Probed RDMA hardware devices: {:?}", devs);
+    }
+
+    #[test]
+    fn pin_thread_cpu_rejects_out_of_bounds_cpu_ids() {
+        for cpu in [10_000usize, 100_000, 1 << 20] {
+            let err = pin_thread_cpu(cpu).expect_err("out-of-range cpu id must fail");
+            assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+        }
+        let err = pin_thread_cpu(usize::MAX).expect_err("negative cpu id must fail");
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
     }
 }

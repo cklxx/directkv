@@ -20,7 +20,11 @@ pub struct MembershipTable {
 }
 
 impl MembershipTable {
-    pub fn new(self_desc: NodeDescriptor, suspect_timeout: Duration, dead_timeout: Duration) -> Self {
+    pub fn new(
+        self_desc: NodeDescriptor,
+        suspect_timeout: Duration,
+        dead_timeout: Duration,
+    ) -> Self {
         let self_id = self_desc.node_id;
         let mut ring = ConsistentHashRing::new(128);
         ring.upsert_member(self_desc);
@@ -94,7 +98,9 @@ impl MembershipTable {
                     true
                 } else if desc.incarnation == cur.incarnation {
                     status_rank(desc.status) > status_rank(cur.status)
-                        || (direct_contact && desc.status == NodeStatus::Alive && cur.status == NodeStatus::Alive)
+                        || (direct_contact
+                            && desc.status == NodeStatus::Alive
+                            && cur.status == NodeStatus::Alive)
                 } else {
                     false
                 }
@@ -115,6 +121,7 @@ impl MembershipTable {
                     c.status != desc.status
                         || c.incarnation != desc.incarnation
                         || c.shm_name != desc.shm_name
+                        || c.arena_id != desc.arena_id
                         || c.data_addr != desc.data_addr
                 })
                 .unwrap_or(true);

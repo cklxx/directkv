@@ -85,12 +85,29 @@ pub struct ClientReadResult {
 
 #[derive(Debug, Default)]
 pub struct ClientMetrics {
-    pub rdma_primary_hits: AtomicU64,
-    pub rdma_dir_hits: AtomicU64,
     pub tcp_fallbacks: AtomicU64,
     pub l0_hits: AtomicU64,
     pub read_repairs: AtomicU64,
     pub replica_failovers: AtomicU64,
+}
+
+const RDMA_RETRY_ATTEMPTS: usize = 4;
+
+fn rdma_read_with_retry(
+    reader: &directkv_core::RemoteSlabReader,
+    key: BlockKey,
+    slot_hint: Option<u32>,
+    out_buf: &mut Vec<u8>,
+) -> SlabReadOutcome {
+    let mut outcome = reader.read_1hop(key, slot_hint, out_buf);
+    for _ in 1..RDMA_RETRY_ATTEMPTS {
+        if !matches!(outcome, SlabReadOutcome::RetryRace) {
+            break;
+        }
+        thread::yield_now();
+        outcome = reader.read_1hop(key, slot_hint, out_buf);
+    }
+    outcome
 }
 
 const HINT_SHARDS: usize = 64;
@@ -174,7 +191,10 @@ impl DirectKvClient {
         let rdma = Arc::new(ShmRdmaFabric::new());
         let tcp = Arc::new(TcpPool::new(64));
         let topo_epoch = Arc::new(AtomicU64::new(0));
-        let init_snap = Arc::new(RoutingSnapshot::from_ring(ConsistentHashRing::new(128), &rdma));
+        let init_snap = Arc::new(RoutingSnapshot::from_ring(
+            ConsistentHashRing::new(128),
+            &rdma,
+        ));
         let snapshot = Arc::new(RwLock::new(init_snap));
         let l0 = if config.l0_cache_bytes > 0 {
             Some(L0ClientCache::new(config.l0_cache_bytes))
@@ -202,7 +222,8 @@ impl DirectKvClient {
                     if stop_bg.load(Ordering::Relaxed) {
                         break;
                     }
-                    let _ = refresh_topology_once(&seeds_bg, &ring_bg, &rdma_bg, &epoch_bg, &snap_bg);
+                    let _ =
+                        refresh_topology_once(&seeds_bg, &ring_bg, &rdma_bg, &epoch_bg, &snap_bg);
                 }
             })?;
 
@@ -229,7 +250,13 @@ impl DirectKvClient {
     }
 
     pub fn refresh_topology(&self) -> io::Result<usize> {
-        refresh_topology_once(&self.config.seeds, &self.ring, &self.rdma, &self.topo_epoch, &self.snapshot)
+        refresh_topology_once(
+            &self.config.seeds,
+            &self.ring,
+            &self.rdma,
+            &self.topo_epoch,
+            &self.snapshot,
+        )
     }
 
     #[inline]
@@ -305,7 +332,8 @@ impl DirectKvClient {
     ) -> io::Result<CrcBridgeManifest> {
         let total: usize = layer_slices.iter().map(|s| s.len()).sum();
         let mut gathered = vec![0u8; total];
-        let manifest = CrcBridgeManifest::gather_copy_and_bridge(&mut gathered, layer_slices, false);
+        let manifest =
+            CrcBridgeManifest::gather_copy_and_bridge(&mut gathered, layer_slices, false);
         self.put_with_crc(key, &gathered, manifest.whole_crc32c)?;
         Ok(manifest)
     }
@@ -314,7 +342,10 @@ impl DirectKvClient {
         let ring = self.ring.read().clone();
         let replicas = ring.preference_list(key, self.config.replication_factor);
         if replicas.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "no alive storage nodes"));
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "no alive storage nodes",
+            ));
         }
 
         let hlc_ts = self.next_hlc_ts();
@@ -339,7 +370,11 @@ impl DirectKvClient {
                 Ok(resp) => {
                     last_err = Some(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("node {} put rejected: {:?}", node_id, DataStatus::from_u16(resp.status)),
+                        format!(
+                            "node {} put rejected: {:?}",
+                            node_id,
+                            DataStatus::from_u16(resp.status)
+                        ),
                     ));
                 }
                 Err(e) => {
@@ -369,7 +404,11 @@ impl DirectKvClient {
     /// 2) True 1-Hop One-Sided SHM-RDMA Read (zero server CPU, zero locks, AVX-512 fused copy+CRC)
     /// 3) 1-Hop TCP Data Plane Read (promotes cold blocks from Server NVMe `io_uring` tier into L1 DDR!)
     /// 4) Automatic Failover across surviving Consistent-Hash Replicas on node crash or miss!
-    pub fn get(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<Option<ClientReadResult>> {
+    pub fn get(
+        &self,
+        key: BlockKey,
+        out_buf: &mut Vec<u8>,
+    ) -> io::Result<Option<ClientReadResult>> {
         // 1. L0 Client Cache
         if let Some(l0) = &self.l0 {
             if let Some(crc) = l0.get(key, out_buf) {
@@ -397,7 +436,9 @@ impl DirectKvClient {
         }
 
         let fast = self.with_snapshot_fast(|snap| {
-            let replicas = snap.ring.preference_list(key, self.config.replication_factor);
+            let replicas = snap
+                .ring
+                .preference_list(key, self.config.replication_factor);
             if replicas.is_empty() {
                 return FastResult::NoNodes;
             }
@@ -438,7 +479,7 @@ impl DirectKvClient {
                     let idx = (start_idx + attempt) % replicas.len;
                     let node_id = replicas.ids[idx];
                     if let Some(reader) = snap.get_rdma(node_id) {
-                        match reader.read_1hop(key, None, out_buf) {
+                        match rdma_read_with_retry(reader, key, None, out_buf) {
                             SlabReadOutcome::HitPrimaryDirect {
                                 len,
                                 crc32c,
@@ -446,7 +487,9 @@ impl DirectKvClient {
                                 ..
                             } => {
                                 if attempt > 0 {
-                                    self.metrics.replica_failovers.fetch_add(1, Ordering::Relaxed);
+                                    self.metrics
+                                        .replica_failovers
+                                        .fetch_add(1, Ordering::Relaxed);
                                 }
                                 if let Some(l0) = &self.l0 {
                                     l0.put(key, out_buf.clone(), crc32c);
@@ -466,7 +509,9 @@ impl DirectKvClient {
                                 ..
                             } => {
                                 if attempt > 0 {
-                                    self.metrics.replica_failovers.fetch_add(1, Ordering::Relaxed);
+                                    self.metrics
+                                        .replica_failovers
+                                        .fetch_add(1, Ordering::Relaxed);
                                 }
                                 if let Some(l0) = &self.l0 {
                                     l0.put(key, out_buf.clone(), crc32c);
@@ -486,10 +531,7 @@ impl DirectKvClient {
             }
 
             let mut addrs = [None; directkv_core::ring::MAX_REPLICAS];
-            for (slot, node_id) in addrs
-                .iter_mut()
-                .zip(replicas.ids[..replicas.len].iter())
-            {
+            for (slot, node_id) in addrs.iter_mut().zip(replicas.ids[..replicas.len].iter()) {
                 *slot = snap.ring.get_node(*node_id).map(|d| d.data_addr);
             }
             FastResult::NeedTcp {
@@ -502,7 +544,10 @@ impl DirectKvClient {
         let (replicas, start_idx, addrs) = match fast {
             FastResult::Hit(r) => return Ok(Some(r)),
             FastResult::NoNodes => {
-                return Err(io::Error::new(io::ErrorKind::NotConnected, "no alive nodes"))
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "no alive nodes",
+                ))
             }
             FastResult::NeedTcp {
                 replicas,
@@ -529,7 +574,9 @@ impl DirectKvClient {
                     }
                     self.metrics.tcp_fallbacks.fetch_add(1, Ordering::Relaxed);
                     if attempt > 0 {
-                        self.metrics.replica_failovers.fetch_add(1, Ordering::Relaxed);
+                        self.metrics
+                            .replica_failovers
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                     self.put_hint(key, node_id, resp.slot_idx);
                     if let Some(l0) = &self.l0 {
@@ -565,9 +612,13 @@ impl DirectKvClient {
         let ring = self.ring.read().clone();
         let replicas = ring.preference_list(key, self.config.replication_factor);
         if replicas.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "no alive nodes"));
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "no alive nodes",
+            ));
         }
 
+        let required_r = self.config.read_quorum.min(replicas.len).max(1);
         let mut best: Option<(Vec<u8>, ClientReadResult)> = None;
         let mut stale_or_missing: Vec<(u32, SocketAddr)> = Vec::new();
         let mut responded = 0usize;
@@ -580,7 +631,8 @@ impl DirectKvClient {
             let mut tmp = Vec::new();
             let hit = if self.config.transport_mode == TransportMode::RdmaDirectFirst {
                 if let Some(reader) = self.rdma.get_attached(node_id) {
-                    match reader.read_1hop(key, self.get_hint(key, node_id), &mut tmp) {
+                    match rdma_read_with_retry(&reader, key, self.get_hint(key, node_id), &mut tmp)
+                    {
                         SlabReadOutcome::HitPrimaryDirect {
                             slot_idx,
                             len,
@@ -667,6 +719,15 @@ impl DirectKvClient {
             }
         }
 
+        if responded < required_r {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "read quorum failed: responded={} < R={}",
+                    responded, required_r
+                ),
+            ));
+        }
         if let Some((best_data, best_res)) = best {
             // Repair stale or missing replicas asynchronously / inline
             for (stale_id, addr) in stale_or_missing {
@@ -685,7 +746,6 @@ impl DirectKvClient {
                     }
                 }
             }
-            let _ = responded;
             out_buf.clear();
             out_buf.extend_from_slice(&best_data);
             Ok(Some(best_res))
@@ -712,7 +772,10 @@ impl DirectKvClient {
         // Group block indices by primary replica node
         let mut by_node: HashMap<u32, Vec<(usize, BlockKey)>> = HashMap::new();
         for (idx, &k) in keys.iter().enumerate() {
-            if let Some(primary) = ring.preference_list(k, self.config.replication_factor).primary() {
+            if let Some(primary) = ring
+                .preference_list(k, self.config.replication_factor)
+                .primary()
+            {
                 by_node.entry(primary).or_default().push((idx, k));
             }
         }
@@ -725,7 +788,10 @@ impl DirectKvClient {
             };
             let batch_keys: Vec<BlockKey> = items.iter().map(|(_, k)| *k).collect();
             let req_id = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
-            if let Ok(results) = self.tcp.rpc_prefix_resolve(desc.data_addr, req_id, &batch_keys) {
+            if let Ok(results) = self
+                .tcp
+                .rpc_prefix_resolve(desc.data_addr, req_id, &batch_keys)
+            {
                 for ((orig_idx, key), res) in items.into_iter().zip(results) {
                     if let Some((slot_idx, _len)) = res {
                         hit_flags[orig_idx] = true;
@@ -753,6 +819,15 @@ impl Drop for DirectKvClient {
     }
 }
 
+fn bind_udp_for_target(target: &SocketAddr) -> io::Result<UdpSocket> {
+    let sock = match target {
+        SocketAddr::V4(_) => UdpSocket::bind("0.0.0.0:0")?,
+        SocketAddr::V6(_) => UdpSocket::bind("[::]:0")?,
+    };
+    sock.set_read_timeout(Some(Duration::from_millis(150)))?;
+    Ok(sock)
+}
+
 fn refresh_topology_once(
     seeds: &[SocketAddr],
     ring_lock: &RwLock<ConsistentHashRing>,
@@ -760,9 +835,8 @@ fn refresh_topology_once(
     topo_epoch: &AtomicU64,
     snapshot_lock: &RwLock<Arc<RoutingSnapshot>>,
 ) -> io::Result<usize> {
-    let sock = UdpSocket::bind("127.0.0.1:0")?;
-    sock.set_read_timeout(Some(Duration::from_millis(150)))?;
-    let req = ControlMsg::SnapshotReq { seq: 1 }.encode();
+    const REQ_SEQ: u64 = 1;
+    let req = ControlMsg::SnapshotReq { seq: REQ_SEQ }.encode();
 
     // Try all known alive nodes first, then static seeds (zero master!)
     let mut targets: Vec<SocketAddr> = {
@@ -780,28 +854,73 @@ fn refresh_topology_once(
     }
 
     let mut rx = vec![0u8; 65_536];
+    let mut v4_sock: Option<UdpSocket> = None;
+    let mut v6_sock: Option<UdpSocket> = None;
     for target in targets {
+        let sock = match target {
+            SocketAddr::V4(_) => {
+                if v4_sock.is_none() {
+                    v4_sock = Some(bind_udp_for_target(&target)?);
+                }
+                v4_sock.as_ref().unwrap()
+            }
+            SocketAddr::V6(_) => {
+                if v6_sock.is_none() {
+                    v6_sock = Some(bind_udp_for_target(&target)?);
+                }
+                v6_sock.as_ref().unwrap()
+            }
+        };
         if sock.send_to(&req, target).is_err() {
             continue;
         }
-        if let Ok((n, _)) = sock.recv_from(&mut rx) {
-            if let Ok(ControlMsg::SnapshotResp { epoch, members, .. }) = ControlMsg::decode(&rx[..n])
-            {
-                let new_ring = ConsistentHashRing::from_members(epoch, members.iter().cloned());
-                let alive = new_ring.alive_count();
-                for m in &members {
-                    if m.status == NodeStatus::Alive {
-                        let _ = rdma.ensure_attached(m);
-                    } else {
-                        rdma.detach(m.node_id);
+        let deadline = std::time::Instant::now() + Duration::from_millis(150);
+        loop {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            match sock.recv_from(&mut rx) {
+                Ok((n, src)) => {
+                    // Ignore spoofed/stale datagrams from other endpoints.
+                    if src != target {
+                        continue;
                     }
+                    let Ok(ControlMsg::SnapshotResp {
+                        seq,
+                        epoch,
+                        members,
+                        ..
+                    }) = ControlMsg::decode(&rx[..n])
+                    else {
+                        continue;
+                    };
+                    if seq != REQ_SEQ {
+                        continue;
+                    }
+                    let new_ring = ConsistentHashRing::from_members(epoch, members.iter().cloned());
+                    let alive = new_ring.alive_count();
+                    for m in &members {
+                        if m.status == NodeStatus::Alive {
+                            let _ = rdma.ensure_attached(m);
+                        } else {
+                            rdma.detach(m.node_id);
+                        }
+                    }
+                    let next_ep = topo_epoch.load(Ordering::Relaxed).wrapping_add(1).max(1);
+                    let new_snap = Arc::new(RoutingSnapshot::from_ring(new_ring.clone(), rdma));
+                    *ring_lock.write() = new_ring;
+                    *snapshot_lock.write() = new_snap;
+                    topo_epoch.store(next_ep, Ordering::Release);
+                    return Ok(alive);
                 }
-                let next_ep = topo_epoch.load(Ordering::Relaxed).wrapping_add(1).max(1);
-                let new_snap = Arc::new(RoutingSnapshot::from_ring(new_ring.clone(), rdma));
-                *ring_lock.write() = new_ring;
-                *snapshot_lock.write() = new_snap;
-                topo_epoch.store(next_ep, Ordering::Release);
-                return Ok(alive);
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
         }
     }
@@ -810,4 +929,93 @@ fn refresh_topology_once(
         io::ErrorKind::TimedOut,
         "failed to query topology snapshot from any node",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use directkv_core::{ConsistentHashRing, ControlMsg, NodeDescriptor, NodeStatus};
+
+    #[test]
+    fn udp_bind_uses_wildcard_matching_target_family() {
+        let v4: SocketAddr = "127.0.0.1:17001".parse().unwrap();
+        let sock4 = bind_udp_for_target(&v4).expect("bind v4 wildcard");
+        let local4 = sock4.local_addr().unwrap();
+        assert!(local4.is_ipv4());
+        assert!(local4.ip().is_unspecified());
+        assert_ne!(local4.port(), 0);
+
+        let v6: SocketAddr = "[::1]:17001".parse().unwrap();
+        if let Ok(sock6) = bind_udp_for_target(&v6) {
+            let local6 = sock6.local_addr().unwrap();
+            assert!(local6.is_ipv6());
+            assert!(local6.ip().is_unspecified());
+            assert_ne!(local6.port(), 0);
+        }
+    }
+
+    #[test]
+    fn topology_refresh_validates_response_source_and_seq() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let desc = NodeDescriptor {
+            node_id: 1,
+            arena_id: 42,
+            incarnation: 1,
+            status: NodeStatus::Alive,
+            control_addr: addr,
+            data_addr: "127.0.0.1:9".parse().unwrap(),
+            numa_node: -1,
+            rkey: 0,
+            arena_len: 0,
+            num_slots: 8,
+            slot_stride: 4096,
+            shm_name: String::new(),
+        };
+        let desc_thread = desc.clone();
+        let desc_spoof = desc.clone();
+        let desc_ok = desc.clone();
+        let server_thread = thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            let (n, src) = server.recv_from(&mut buf).unwrap();
+            assert!(n > 0);
+            let wrong_seq = ControlMsg::SnapshotResp {
+                seq: 999,
+                epoch: 1,
+                members: vec![desc_thread],
+            }
+            .encode();
+            server.send_to(&wrong_seq, src).unwrap();
+
+            let spoof = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let spoof_msg = ControlMsg::SnapshotResp {
+                seq: 1,
+                epoch: 66,
+                members: vec![desc_spoof],
+            }
+            .encode();
+            spoof.send_to(&spoof_msg, src).unwrap();
+
+            let ok = ControlMsg::SnapshotResp {
+                seq: 1,
+                epoch: 2,
+                members: vec![desc_ok],
+            }
+            .encode();
+            server.send_to(&ok, src).unwrap();
+        });
+
+        let ring = RwLock::new(ConsistentHashRing::new(128));
+        let rdma = ShmRdmaFabric::new();
+        let epoch = AtomicU64::new(0);
+        let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
+            ConsistentHashRing::new(128),
+            &rdma,
+        )));
+        let alive =
+            refresh_topology_once(&[addr], &ring, &rdma, &epoch, &snap).expect("refresh ok");
+        assert_eq!(alive, 1);
+        assert_eq!(ring.read().epoch, 2);
+        server_thread.join().unwrap();
+    }
 }

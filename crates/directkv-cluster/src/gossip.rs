@@ -109,7 +109,9 @@ impl GossipAgent {
                         let newly_suspected = m_arc.sweep_timeouts();
                         if !newly_suspected.is_empty() && !peers.is_empty() {
                             for susp in newly_suspected {
-                                for helper in peers.iter().filter(|p| p.node_id != susp.node_id).take(2) {
+                                for helper in
+                                    peers.iter().filter(|p| p.node_id != susp.node_id).take(2)
+                                {
                                     let pr = ControlMsg::PingReq {
                                         from_id: me.node_id,
                                         seq: seq_gen.fetch_add(1, Ordering::Relaxed),

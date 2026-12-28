@@ -133,8 +133,8 @@ fn pick_nvme_dir(env_key: &str, default_mount: &str) -> PathBuf {
 fn verify_distributed_cluster_correctness() {
     println!("--- [2/5] Masterless 4-Node Distributed Consistency, NVMe Tier & Chaos Tests ---");
     let pid = std::process::id();
-    let nvme_base0 = pick_nvme_dir("DIRECTKV_NVME_DIR0", "/data00")
-        .join(format!("directkv-test-{}", pid));
+    let nvme_base0 =
+        pick_nvme_dir("DIRECTKV_NVME_DIR0", "/data00").join(format!("directkv-test-{}", pid));
     let _ = std::fs::create_dir_all(&nvme_base0);
     // Optional second NVMe mount: when present each node strips across both disks.
     let nvme_base1 = std::env::var("DIRECTKV_NVME_DIR1")
@@ -179,7 +179,10 @@ fn verify_distributed_cluster_correctness() {
         if all_converged {
             break;
         }
-        assert!(t_conv.elapsed() < Duration::from_secs(5), "SWIM gossip failed to converge");
+        assert!(
+            t_conv.elapsed() < Duration::from_secs(5),
+            "SWIM gossip failed to converge"
+        );
         thread::sleep(Duration::from_millis(20));
     }
     println!(
@@ -244,7 +247,8 @@ fn verify_distributed_cluster_correctness() {
     for &k in &prefix_keys[..5] {
         client.put(k, &payload_64k).unwrap();
     }
-    let (longest_cached, resolved_keys) = client.resolve_llm_prefix(&hasher, &prompt_tokens).unwrap();
+    let (longest_cached, resolved_keys) =
+        client.resolve_llm_prefix(&hasher, &prompt_tokens).unwrap();
     assert_eq!(longest_cached, 5);
     assert_eq!(resolved_keys.len(), 8);
     println!("  [PASS] LLM Prefix Lookup: resolved 5/8 cached prefix blocks in 1 batch round");
@@ -308,7 +312,10 @@ fn verify_distributed_cluster_correctness() {
         if client.alive_nodes() == 3 {
             break;
         }
-        assert!(t_fail.elapsed() < Duration::from_secs(5), "SWIM failed to detect dead node");
+        assert!(
+            t_fail.elapsed() < Duration::from_secs(5),
+            "SWIM failed to detect dead node"
+        );
         thread::sleep(Duration::from_millis(80));
     }
 
@@ -338,7 +345,10 @@ fn verify_distributed_cluster_correctness() {
 
         // Corrupt-CRC ingress rejection test
         let bad_put = client.put_with_crc(stress_key, &pat_a, crc_a ^ 0x0001_0000);
-        assert!(bad_put.is_err(), "Server must reject corrupted ingress CRC32C");
+        assert!(
+            bad_put.is_err(),
+            "Server must reject corrupted ingress CRC32C"
+        );
 
         // Concurrent mutation vs. 1-sided RDMA read stress test (zero locks on readers!)
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -361,7 +371,10 @@ fn verify_distributed_cluster_correctness() {
                             res.crc32c
                         );
                         let expected_byte = if res.crc32c == crc_a { 0xAA } else { 0x55 };
-                        assert!(buf.iter().all(|&b| b == expected_byte), "Torn payload byte detected!");
+                        assert!(
+                            buf.iter().all(|&b| b == expected_byte),
+                            "Torn payload byte detected!"
+                        );
                         v.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -398,7 +411,10 @@ fn verify_multiprocess_cluster() {
     let cur_exe = std::env::current_exe().unwrap();
     let node_bin = cur_exe.parent().unwrap().join("directkv-node");
     if !node_bin.exists() {
-        println!("  [SKIP] directkv-node binary not built next to bench ({:?})", node_bin);
+        println!(
+            "  [SKIP] directkv-node binary not built next to bench ({:?})",
+            node_bin
+        );
         return;
     }
 
@@ -811,7 +827,10 @@ fn bench_nvme_io_uring_dual_disk() {
         whandles.push(thread::spawn(move || {
             let mut keys = Vec::with_capacity(blocks_per_shard);
             for b in 0..blocks_per_shard {
-                keys.push(BlockKey::new(disk_i as u64 * 100_000 + b as u64 + 1, 0xCAFE));
+                keys.push(BlockKey::new(
+                    disk_i as u64 * 100_000 + b as u64 + 1,
+                    0xCAFE,
+                ));
             }
             for chunk in keys.chunks(32) {
                 let items: Vec<NvmeBatchItem<'_>> = chunk
@@ -840,7 +859,9 @@ fn bench_nvme_io_uring_dual_disk() {
         let t = tier.clone();
         rhandles.push(thread::spawn(move || {
             let mut scratch = vec![0u8; block_size];
-            let (cnt, _xor) = t.read_batch_verify(&keys, &mut scratch).expect("nvme read_batch_verify");
+            let (cnt, _xor) = t
+                .read_batch_verify(&keys, &mut scratch)
+                .expect("nvme read_batch_verify");
             assert_eq!(cnt, keys.len());
         }));
     }

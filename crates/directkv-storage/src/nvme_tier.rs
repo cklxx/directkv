@@ -132,6 +132,19 @@ pub struct NvmeTier {
 unsafe impl Send for NvmeTier {}
 unsafe impl Sync for NvmeTier {}
 
+fn validate_cqe_user_data(cqe: &DkvIoCqe, bound: usize) -> io::Result<usize> {
+    if cqe.user_data >= bound as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "io_uring CQE user_data {} out of bounds for batch of {}",
+                cqe.user_data, bound
+            ),
+        ));
+    }
+    Ok(cqe.user_data as usize)
+}
+
 /// Apply an upsert to the reconstructed index and reverse slot map, evicting
 /// the previous occupant of the reused slot (same logic as live writes).
 fn apply_upsert(
@@ -200,7 +213,13 @@ impl NvmeTier {
         };
         for e in &replayed.snapshot {
             validate(e.disk_slot, e.payload_len)?;
-            apply_upsert(&mut index, &mut slot_keys, e.key, e.disk_slot, e.payload_len);
+            apply_upsert(
+                &mut index,
+                &mut slot_keys,
+                e.key,
+                e.disk_slot,
+                e.payload_len,
+            );
         }
         for op in &replayed.ops {
             if op.delete {
@@ -212,7 +231,13 @@ impl NvmeTier {
                 }
             } else {
                 validate(op.disk_slot, op.payload_len)?;
-                apply_upsert(&mut index, &mut slot_keys, op.key, op.disk_slot, op.payload_len);
+                apply_upsert(
+                    &mut index,
+                    &mut slot_keys,
+                    op.key,
+                    op.disk_slot,
+                    op.payload_len,
+                );
             }
         }
 
@@ -257,6 +282,10 @@ impl NvmeTier {
     /// On-disk slab path (and its `.idx.log` / `.idx.snap` sidecars).
     pub fn slab_path(&self) -> &std::path::Path {
         &self.config.path
+    }
+
+    pub(crate) fn set_remove_on_drop(&mut self, remove: bool) {
+        self.config.remove_on_drop = remove;
     }
 
     /// Bytes per slot (4 KiB header + payload rounded to 4 KiB).
@@ -314,7 +343,10 @@ impl NvmeTier {
 
             for (i, item) in chunk.iter().enumerate() {
                 if item.payload.len() > self.config.max_payload_len {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "nvme payload too large"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "nvme payload too large",
+                    ));
                 }
                 let disk_slot = guard.recovered_holes.pop().unwrap_or_else(|| {
                     let slot = guard.next_slot;
@@ -326,10 +358,18 @@ impl NvmeTier {
                 // Fused copy payload into page-aligned DMA buffer + verify CRC bridge
                 let payload_dst = unsafe { buf_ptr.add(DISK_HEADER_OFFSET) };
                 let crc = unsafe {
-                    memcpy_crc32c_raw(payload_dst, item.payload.as_ptr(), item.payload.len(), false)
+                    memcpy_crc32c_raw(
+                        payload_dst,
+                        item.payload.as_ptr(),
+                        item.payload.len(),
+                        false,
+                    )
                 };
                 if item.payload_crc32c != 0 && crc != item.payload_crc32c {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "nvme ingress CRC mismatch"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "nvme ingress CRC mismatch",
+                    ));
                 }
                 // Bridge 4KB page sub-CRCs to preserve exact end-to-end CRC continuity onto NVMe
                 let manifest = CrcBridgeManifest::from_contiguous(item.payload, 65536);
@@ -360,11 +400,20 @@ impl NvmeTier {
                     is_write: 1,
                     pad: [0; 7],
                 });
-                assigned.push((disk_slot, item.key, item.payload.len() as u32, crc, item.hlc_ts, io_len));
+                assigned.push((
+                    disk_slot,
+                    item.key,
+                    item.payload.len() as u32,
+                    crc,
+                    item.hlc_ts,
+                    io_len,
+                ));
             }
 
             let mut cqes = vec![DkvIoCqe::default(); reqs.len()];
-            let done = guard.ring.submit_and_wait(&reqs, &mut cqes, reqs.len() as u32)?;
+            let done = guard
+                .ring
+                .submit_and_wait(&reqs, &mut cqes, reqs.len() as u32)?;
             if done < reqs.len() {
                 return Err(io::Error::other("short io_uring write completion"));
             }
@@ -372,7 +421,8 @@ impl NvmeTier {
                 if cqe.res < 0 {
                     return Err(io::Error::from_raw_os_error(-cqe.res));
                 }
-                let expected = reqs[cqe.user_data as usize].len as usize;
+                let qidx = validate_cqe_user_data(cqe, reqs.len())?;
+                let expected = reqs[qidx].len as usize;
                 if (cqe.res as usize) != expected {
                     return Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -410,7 +460,8 @@ impl NvmeTier {
                 );
                 written += 1;
                 self.total_writes.fetch_add(1, Ordering::Relaxed);
-                self.total_bytes_written.fetch_add(io_len as u64, Ordering::Relaxed);
+                self.total_bytes_written
+                    .fetch_add(io_len as u64, Ordering::Relaxed);
             }
             drop(slot_keys);
             drop(guard);
@@ -436,15 +487,15 @@ impl NvmeTier {
 
     /// Read a single KV block from NVMe via `io_uring` `O_DIRECT` and verify end-to-end CRC32C.
     pub fn read_one(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<Option<(u32, u64)>> {
+        let mut guard = self.worker.lock();
         let entry = match self.index.read().get(&key).copied() {
             Some(e) => e,
             None => return Ok(None),
         };
         let io_len = align_up(DISK_HEADER_OFFSET + entry.payload_len as usize, 4096);
-        let mut guard = self.worker.lock();
         let buf_ptr = guard.dma_pool.as_mut_ptr();
         let req = [DkvIoReq {
-            user_data: 1,
+            user_data: 0,
             fd: self.fd,
             len: io_len as u32,
             offset: (entry.disk_slot as u64) * (self.slot_bytes as u64),
@@ -454,6 +505,9 @@ impl NvmeTier {
         }];
         let mut cqe = [DkvIoCqe::default(); 1];
         let done = guard.ring.submit_and_wait(&req, &mut cqe, 1)?;
+        if done == 1 {
+            validate_cqe_user_data(&cqe[0], req.len())?;
+        }
         if done != 1 || cqe[0].res < 0 {
             let err = if done == 1 { -cqe[0].res } else { libc::EIO };
             return Err(io::Error::from_raw_os_error(err));
@@ -496,7 +550,8 @@ impl NvmeTier {
         }
 
         self.total_reads.fetch_add(1, Ordering::Relaxed);
-        self.total_bytes_read.fetch_add(io_len as u64, Ordering::Relaxed);
+        self.total_bytes_read
+            .fetch_add(io_len as u64, Ordering::Relaxed);
         Ok(Some((computed_crc, hdr.hlc_ts)))
     }
 
@@ -507,12 +562,11 @@ impl NvmeTier {
         keys: &[BlockKey],
         scratch: &mut Vec<u8>,
     ) -> io::Result<(usize, u64)> {
+        let mut guard = self.worker.lock();
         let locs: Vec<Option<NvmeIndexEntry>> = {
             let idx = self.index.read();
             keys.iter().map(|k| idx.get(k).copied()).collect()
         };
-
-        let mut guard = self.worker.lock();
         let cap = guard.batch_cap;
         let mut cursor = 0usize;
         let mut verified_count = 0usize;
@@ -525,7 +579,8 @@ impl NvmeTier {
             while cursor < keys.len() && reqs.len() < cap {
                 if let Some(loc) = locs[cursor] {
                     let slot_i = reqs.len();
-                    let buf_ptr = unsafe { guard.dma_pool.as_mut_ptr().add(slot_i * self.slot_bytes) };
+                    let buf_ptr =
+                        unsafe { guard.dma_pool.as_mut_ptr().add(slot_i * self.slot_bytes) };
                     let io_len = align_up(DISK_HEADER_OFFSET + loc.payload_len as usize, 4096);
                     reqs.push(DkvIoReq {
                         user_data: slot_i as u64,
@@ -545,7 +600,9 @@ impl NvmeTier {
                 break;
             }
             let mut cqes = vec![DkvIoCqe::default(); reqs.len()];
-            let done = guard.ring.submit_and_wait(&reqs, &mut cqes, reqs.len() as u32)?;
+            let done = guard
+                .ring
+                .submit_and_wait(&reqs, &mut cqes, reqs.len() as u32)?;
             if done != reqs.len() {
                 return Err(io::Error::other(format!(
                     "short io_uring read completion: expected {}, got {}",
@@ -557,7 +614,7 @@ impl NvmeTier {
                 if cqe.res < 0 {
                     return Err(io::Error::from_raw_os_error(-cqe.res));
                 }
-                let slot_i = cqe.user_data as usize;
+                let slot_i = validate_cqe_user_data(cqe, map_back.len())?;
                 let (key, io_len) = map_back[slot_i];
                 if (cqe.res as usize) != io_len {
                     return Err(io::Error::new(
@@ -585,7 +642,8 @@ impl NvmeTier {
                         scratch.resize(plen, 0);
                     }
                     let src_ptr = unsafe { buf_ptr.add(DISK_HEADER_OFFSET) };
-                    let crc = unsafe { memcpy_crc32c_raw(scratch.as_mut_ptr(), src_ptr, plen, false) };
+                    let crc =
+                        unsafe { memcpy_crc32c_raw(scratch.as_mut_ptr(), src_ptr, plen, false) };
                     if crc != hdr.payload_crc32c || crc != hdr.bridge_whole_crc {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -599,7 +657,8 @@ impl NvmeTier {
                     xor_crcs ^= crc as u64;
                 }
                 self.total_reads.fetch_add(1, Ordering::Relaxed);
-                self.total_bytes_read.fetch_add(io_len as u64, Ordering::Relaxed);
+                self.total_bytes_read
+                    .fetch_add(io_len as u64, Ordering::Relaxed);
             }
         }
         Ok((verified_count, xor_crcs))
@@ -609,12 +668,11 @@ impl NvmeTier {
     #[allow(clippy::type_complexity)]
     pub fn read_batch(&self, keys: &[BlockKey]) -> io::Result<Vec<Option<(Vec<u8>, u32)>>> {
         let mut results = vec![None; keys.len()];
+        let mut guard = self.worker.lock();
         let locs: Vec<Option<NvmeIndexEntry>> = {
             let idx = self.index.read();
             keys.iter().map(|k| idx.get(k).copied()).collect()
         };
-
-        let mut guard = self.worker.lock();
         let cap = guard.batch_cap;
         let mut cursor = 0usize;
 
@@ -625,7 +683,8 @@ impl NvmeTier {
             while cursor < keys.len() && reqs.len() < cap {
                 if let Some(loc) = locs[cursor] {
                     let slot_i = reqs.len();
-                    let buf_ptr = unsafe { guard.dma_pool.as_mut_ptr().add(slot_i * self.slot_bytes) };
+                    let buf_ptr =
+                        unsafe { guard.dma_pool.as_mut_ptr().add(slot_i * self.slot_bytes) };
                     let io_len = align_up(DISK_HEADER_OFFSET + loc.payload_len as usize, 4096);
                     reqs.push(DkvIoReq {
                         user_data: slot_i as u64,
@@ -645,7 +704,9 @@ impl NvmeTier {
                 break;
             }
             let mut cqes = vec![DkvIoCqe::default(); reqs.len()];
-            let done = guard.ring.submit_and_wait(&reqs, &mut cqes, reqs.len() as u32)?;
+            let done = guard
+                .ring
+                .submit_and_wait(&reqs, &mut cqes, reqs.len() as u32)?;
             if done != reqs.len() {
                 return Err(io::Error::other(format!(
                     "short io_uring read completion: expected {}, got {}",
@@ -657,7 +718,7 @@ impl NvmeTier {
                 if cqe.res < 0 {
                     return Err(io::Error::from_raw_os_error(-cqe.res));
                 }
-                let slot_i = cqe.user_data as usize;
+                let slot_i = validate_cqe_user_data(cqe, map_back.len())?;
                 let (orig_idx, key, io_len) = map_back[slot_i];
                 if (cqe.res as usize) != io_len {
                     return Err(io::Error::new(
@@ -696,7 +757,8 @@ impl NvmeTier {
                     results[orig_idx] = Some((out, crc));
                 }
                 self.total_reads.fetch_add(1, Ordering::Relaxed);
-                self.total_bytes_read.fetch_add(io_len as u64, Ordering::Relaxed);
+                self.total_bytes_read
+                    .fetch_add(io_len as u64, Ordering::Relaxed);
             }
         }
         Ok(results)
@@ -711,6 +773,8 @@ impl NvmeTier {
                 "index log poisoned after prior I/O failure",
             ));
         }
+        // Consistent lock order: log -> worker -> index -> slot_keys.
+        let _worker_guard = self.worker.lock();
         let entry = match self.index.read().get(&key).copied() {
             Some(e) => e,
             None => return Ok(false),
@@ -763,7 +827,12 @@ mod tests {
             .find(|p| p.parent().map(|x| x.exists()).unwrap_or(false))
             .unwrap_or_else(std::env::temp_dir);
         let _ = std::fs::create_dir_all(&root);
-        let p = root.join(format!("dkv-nvme-unit-{}-{}-{}", std::process::id(), tag, n));
+        let p = root.join(format!(
+            "dkv-nvme-unit-{}-{}-{}",
+            std::process::id(),
+            tag,
+            n
+        ));
         std::fs::create_dir_all(&p).unwrap();
         (p.clone(), TempDir(p))
     }
@@ -782,7 +851,9 @@ mod tests {
     }
 
     fn sample_payload(seed: u8) -> Vec<u8> {
-        (0..1024).map(|i| (i as u8).wrapping_mul(7) ^ seed).collect()
+        (0..1024)
+            .map(|i| (i as u8).wrapping_mul(7) ^ seed)
+            .collect()
     }
 
     #[test]
@@ -839,7 +910,10 @@ mod tests {
         assert!(!reopened.is_poisoned());
         assert_eq!(reopened.stats().stored_keys, 1);
         let mut buf = Vec::new();
-        reopened.read_one(k0, &mut buf).unwrap().expect("k0 recovered");
+        reopened
+            .read_one(k0, &mut buf)
+            .unwrap()
+            .expect("k0 recovered");
         assert_eq!(buf, p0);
         assert!(!reopened.contains(k1));
         assert!(!reopened.contains(k2));

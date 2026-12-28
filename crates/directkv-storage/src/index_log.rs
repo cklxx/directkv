@@ -41,11 +41,23 @@ pub struct IndexRecord {
 
 impl IndexRecord {
     pub fn upsert(seq: u64, key: BlockKey, disk_slot: u32, payload_len: u32) -> Self {
-        Self { seq, key, disk_slot, payload_len, delete: false }
+        Self {
+            seq,
+            key,
+            disk_slot,
+            payload_len,
+            delete: false,
+        }
     }
 
     pub fn delete(seq: u64, key: BlockKey) -> Self {
-        Self { seq, key, disk_slot: 0, payload_len: 0, delete: true }
+        Self {
+            seq,
+            key,
+            disk_slot: 0,
+            payload_len: 0,
+            delete: true,
+        }
     }
 }
 
@@ -138,37 +150,60 @@ pub fn parse_record(buf: &[u8]) -> Option<IndexRecord> {
     })
 }
 
-fn load_snapshot(path: &Path) -> Option<(u64, Vec<SnapshotEntry>)> {
-    let bytes = std::fs::read(path).ok()?;
+fn load_snapshot(path: &Path) -> io::Result<Option<(u64, Vec<SnapshotEntry>)>> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_dir() => return Ok(None),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let bad = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_string());
     if bytes.len() < SNAP_HEADER_LEN + SNAP_CRC_LEN {
-        return None;
+        return Err(bad("index snapshot truncated"));
     }
-    let magic = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
-    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
     if magic != SNAP_MAGIC || version != SNAP_VERSION {
-        return None;
+        return Err(bad("index snapshot has bad magic/version"));
     }
-    let last_seq = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
-    let count = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
-    let body_len = SNAP_HEADER_LEN + count * SNAP_ENTRY_LEN;
-    if bytes.len() != body_len + SNAP_CRC_LEN {
-        return None;
+    let last_seq = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let count = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+    let entries_bytes = count
+        .checked_mul(SNAP_ENTRY_LEN)
+        .ok_or_else(|| bad("index snapshot entry count overflow"))?;
+    let body_len = SNAP_HEADER_LEN
+        .checked_add(entries_bytes)
+        .ok_or_else(|| bad("index snapshot body overflow"))?;
+    let expected_len = body_len
+        .checked_add(SNAP_CRC_LEN)
+        .ok_or_else(|| bad("index snapshot length overflow"))?;
+    if bytes.len() != expected_len {
+        return Err(bad("index snapshot has unexpected length"));
     }
-    let stored_crc = u32::from_le_bytes(bytes[body_len..body_len + 4].try_into().ok()?);
+    let stored_crc = u32::from_le_bytes(bytes[body_len..body_len + 4].try_into().unwrap());
     if crc32c_hw(&bytes[..body_len]) != stored_crc {
-        return None;
+        return Err(bad("index snapshot CRC mismatch"));
     }
     let mut entries = Vec::with_capacity(count);
     let mut off = SNAP_HEADER_LEN;
     for _ in 0..count {
-        let lo = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
-        let hi = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().ok()?);
-        let disk_slot = u32::from_le_bytes(bytes[off + 16..off + 20].try_into().ok()?);
-        let payload_len = u32::from_le_bytes(bytes[off + 20..off + 24].try_into().ok()?);
-        entries.push(SnapshotEntry { key: BlockKey::new(lo, hi), disk_slot, payload_len });
+        let lo = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        let hi = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+        let disk_slot = u32::from_le_bytes(bytes[off + 16..off + 20].try_into().unwrap());
+        let payload_len = u32::from_le_bytes(bytes[off + 20..off + 24].try_into().unwrap());
+        entries.push(SnapshotEntry {
+            key: BlockKey::new(lo, hi),
+            disk_slot,
+            payload_len,
+        });
         off += SNAP_ENTRY_LEN;
     }
-    Some((last_seq, entries))
+    Ok(Some((last_seq, entries)))
 }
 
 fn snapshot_threshold(snapshot_every: u64) -> u64 {
@@ -193,7 +228,7 @@ impl IndexLog {
             slab.with_file_name(format!("{}.idx.snap.tmp", name))
         };
 
-        let (snap_seq, snapshot) = match load_snapshot(&snap_path) {
+        let (snap_seq, snapshot) = match load_snapshot(&snap_path)? {
             Some((seq, entries)) => (seq, entries),
             None => (0, Vec::new()),
         };
@@ -225,7 +260,18 @@ impl IndexLog {
                     good_len = off + RECORD_LEN;
                     off += RECORD_LEN;
                 }
-                None => break,
+                None => {
+                    // Only a torn record at the physical tail may be truncated;
+                    // corruption strictly inside the log fails closed so later
+                    // committed records are never silently discarded.
+                    if off + RECORD_LEN >= raw.len() {
+                        break;
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("corrupt index log record at offset {off}"),
+                    ));
+                }
             }
         }
         // Truncate a torn tail (partial record or CRC failure at the end).
@@ -245,7 +291,14 @@ impl IndexLog {
             #[cfg(test)]
             faults: IndexLogFaults::default(),
         };
-        Ok((log, ReplayedIndex { snapshot, ops, last_seq }))
+        Ok((
+            log,
+            ReplayedIndex {
+                snapshot,
+                ops,
+                last_seq,
+            },
+        ))
     }
 
     pub fn is_poisoned(&self) -> bool {
@@ -417,8 +470,16 @@ mod tests {
         assert_eq!(wal_len_before, (2 * RECORD_LEN) as u64);
 
         let entries = vec![
-            SnapshotEntry { key: BlockKey::new(1, 0), disk_slot: 0, payload_len: 128 },
-            SnapshotEntry { key: BlockKey::new(2, 0), disk_slot: 1, payload_len: 256 },
+            SnapshotEntry {
+                key: BlockKey::new(1, 0),
+                disk_slot: 0,
+                payload_len: 128,
+            },
+            SnapshotEntry {
+                key: BlockKey::new(2, 0),
+                disk_slot: 1,
+                payload_len: 256,
+            },
         ];
         log.faults.fail_dir_sync = true;
         let err = log
@@ -438,7 +499,8 @@ mod tests {
 
         // Retry after clearing fault must succeed and truncate WAL.
         log.faults.fail_dir_sync = false;
-        log.compact(&entries).expect("retryable compact must succeed");
+        log.compact(&entries)
+            .expect("retryable compact must succeed");
         assert!(!log.should_compact());
         assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
         drop(log);
@@ -472,7 +534,10 @@ mod tests {
         log.append_batch(&mut doomed)
             .expect_err("injected partial write must fail");
         assert_eq!(log.last_seq(), 2, "last_seq must not advance on error");
-        assert!(log.is_poisoned(), "log must be poisoned after append I/O error");
+        assert!(
+            log.is_poisoned(),
+            "log must be poisoned after append I/O error"
+        );
         assert_eq!(
             std::fs::metadata(&log_path).unwrap().len(),
             orig_len,
@@ -482,7 +547,9 @@ mod tests {
         // Subsequent mutations fail immediately while poisoned.
         log.faults.fail_append_after_partial_bytes = None;
         let mut later = vec![IndexRecord::upsert(0, BlockKey::new(14, 0), 4, 64)];
-        let err = log.append_batch(&mut later).expect_err("poisoned append must fail");
+        let err = log
+            .append_batch(&mut later)
+            .expect_err("poisoned append must fail");
         assert!(err.to_string().contains("poisoned"));
         let err = log.compact(&[]).expect_err("poisoned compact must fail");
         assert!(err.to_string().contains("poisoned"));
@@ -521,5 +588,102 @@ mod tests {
         assert_eq!(replayed.last_seq, 1);
         assert_eq!(replayed.ops.len(), 1);
         assert_eq!(replayed.ops[0].key, BlockKey::new(20, 0));
+    }
+
+    #[test]
+    fn corrupt_snapshot_fails_closed() {
+        // Bad CRC / truncated snapshot must return InvalidData, never 0 keys.
+        for truncate in [false, true] {
+            let (slab, _guard) = temp_slab(if truncate { "snap-trunc" } else { "snap-crc" });
+            let (mut log, _) = IndexLog::recover(&slab, 2).unwrap();
+            let mut recs = vec![
+                IndexRecord::upsert(0, BlockKey::new(1, 0), 0, 64),
+                IndexRecord::upsert(0, BlockKey::new(2, 0), 1, 64),
+            ];
+            log.append_batch(&mut recs).unwrap();
+            let entries = vec![
+                SnapshotEntry {
+                    key: BlockKey::new(1, 0),
+                    disk_slot: 0,
+                    payload_len: 64,
+                },
+                SnapshotEntry {
+                    key: BlockKey::new(2, 0),
+                    disk_slot: 1,
+                    payload_len: 64,
+                },
+            ];
+            log.compact(&entries).unwrap();
+            drop(log);
+            let snap = snapshot_path_for(&slab);
+            let mut bytes = std::fs::read(&snap).unwrap();
+            if truncate {
+                bytes.truncate(bytes.len() - 3);
+            } else {
+                bytes[10] ^= 0xFF;
+            }
+            std::fs::write(&snap, &bytes).unwrap();
+            let err = IndexLog::recover(&slab, 2)
+                .err()
+                .expect("corrupt snapshot must fail closed");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn mid_log_corruption_fails_closed_without_truncating_later_records() {
+        let (slab, _guard) = temp_slab("mid-corrupt");
+        let log_path = log_path_for(&slab);
+        let (mut log, _) = IndexLog::recover(&slab, 100).unwrap();
+        let mut recs = vec![
+            IndexRecord::upsert(0, BlockKey::new(11, 0), 0, 64),
+            IndexRecord::upsert(0, BlockKey::new(12, 0), 1, 64),
+            IndexRecord::upsert(0, BlockKey::new(13, 0), 2, 64),
+        ];
+        log.append_batch(&mut recs).unwrap();
+        drop(log);
+
+        let mut raw = std::fs::read(&log_path).unwrap();
+        assert_eq!(raw.len(), 3 * RECORD_LEN);
+        raw[RECORD_LEN + 7] ^= 0xFF;
+        std::fs::write(&log_path, &raw).unwrap();
+
+        let err = IndexLog::recover(&slab, 100)
+            .err()
+            .expect("mid-log corruption must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            std::fs::metadata(&log_path).unwrap().len(),
+            (3 * RECORD_LEN) as u64,
+            "mid-log corruption must not truncate later committed records"
+        );
+    }
+
+    #[test]
+    fn torn_log_tail_record_is_truncated() {
+        let (slab, _guard) = temp_slab("tail-torn");
+        let log_path = log_path_for(&slab);
+        let (mut log, _) = IndexLog::recover(&slab, 100).unwrap();
+        let mut recs = vec![
+            IndexRecord::upsert(0, BlockKey::new(21, 0), 0, 64),
+            IndexRecord::upsert(0, BlockKey::new(22, 0), 1, 64),
+        ];
+        log.append_batch(&mut recs).unwrap();
+        drop(log);
+
+        let mut raw = std::fs::read(&log_path).unwrap();
+        let clean_len = raw.len();
+        let mut torn = [0u8; RECORD_LEN];
+        torn[0..4].copy_from_slice(&LOG_MAGIC.to_le_bytes());
+        raw.extend_from_slice(&torn);
+        std::fs::write(&log_path, &raw).unwrap();
+
+        let (_reopened, replayed) = IndexLog::recover(&slab, 100).unwrap();
+        assert_eq!(replayed.ops.len(), 2);
+        assert_eq!(replayed.last_seq, 2);
+        assert_eq!(
+            std::fs::metadata(&log_path).unwrap().len(),
+            clean_len as u64
+        );
     }
 }

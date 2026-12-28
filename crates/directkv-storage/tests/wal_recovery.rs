@@ -75,7 +75,9 @@ fn block_key(i: usize) -> BlockKey {
 }
 
 fn payload_for(i: usize, len: usize) -> Vec<u8> {
-    (0..len).map(|j| ((j.wrapping_mul(13) ^ (i * 29)) & 0xFF) as u8).collect()
+    (0..len)
+        .map(|j| ((j.wrapping_mul(13) ^ (i * 29)) & 0xFF) as u8)
+        .collect()
 }
 
 fn write_keys(tier: &NvmeTier, keys: &[BlockKey], payload_len: usize, start: usize) {
@@ -148,8 +150,12 @@ fn torn_log_tail_is_truncated_and_later_keys_are_not_served() {
     // 1) Partial record (crash mid-append): 7 trailing bytes.
     {
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
-        f.write_all(&[0x44, 0x4B, 0x56, 0x4C, 0x01, 0x02, 0x03]).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        f.write_all(&[0x44, 0x4B, 0x56, 0x4C, 0x01, 0x02, 0x03])
+            .unwrap();
         f.sync_all().unwrap();
     }
     let tier = NvmeTier::open(config(&dir, "node.slab", 64, maxlen, false)).unwrap();
@@ -163,7 +169,10 @@ fn torn_log_tail_is_truncated_and_later_keys_are_not_served() {
         use std::io::Write;
         let mut bad = [0u8; 44];
         bad[0..4].copy_from_slice(&0x444B_564Cu32.to_le_bytes()); // magic only, CRC wrong
-        let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .unwrap();
         f.write_all(&bad).unwrap();
         f.sync_all().unwrap();
     }
@@ -186,7 +195,9 @@ fn kill_mid_write_orphan_slot_and_restart_remain_consistent() {
     // Restart appends eight blocks after the sixteen recovered slots.
     drop(tier);
     let tier = NvmeTier::open(config(&dir, "node.slab", 128, maxlen, false)).unwrap();
-    let new_keys: Vec<BlockKey> = (100..108).map(|i| BlockKey::from_bytes(200, format!("new-{}", i).as_bytes())).collect();
+    let new_keys: Vec<BlockKey> = (100..108)
+        .map(|i| BlockKey::from_bytes(200, format!("new-{}", i).as_bytes()))
+        .collect();
     write_keys(&tier, &new_keys, maxlen, 100);
 
     // Simulate a kill mid-io_uring write into an unindexed free slot (24):
@@ -247,7 +258,9 @@ fn payload_crc_mismatch_after_recovery_is_never_served() {
 
     // Single-read path must reject rather than return corrupt bytes.
     let mut buf = Vec::new();
-    let err = tier.read_one(keys[3], &mut buf).expect_err("corrupt payload must error");
+    let err = tier
+        .read_one(keys[3], &mut buf)
+        .expect_err("corrupt payload must error");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 
     // Batched paths must fail-closed with InvalidData on corrupt slots.
@@ -358,22 +371,36 @@ fn record_codec_roundtrip_and_crc() {
 
     let mut bad = bytes;
     bad[20] ^= 0xFF;
-    assert!(parse_record(&bad).is_none(), "CRC mismatch must be rejected");
-    assert!(parse_record(&bytes[..INDEX_RECORD_LEN - 1]).is_none(), "short record rejected");
+    assert!(
+        parse_record(&bad).is_none(),
+        "CRC mismatch must be rejected"
+    );
+    assert!(
+        parse_record(&bytes[..INDEX_RECORD_LEN - 1]).is_none(),
+        "short record rejected"
+    );
 }
 
 #[test]
 fn snapshot_rename_window_skips_stale_log_records() {
-    use std::io::Write;
     use std::fs::OpenOptions;
+    use std::io::Write;
 
     let (dir, _guard) = unique_dir("window");
     let slab = dir.join("node.slab");
     let log_path = dir.join("node.slab.idx.log");
 
     let entries = vec![
-        SnapshotEntry { key: BlockKey::new(1, 0), disk_slot: 0, payload_len: 10 },
-        SnapshotEntry { key: BlockKey::new(2, 0), disk_slot: 1, payload_len: 20 },
+        SnapshotEntry {
+            key: BlockKey::new(1, 0),
+            disk_slot: 0,
+            payload_len: 10,
+        },
+        SnapshotEntry {
+            key: BlockKey::new(2, 0),
+            disk_slot: 1,
+            payload_len: 20,
+        },
     ];
     let (mut log, _) = IndexLog::recover(&slab, 0).unwrap();
     let mut recs = vec![
@@ -399,7 +426,10 @@ fn snapshot_rename_window_skips_stale_log_records() {
 
     let (_log, replayed) = IndexLog::recover(&slab, 0).unwrap();
     assert_eq!(replayed.snapshot.len(), 2);
-    assert!(replayed.ops.is_empty(), "stale records at/below snapshot seq skipped");
+    assert!(
+        replayed.ops.is_empty(),
+        "stale records at/below snapshot seq skipped"
+    );
     assert_eq!(replayed.last_seq, 4);
 }
 
@@ -455,7 +485,10 @@ fn post_commit_compact_failure_does_not_fail_write_batch_and_survives_restart() 
     // Removing the blocker allows subsequent compaction to succeed.
     std::fs::remove_dir(&snap_path).unwrap();
     write_keys(&reopened, &keys[4..8], maxlen, 4);
-    assert!(snap_path.is_file(), "compaction should succeed once unblocked");
+    assert!(
+        snap_path.is_file(),
+        "compaction should succeed once unblocked"
+    );
     assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
     drop(reopened);
 
@@ -553,8 +586,15 @@ fn truncated_slab_fails_closed_across_all_read_paths() {
     assert_eq!(buf, p0);
     assert!(tier.read_one(k1, &mut buf).unwrap().is_some());
     assert_eq!(buf, p1);
-    assert!(tier.read_batch(&[k0, k1]).unwrap().into_iter().all(|x| x.is_some()));
-    assert_eq!(tier.read_batch_verify(&[k0, k1], &mut scratch).unwrap().0, 2);
+    assert!(tier
+        .read_batch(&[k0, k1])
+        .unwrap()
+        .into_iter()
+        .all(|x| x.is_some()));
+    assert_eq!(
+        tier.read_batch_verify(&[k0, k1], &mut scratch).unwrap().0,
+        2
+    );
 
     // Partial short read (res == 4096 < io_len) on slot-1 key k1 after truncating slab to slot_bytes + 4096 B.
     let slab_path = tier.slab_path().to_path_buf();
@@ -574,7 +614,9 @@ fn truncated_slab_fails_closed_across_all_read_paths() {
         std::io::ErrorKind::UnexpectedEof
     );
     assert_eq!(
-        tier.read_batch_verify(&[k1], &mut scratch).unwrap_err().kind(),
+        tier.read_batch_verify(&[k1], &mut scratch)
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::UnexpectedEof
     );
 
@@ -591,7 +633,9 @@ fn truncated_slab_fails_closed_across_all_read_paths() {
         std::io::ErrorKind::UnexpectedEof
     );
     assert_eq!(
-        tier.read_batch_verify(&[k0], &mut scratch).unwrap_err().kind(),
+        tier.read_batch_verify(&[k0], &mut scratch)
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::UnexpectedEof
     );
 }

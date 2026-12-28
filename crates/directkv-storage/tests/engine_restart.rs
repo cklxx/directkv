@@ -40,7 +40,9 @@ fn unique_dir(tag: &str) -> (PathBuf, Guard) {
 }
 
 fn payload(i: usize, len: usize) -> Vec<u8> {
-    (0..len).map(|j| ((j.wrapping_mul(17) ^ (i * 31)) & 0xFF) as u8).collect()
+    (0..len)
+        .map(|j| ((j.wrapping_mul(17) ^ (i * 31)) & 0xFF) as u8)
+        .collect()
 }
 
 #[test]
@@ -84,7 +86,9 @@ fn spilled_l2_blocks_survive_engine_restart() {
                 .put(*k, &payload(i, maxlen), None, i as u64 + 1)
                 .expect("put");
         }
-        engine.flush_spills().expect("spills must commit before restart");
+        engine
+            .flush_spills()
+            .expect("spills must commit before restart");
         let n_spilled = engine.metrics().async_spills;
         assert!(n_spilled > 0, "expected DDR evictions to spill to NVMe");
         n_spilled
@@ -108,7 +112,10 @@ fn spilled_l2_blocks_survive_engine_restart() {
             .get(*k, &mut buf)
             .expect("get")
             .expect("early evicted key must recover from L2 after restart");
-        assert!(gr.promoted_from_nvme, "recovered block must promote from L2");
+        assert!(
+            gr.promoted_from_nvme,
+            "recovered block must promote from L2"
+        );
         assert_eq!(buf, payload(i, maxlen), "payload must match after replay");
         recovered += 1;
     }

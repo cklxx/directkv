@@ -280,32 +280,6 @@ uint32_t dkv_memcpy_crc32c(uint8_t* dst, const uint8_t* src, size_t len, int non
     return ~raw;
 }
 
-void dkv_fast_memcpy(uint8_t* dst, const uint8_t* src, size_t len, int non_temporal) {
-#if defined(__AVX512F__)
-    const bool use_nt = (non_temporal != 0) &&
-                        ((reinterpret_cast<uintptr_t>(dst) & 63u) == 0);
-    if (use_nt && len >= 256) {
-        size_t i = 0;
-        for (; i + 256 <= len; i += 256) {
-            __m512i v0 = _mm512_loadu_si512(src + i);
-            __m512i v1 = _mm512_loadu_si512(src + i + 64);
-            __m512i v2 = _mm512_loadu_si512(src + i + 128);
-            __m512i v3 = _mm512_loadu_si512(src + i + 192);
-            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i), v0);
-            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i + 64), v1);
-            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i + 128), v2);
-            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i + 192), v3);
-        }
-        if (i < len) {
-            std::memcpy(dst + i, src + i, len - i);
-        }
-        _mm_sfence();
-        return;
-    }
-#endif
-    std::memcpy(dst, src, len);
-}
-
 uint32_t dkv_crc32c_combine(uint32_t crc_a, uint32_t crc_b, size_t len_b) {
     if (len_b == 0) {
         return crc_a;
