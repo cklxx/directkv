@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -8,9 +8,31 @@ use directkv_node::data_server::DEFAULT_IDLE_TIMEOUT;
 use directkv_node::{DirectKvNode, NodeConfig};
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
+static SHUTDOWN_SIGNALS: AtomicU32 = AtomicU32::new(0);
 
-extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+extern "C" fn handle_shutdown_signal(sig: libc::c_int) {
     RUNNING.store(false, Ordering::SeqCst);
+    let prev = SHUTDOWN_SIGNALS.fetch_add(1, Ordering::SeqCst);
+    if prev >= 1 {
+        // Second signal during shutdown: force immediate termination.
+        // `_exit` is async-signal-safe.
+        unsafe {
+            libc::_exit(128 + sig);
+        }
+    }
+}
+
+fn install_shutdown_handlers() {
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_shutdown_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_shutdown_signal as *const () as libc::sighandler_t,
+        );
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -132,7 +154,14 @@ fn main() {
         data_idle_timeout: DEFAULT_IDLE_TIMEOUT,
     };
 
+    // Install handlers BEFORE starting the node so a signal arriving during
+    // startup is handled gracefully instead of hitting the default disposition.
+    install_shutdown_handlers();
     let node = DirectKvNode::start(cfg).expect("failed to start DirectKvNode");
+    if !RUNNING.load(Ordering::SeqCst) {
+        node.shutdown();
+        return;
+    }
     let stats = node.storage.metrics();
     println!(
         "[DirectKV Node {}] UP | ctrl={} | data={} | DDR={:.1} MiB (hugepage={}, mlock={}) | shm={} | ib_hca={} | nvme={}",
@@ -146,17 +175,6 @@ fn main() {
         node.ib_mr.is_some(),
         stats.nvme.is_some(),
     );
-
-    unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            handle_shutdown_signal as *const () as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGINT,
-            handle_shutdown_signal as *const () as libc::sighandler_t,
-        );
-    }
 
     while RUNNING.load(Ordering::Relaxed) {
         // Poll in short slices so SIGTERM/SIGINT shutdown begins promptly.

@@ -60,7 +60,7 @@ struct SpillQueue {
     cv: Condvar,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct KeyState {
     /// Per-key mutation version advanced by accepted put/delete operations.
     gen: u64,
@@ -200,6 +200,10 @@ pub struct StorageEngine {
     /// Durable GC HLC floor: stale mutations with `hlc_ts <= floor` are rejected
     /// so pruned tombstones/watermarks can never be resurrected.
     gc_floor_hlc: AtomicU64,
+    /// Set when a GC pass could not run because an eviction handoff held the
+    /// fence, so the next mutation retries GC promptly instead of waiting a
+    /// full `KEY_STATE_GC_INTERVAL` ops.
+    gc_pending: AtomicBool,
     #[cfg(test)]
     eviction_gap_hook: Mutex<Option<Arc<EvictionGapHook>>>,
     shutdown: Arc<AtomicBool>,
@@ -425,6 +429,7 @@ impl StorageEngine {
             spill_error,
             eviction_fence: RwLock::new(()),
             gc_floor_hlc: AtomicU64::new(initial_gc_floor),
+            gc_pending: AtomicBool::new(false),
             #[cfg(test)]
             eviction_gap_hook: Mutex::new(None),
             shutdown,
@@ -446,6 +451,12 @@ impl StorageEngine {
         if hlc == 0 {
             return Ok(());
         }
+        if hlc == u64::MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gc floor must be strictly below u64::MAX",
+            ));
+        }
         let prev = self.gc_floor_hlc.fetch_max(hlc, Ordering::AcqRel);
         let new_floor = prev.max(hlc);
         if let Some(backend) = &self.nvme {
@@ -458,7 +469,9 @@ impl StorageEngine {
 
     fn maybe_gc_key_states(&self) {
         let ops = self.key_state_ops.fetch_add(1, Ordering::Relaxed);
-        if ops.is_multiple_of(KEY_STATE_GC_INTERVAL) {
+        if ops.is_multiple_of(KEY_STATE_GC_INTERVAL)
+            || self.gc_pending.swap(false, Ordering::AcqRel)
+        {
             let _ = self.gc_key_states_with_cap(MAX_KEY_STATES);
         }
     }
@@ -467,32 +480,71 @@ impl StorageEngine {
         self.key_states.iter().map(|s| s.lock().len()).sum()
     }
 
+    /// True if `key` currently has a live L1 slot, an in-flight spill, or a
+    /// live L2 index entry.
+    fn key_live_outside_state(&self, key: BlockKey) -> bool {
+        if self.slab.lookup_hint(key).is_some() {
+            return true;
+        }
+        if self.in_flight_spills.read().contains_key(&key) {
+            return true;
+        }
+        self.nvme.as_ref().is_some_and(|n| n.contains(key))
+    }
+
+    #[inline]
+    fn key_state_snapshot(&self, key: BlockKey) -> (u64, bool) {
+        let shard = self.key_states[key_shard_idx(key)].lock();
+        match shard.get(&key) {
+            Some(s) => (s.gen, s.tombstone_ts.is_some()),
+            None => (0u64, false),
+        }
+    }
+
+    /// Effective tombstone HLC to report on `NotFound`: exact per-key
+    /// tombstone when retained, otherwise the durable GC floor watermark (a
+    /// lower bound for any pruned tombstone) rather than silently reporting 0.
+    pub fn not_found_hlc(&self, key: BlockKey) -> u64 {
+        match self.tombstone_ts(key) {
+            Some(ts) => ts,
+            None => self.gc_floor_hlc(),
+        }
+    }
+
     /// Bound retained per-key state by evicting entries absent from L1, L2,
     /// and in-flight spills once the table exceeds `cap`. Non-tombstone
     /// watermarks are pruned before tombstones; active keys are never dropped.
-    fn gc_key_states_with_cap(&self, cap: usize) -> usize {
+    pub fn gc_key_states_with_cap(&self, cap: usize) -> usize {
         // Never prune while an eviction handoff is in progress: a victim may be
         // cleared from L1 but not yet published to `in_flight_spills`. Holding
         // the write fence for the whole pass also fences the NVMe floor fsync
         // against new evictions.
         let Some(_handoff_fence) = self.eviction_fence.try_write() else {
+            self.gc_pending.store(true, Ordering::Release);
             return 0;
         };
+        self.gc_pending.store(false, Ordering::Release);
         let total = self.key_state_total();
         if total <= cap {
             return 0;
         }
         let mut remaining = total - cap;
-        let mut removed = 0usize;
+        struct PlannedPrune {
+            shard_idx: usize,
+            key: BlockKey,
+            state: KeyState,
+        }
+        let mut plan: Vec<PlannedPrune> = Vec::with_capacity(remaining);
+        let mut max_floor = 0u64;
         for tombstone_phase in [false, true] {
             if remaining == 0 {
                 break;
             }
-            for shard in self.key_states.iter() {
+            for (shard_idx, shard) in self.key_states.iter().enumerate() {
                 if remaining == 0 {
                     break;
                 }
-                let mut states = shard.lock();
+                let states = shard.lock();
                 let mut candidates: Vec<(u64, BlockKey)> = states
                     .iter()
                     .filter(|(_, st)| st.tombstone_ts.is_some() == tombstone_phase)
@@ -516,15 +568,31 @@ impl StorageEngine {
                         continue;
                     };
                     let floor_hlc = st.last_hlc.max(st.tombstone_ts.unwrap_or(0));
-                    if self.raise_gc_floor(floor_hlc).is_err() {
-                        // Cannot safely prune without a durable floor.
-                        continue;
-                    }
-                    if states.remove(&k).is_some() {
-                        removed += 1;
-                        remaining -= 1;
-                    }
+                    max_floor = max_floor.max(floor_hlc);
+                    plan.push(PlannedPrune {
+                        shard_idx,
+                        key: k,
+                        state: st,
+                    });
+                    remaining -= 1;
                 }
+            }
+        }
+        if plan.is_empty() {
+            return 0;
+        }
+        // Batch the durable floor advance: one WAL fsync for the entire pass
+        // instead of one fsync per pruned key under the eviction fence.
+        if self.raise_gc_floor(max_floor).is_err() {
+            // Cannot safely prune any planned state without a durable floor.
+            return 0;
+        }
+        let mut removed = 0usize;
+        for item in plan {
+            let mut states = self.key_states[item.shard_idx].lock();
+            if states.get(&item.key).copied() == Some(item.state) {
+                states.remove(&item.key);
+                removed += 1;
             }
         }
         removed
@@ -577,6 +645,12 @@ impl StorageEngine {
         expected_crc: Option<u32>,
         hlc_ts: u64,
     ) -> io::Result<SlabPutResult> {
+        if !crate::valid_mutation_hlc(hlc_ts) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "put hlc_ts must be non-zero and not u64::MAX",
+            ));
+        }
         let capture = self.nvme.is_some();
         // Acquire the handoff fence before the key-state shard lock so the
         // lock order matches GC (fence -> shard).
@@ -584,15 +658,22 @@ impl StorageEngine {
         let (res, evicted) = {
             let shard = &self.key_states[key_shard_idx(key)];
             let mut states = shard.lock();
-            let floor_hlc = self.gc_floor_hlc.load(Ordering::Acquire);
-            if floor_hlc > 0 && hlc_ts <= floor_hlc {
-                return Ok(ignored_put_result());
-            }
+            let has_state = states.contains_key(&key);
             if let Some(s) = states.get(&key) {
                 let tomb_stale = s.tombstone_ts.is_some_and(|ts| hlc_ts <= ts);
                 if tomb_stale || hlc_ts < s.last_hlc {
                     return Ok(ignored_put_result());
                 }
+            }
+            // The global GC floor only guards keys we have no retained state
+            // or live copy for; live pre-floor keys must remain updatable.
+            let floor_hlc = self.gc_floor_hlc.load(Ordering::Acquire);
+            if floor_hlc > 0
+                && hlc_ts <= floor_hlc
+                && !has_state
+                && !self.key_live_outside_state(key)
+            {
+                return Ok(ignored_put_result());
             }
             let mut res = self.slab.put(key, payload, expected_crc, hlc_ts, capture)?;
             if res.applied {
@@ -670,7 +751,7 @@ impl StorageEngine {
     /// `io_uring` tier, promoting losslessly back into L1 DDR RDMA Slab!
     pub fn get(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<Option<GetResult>> {
         let capture = self.nvme.is_some();
-        for _outer in 0..GET_RETRY_ATTEMPTS {
+        'outer: for _outer in 0..GET_RETRY_ATTEMPTS {
             match self.read_l1_with_retry(key, out_buf)? {
                 L1Read::Hit(gr) => {
                     self.l1_hits.fetch_add(1, Ordering::Relaxed);
@@ -681,13 +762,7 @@ impl StorageEngine {
 
             // Capture per-key generation at L1 miss so any concurrent
             // put/delete invalidates a stale L2/in-flight promotion.
-            let (miss_gen, tombstoned) = {
-                let shard = self.key_states[key_shard_idx(key)].lock();
-                match shard.get(&key) {
-                    Some(s) => (s.gen, s.tombstone_ts.is_some()),
-                    None => (0u64, false),
-                }
-            };
+            let (miss_gen, tombstoned) = self.key_state_snapshot(key);
             if tombstoned {
                 self.misses.fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
@@ -711,14 +786,19 @@ impl StorageEngine {
                 }
             }
 
-            // Retry across an in-progress eviction handoff. This fence applies
-            // to BOTH L2/in-flight hits and misses so a stale L2 copy can never
-            // be returned or promoted during an eviction handoff. Per-key
-            // invalidation is handled by `KeyState.gen` below, so unrelated
-            // evictions never force a spurious retry.
+            // Wait out an in-progress eviction handoff. This fence applies to
+            // BOTH L2/in-flight hits and misses so a stale L2 copy can never
+            // be returned or promoted during a handoff. Per-key invalidation
+            // is tracked by `KeyState.gen`, so only retry the outer attempt
+            // when THIS key's generation actually changed; unrelated evictions
+            // must never burn the retry budget.
             if self.eviction_fence.try_write().is_none() {
                 let _handoff_wait = self.eviction_fence.write();
-                continue;
+                drop(_handoff_wait);
+                let (cur_gen, cur_tomb) = self.key_state_snapshot(key);
+                if cur_gen != miss_gen || cur_tomb {
+                    continue 'outer;
+                }
             }
 
             match source {
@@ -740,6 +820,12 @@ impl StorageEngine {
                             None // Stale source: discard promotion and retry L1.
                         } else {
                             match self.slab.put(key, out_buf, Some(crc), hlc_ts, capture) {
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                    // Transient slab contention during concurrent
+                                    // writes is retryable, not a terminal error.
+                                    thread::yield_now();
+                                    continue 'outer;
+                                }
                                 Err(e) => return Err(e),
                                 Ok(mut pr) => {
                                     if pr.applied {
@@ -772,22 +858,24 @@ impl StorageEngine {
                     continue;
                 }
                 None => {
-                    let (cur_gen, cur_tomb_ts) = {
-                        let shard = self.key_states[key_shard_idx(key)].lock();
-                        match shard.get(&key) {
-                            Some(s) => (s.gen, s.tombstone_ts),
-                            None => (0u64, None),
+                    // Wait out active handoffs without spending retry
+                    // attempts; only a changed per-key generation retries.
+                    loop {
+                        let (cur_gen, cur_tomb_ts) = self.key_state_snapshot(key);
+                        if cur_gen != miss_gen || cur_tomb_ts {
+                            continue 'outer;
                         }
-                    };
-                    if cur_gen != miss_gen || cur_tomb_ts.is_some() {
-                        continue;
-                    }
-                    if self.eviction_fence.try_write().is_none() {
+                        if let Some(_handoff_excl) = self.eviction_fence.try_write() {
+                            let (cur_gen, cur_tomb_ts) = self.key_state_snapshot(key);
+                            if cur_gen != miss_gen || cur_tomb_ts {
+                                continue 'outer;
+                            }
+                            self.misses.fetch_add(1, Ordering::Relaxed);
+                            return Ok(None);
+                        }
                         let _handoff_wait = self.eviction_fence.write();
-                        continue;
+                        drop(_handoff_wait);
                     }
-                    self.misses.fetch_add(1, Ordering::Relaxed);
-                    return Ok(None);
                 }
             }
         }
@@ -838,18 +926,25 @@ impl StorageEngine {
     }
 
     pub fn delete(&self, key: BlockKey, hlc_ts: u64) -> io::Result<bool> {
+        if !crate::valid_mutation_hlc(hlc_ts) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "delete hlc_ts must be non-zero and not u64::MAX",
+            ));
+        }
         let _gate = self.commit_gate.lock();
         let shard = &self.key_states[key_shard_idx(key)];
         let mut states = shard.lock();
-        let floor_hlc = self.gc_floor_hlc.load(Ordering::Acquire);
-        if floor_hlc > 0 && hlc_ts <= floor_hlc {
-            return Ok(false);
-        }
+        let has_state = states.contains_key(&key);
         if let Some(s) = states.get(&key) {
             if hlc_ts < s.last_hlc {
                 // Older delete must not wipe a newer put or newer tombstone.
                 return Ok(false);
             }
+        }
+        let floor_hlc = self.gc_floor_hlc.load(Ordering::Acquire);
+        if floor_hlc > 0 && hlc_ts <= floor_hlc && !has_state && !self.key_live_outside_state(key) {
+            return Ok(false);
         }
         let had_value = states.get(&key).is_some_and(|s| s.tombstone_ts.is_none());
         // Persist the durable NVMe tombstone FIRST. If this I/O fails, leave
@@ -932,6 +1027,7 @@ mod tests {
         read_blocked: bool,
         read_release: bool,
         gc_floor: u64,
+        advance_floor_calls: usize,
         read_calls: HashMap<BlockKey, usize>,
     }
 
@@ -957,6 +1053,7 @@ mod tests {
                     read_blocked: false,
                     read_release: false,
                     gc_floor: 0,
+                    advance_floor_calls: 0,
                     read_calls: HashMap::new(),
                 }),
                 cv: Condvar::new(),
@@ -1048,6 +1145,10 @@ mod tests {
                 .get(&key)
                 .copied()
                 .unwrap_or(0)
+        }
+
+        fn advance_floor_calls(&self) -> usize {
+            self.state.lock().unwrap().advance_floor_calls
         }
     }
 
@@ -1168,6 +1269,7 @@ mod tests {
 
         fn advance_gc_floor_hlc(&self, floor: u64) -> io::Result<()> {
             let mut st = self.state.lock().unwrap();
+            st.advance_floor_calls += 1;
             if floor > st.gc_floor {
                 st.gc_floor = floor;
             }
@@ -1305,7 +1407,7 @@ mod tests {
         let key = fake.last_keys()[0];
 
         let engine_for_delete = engine.clone();
-        let deleter = std::thread::spawn(move || engine_for_delete.delete(key, u64::MAX));
+        let deleter = std::thread::spawn(move || engine_for_delete.delete(key, u64::MAX - 1));
         // Pre-fix code reaches the backend delete immediately; fixed code
         // blocks on the commit gate until the blocked write is released.
         let delete_observed = fake.wait_delete(Duration::from_millis(300));
@@ -2213,5 +2315,181 @@ mod tests {
             .expect("failed key still served from in-flight buffer");
         assert_eq!(buf2, bad_payload);
         assert_eq!(gr2.hlc_ts, 150);
+    }
+
+    #[test]
+    fn p1_2_rejects_u64_max_and_zero_hlc_mutations() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 4, 4);
+        let key = test_key(800);
+        let payload = test_payload(800, 256);
+
+        for bad_hlc in [0u64, u64::MAX] {
+            let err = engine
+                .put(key, &payload, None, bad_hlc)
+                .expect_err("poison/zero put HLC must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            let err = engine
+                .delete(key, bad_hlc)
+                .expect_err("poison/zero delete HLC must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(engine.tombstone_ts(key), None);
+        assert_eq!(
+            engine.gc_floor_hlc(),
+            0,
+            "poison delete must not lock reads"
+        );
+        let mut buf = Vec::new();
+        assert!(engine.get(key, &mut buf).unwrap().is_none());
+
+        // The engine remains fully writable afterwards: no permanent read-only lock.
+        assert!(engine.put(key, &payload, None, 1).unwrap().applied);
+        assert_eq!(engine.get(key, &mut buf).unwrap().unwrap().hlc_ts, 1);
+        assert!(engine.delete(key, 2).unwrap());
+        assert_eq!(engine.tombstone_ts(key), Some(2));
+    }
+
+    #[test]
+    fn p1_3_live_pre_floor_key_can_be_updated_and_deleted() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 4, 4);
+        let key = test_key(810);
+        let v1 = test_payload(810, 256);
+        let v2 = test_payload(811, 256);
+        assert!(engine.put(key, &v1, None, 100).unwrap().applied);
+        engine.raise_gc_floor(200).unwrap();
+        assert_eq!(engine.gc_floor_hlc(), 200);
+
+        // Update of a live pre-floor key (newer than its LWW state) is allowed.
+        assert!(
+            engine.put(key, &v2, None, 150).unwrap().applied,
+            "live pre-floor key must remain updatable"
+        );
+        let mut buf = Vec::new();
+        let gr = engine.get(key, &mut buf).unwrap().unwrap();
+        assert_eq!(buf, v2);
+        assert_eq!(gr.hlc_ts, 150);
+        // Deletion of a live pre-floor key is allowed too.
+        assert!(
+            engine.delete(key, 160).unwrap(),
+            "live pre-floor key must remain deletable"
+        );
+        assert_eq!(engine.tombstone_ts(key), Some(160));
+        assert!(engine.get(key, &mut buf).unwrap().is_none());
+
+        // A key with no retained state and no live copy is still floor-guarded.
+        let absent = test_key(812);
+        assert!(!engine.put(absent, &v1, None, 150).unwrap().applied);
+    }
+
+    #[test]
+    fn p1_3_pruned_tombstone_not_found_hlc_reports_floor() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 4, 4);
+        let key = test_key(820);
+        let payload = test_payload(820, 256);
+        assert!(engine.put(key, &payload, None, 100).unwrap().applied);
+        assert!(engine.delete(key, 200).unwrap());
+        let removed = engine.gc_key_states_with_cap(0);
+        assert!(removed >= 1, "tombstone state must be pruned");
+        assert_eq!(engine.tombstone_ts(key), None);
+        let not_found = engine.not_found_hlc(key);
+        assert!(
+            not_found >= 200,
+            "NotFound after tombstone pruning must report the GC floor, got {not_found}"
+        );
+        assert_eq!(not_found, engine.gc_floor_hlc());
+        // Stale put at the pruned tombstone HLC is rejected; newer succeeds.
+        assert!(!engine.put(key, &payload, None, 200).unwrap().applied);
+        assert!(engine.put(key, &payload, None, 201).unwrap().applied);
+    }
+
+    #[test]
+    fn p2_6_gc_batches_floor_persistence_and_sets_pending_on_contention() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 4, 4);
+        for i in 0..3usize {
+            let k = test_key(830 + i);
+            assert!(
+                engine
+                    .put(k, &test_payload(830 + i, 256), None, 100 + i as u64)
+                    .unwrap()
+                    .applied
+            );
+            assert!(engine.delete(k, 200 + i as u64).unwrap());
+        }
+        // A contended GC pass must defer and flag a pending retry.
+        {
+            let _handoff = engine.eviction_fence.read();
+            assert_eq!(engine.gc_key_states_with_cap(0), 0);
+            assert!(engine.gc_pending.load(Ordering::Acquire));
+        }
+        let removed = engine.gc_key_states_with_cap(0);
+        assert_eq!(removed, 3);
+        assert_eq!(
+            fake.advance_floor_calls(),
+            1,
+            "batch GC must persist the floor once, not once per key"
+        );
+        assert_eq!(engine.gc_floor_hlc(), 202);
+        assert!(!engine.gc_pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn p1_1_get_does_not_wouldblock_under_concurrent_writers() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 1, 4);
+        let target = test_key(900);
+        let target_payload = test_payload(900, 256);
+        engine.put(target, &target_payload, None, 100).unwrap();
+        engine
+            .put(test_key(901), &test_payload(901, 256), None, 101)
+            .unwrap();
+        engine.flush_spills().unwrap();
+        assert!(engine.slab.lookup_hint(target).is_none());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut writers = Vec::new();
+        for tid in 0..4usize {
+            let eng = engine.clone();
+            let stop_w = stop.clone();
+            writers.push(thread::spawn(move || {
+                let mut i = 0u64;
+                while !stop_w.load(Ordering::Relaxed) {
+                    let k = test_key(5000 + tid * 1000 + (i as usize % 64));
+                    let _ = eng.put(k, &test_payload(tid, 256), None, 500 + i);
+                    i += 1;
+                }
+            }));
+        }
+        thread::sleep(Duration::from_millis(20));
+        let mut readers = Vec::new();
+        for rid in 0..4usize {
+            let eng = engine.clone();
+            let expected = target_payload.clone();
+            readers.push(thread::spawn(move || {
+                let mut buf = Vec::new();
+                for iter in 0..150 {
+                    let res = eng.get(target, &mut buf);
+                    match res {
+                        Ok(Some(gr)) => {
+                            assert_eq!(buf, expected);
+                            assert_eq!(gr.hlc_ts, 100);
+                        }
+                        Ok(None) => panic!("reader {rid} iter {iter}: target vanished"),
+                        Err(e) => panic!("reader {rid} iter {iter}: get error {e:?}"),
+                    }
+                }
+            }));
+        }
+        for h in readers {
+            h.join()
+                .expect("reader must not WouldBlock under concurrent writes");
+        }
+        stop.store(true, Ordering::Relaxed);
+        for h in writers {
+            h.join().unwrap();
+        }
     }
 }

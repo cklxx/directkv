@@ -462,24 +462,33 @@ fn gc_lww_with_cap(
         return (0, 0);
     }
     let mut excess = lww.len() - cap;
-    let mut candidates: Vec<(u64, u64, u64, BlockKey)> = lww
-        .iter()
-        .filter(|(k, _)| !index.contains_key(k))
-        .map(|(k, st)| (st.last_hlc, k.lo, k.hi, *k))
-        .collect();
-    candidates.sort_unstable_by_key(|&(hlc, lo, hi, _)| (hlc, lo, hi));
     let mut removed = 0usize;
     let mut max_pruned_hlc = 0u64;
-    for (_, _, _, k) in candidates {
+    // Prune eviction-only watermarks first; only drop active tombstones once
+    // no non-tombstone candidates remain.
+    for tombstone_phase in [false, true] {
         if excess == 0 {
             break;
         }
-        if let Some(st) = lww.remove(&k) {
-            removed += 1;
-            excess -= 1;
-            max_pruned_hlc = max_pruned_hlc
-                .max(st.last_hlc)
-                .max(st.tombstone_ts.unwrap_or(0));
+        let mut candidates: Vec<(u64, u64, u64, BlockKey)> = lww
+            .iter()
+            .filter(|(k, st)| {
+                !index.contains_key(k) && st.tombstone_ts.is_some() == tombstone_phase
+            })
+            .map(|(k, st)| (st.tombstone_ts.unwrap_or(st.last_hlc), k.lo, k.hi, *k))
+            .collect();
+        candidates.sort_unstable_by_key(|&(hlc, lo, hi, _)| (hlc, lo, hi));
+        for (_, _, _, k) in candidates {
+            if excess == 0 {
+                break;
+            }
+            if let Some(st) = lww.remove(&k) {
+                removed += 1;
+                excess -= 1;
+                max_pruned_hlc = max_pruned_hlc
+                    .max(st.last_hlc)
+                    .max(st.tombstone_ts.unwrap_or(0));
+            }
         }
     }
     (removed, max_pruned_hlc)
@@ -500,26 +509,32 @@ impl NvmeTier {
             .to_str()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-utf8 path"))?
             .to_string();
-        // A zero-byte slab with live index sidecars is a truncated slab, not a
-        // fresh tier: fail closed instead of silently reinitializing over the
-        // surviving WAL/snapshot state.
-        if let Ok(meta) = std::fs::metadata(&config.path) {
-            if meta.is_file() && meta.len() == 0 {
-                let sidecar_nonempty =
-                    |p: PathBuf| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0);
-                if sidecar_nonempty(index_log::log_path_for(&config.path))
-                    || sidecar_nonempty(index_log::snapshot_path_for(&config.path))
-                {
+        // A zero-byte or missing slab with live index sidecars is a truncated
+        // slab, not a fresh tier: fail closed instead of silently
+        // reinitializing over the surviving WAL/snapshot state.
+        let sidecar_nonempty =
+            |p: PathBuf| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0);
+        let has_live_sidecars = sidecar_nonempty(index_log::log_path_for(&config.path))
+            || sidecar_nonempty(index_log::snapshot_path_for(&config.path));
+        let slab_existed = match std::fs::metadata(&config.path) {
+            Ok(meta) => {
+                if meta.is_file() && meta.len() == 0 && has_live_sidecars {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "existing zero-byte slab has non-empty index sidecars (truncated slab)",
                     ));
                 }
+                true
             }
-        }
-        let slab_existed = match std::fs::metadata(&config.path) {
-            Ok(_) => true,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if has_live_sidecars {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "missing slab file has non-empty index sidecars",
+                    ));
+                }
+                false
+            }
             Err(e) => return Err(e),
         };
         let (fd, is_direct) = IoUringEngine::open_direct_file(&path_str, geom.prealloc_bytes)?;
@@ -535,6 +550,9 @@ impl NvmeTier {
                 if fd >= 0 {
                     unsafe { libc::close(fd) };
                 }
+                // Remove the just-created file so a retry actually recreates
+                // it and re-runs the parent-directory fsync.
+                let _ = std::fs::remove_file(&config.path);
                 return Err(e);
             }
         }
@@ -661,6 +679,12 @@ impl NvmeTier {
         drop(hdr_scratch);
         let (_gc_pruned, gc_pruned_max) = gc_lww_with_cap(&index, &mut lww, MAX_LWW_STATES);
         let gc_floor = replayed.gc_floor_hlc.max(gc_pruned_max);
+        if gc_floor == u64::MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "persisted gc_floor_hlc must be strictly below u64::MAX",
+            ));
+        }
         if gc_floor > index_log.gc_floor_hlc() {
             index_log.persist_gc_floor(gc_floor)?;
         }
@@ -749,6 +773,12 @@ impl NvmeTier {
     fn advance_floor_locked(&self, log: &mut IndexLog, max_hlc: u64) -> io::Result<()> {
         if max_hlc == 0 {
             return Ok(());
+        }
+        if max_hlc == u64::MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gc floor must be strictly below u64::MAX",
+            ));
         }
         let prev = self.gc_floor_hlc.fetch_max(max_hlc, Ordering::AcqRel);
         let new_floor = prev.max(max_hlc);
@@ -911,6 +941,15 @@ impl NvmeTier {
                 "settled outcome slice length mismatch",
             ));
         }
+        if items
+            .iter()
+            .any(|item| !crate::valid_mutation_hlc(item.hlc_ts))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "nvme mutation hlc_ts must be non-zero and not u64::MAX",
+            ));
+        }
         let mut lww = self.lww.lock();
         let floor_hlc = self.gc_floor_hlc.load(Ordering::Acquire);
 
@@ -930,7 +969,18 @@ impl NvmeTier {
                 .get(&item.key)
                 .copied()
                 .unwrap_or_else(|| lww.get(&item.key).copied().unwrap_or_default());
-            let floor_stale = !allow_older_than_floor && floor_hlc > 0 && item.hlc_ts <= floor_hlc;
+            // The global GC floor only rejects keys with no retained LWW
+            // state and no live index entry; live pre-floor keys stay
+            // updatable.
+            let floor_stale =
+                if !allow_older_than_floor && floor_hlc > 0 && item.hlc_ts <= floor_hlc {
+                    let retained = pending.contains_key(&item.key)
+                        || lww.contains_key(&item.key)
+                        || self.index.read().contains_key(&item.key);
+                    !retained
+                } else {
+                    false
+                };
             let stale = floor_stale
                 || state.tombstone_ts.is_some_and(|ts| item.hlc_ts <= ts)
                 || item.hlc_ts < state.last_hlc;
@@ -1495,6 +1545,12 @@ impl NvmeTier {
                 "index log poisoned after prior I/O failure",
             ));
         }
+        if !crate::valid_mutation_hlc(hlc_ts) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "delete hlc_ts must be non-zero and not u64::MAX",
+            ));
+        }
         // Consistent lock order: log -> worker -> lww -> index -> slot_keys.
         let mut guard = self.worker.lock();
         if self.io_dead.load(Ordering::Acquire) {
@@ -1502,15 +1558,17 @@ impl NvmeTier {
         }
         let mut lww = self.lww.lock();
         let floor_hlc = self.gc_floor_hlc.load(Ordering::Acquire);
-        if floor_hlc > 0 && hlc_ts <= floor_hlc {
+        let stored_state = lww.get(&key).copied();
+        let live_entry = self.index.read().get(&key).copied();
+        let has_retained = stored_state.is_some() || live_entry.is_some();
+        if floor_hlc > 0 && hlc_ts <= floor_hlc && !has_retained {
             return Ok(false);
         }
-        let state = lww.get(&key).copied().unwrap_or_default();
+        let state = stored_state.unwrap_or_default();
         if hlc_ts < state.last_hlc {
             // Stale delete must not wipe a newer put or newer tombstone.
             return Ok(false);
         }
-        let live_entry = self.index.read().get(&key).copied();
         if live_entry.is_none() && state.tombstone_ts.is_some_and(|ts| hlc_ts <= ts) {
             return Ok(false);
         }
@@ -2595,9 +2653,48 @@ mod tests {
             .err()
             .expect("injected new-slab parent dir fsync failure must propagate");
         assert!(err.to_string().contains("injected new slab parent dir"));
+        assert!(
+            !path.exists(),
+            "failed parent-dir sync must unlink the newly created slab"
+        );
+        // Retry recreates the slab and must run the parent-dir sync again.
+        let err = NvmeTier::open_inner(cfg.clone(), true)
+            .err()
+            .expect("retry must re-run the creation dir fsync");
+        assert!(err.to_string().contains("injected new slab parent dir"));
+        assert!(!path.exists());
+        // With dir-sync healthy, creation succeeds and the slab persists.
+        let tier = NvmeTier::open_inner(cfg.clone(), false).expect("create slab");
+        assert!(!tier.is_poisoned());
+        assert!(path.exists());
         // A subsequent open sees the existing slab and skips creation sync.
         let tier = NvmeTier::open_inner(cfg, true).expect("existing slab skips create sync");
         assert!(!tier.is_poisoned());
+    }
+
+    #[test]
+    fn p2_3_missing_slab_with_nonempty_sidecars_fails_closed() {
+        let (dir, _guard) = unique_dir("missing-slab-sidecar");
+        let path = dir.join("node.slab");
+        let key = BlockKey::new(0x62, 8);
+        let payload = sample_payload(8);
+        let cfg = small_cfg(path.clone(), 8, 0);
+        {
+            let tier = NvmeTier::open(cfg.clone()).unwrap();
+            tier.write_batch(&[batch_item(key, &payload, 10)]).unwrap();
+        }
+        // Remove only the slab file, leaving live WAL/snapshot sidecars.
+        std::fs::remove_file(&path).unwrap();
+        assert!(!path.exists());
+        assert!(crate::index_log::log_path_for(&path).exists());
+        let err = NvmeTier::open(cfg)
+            .err()
+            .expect("missing slab with live sidecars must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            !path.exists(),
+            "failing closed must not create a fresh slab over live sidecars"
+        );
     }
 
     #[test]
@@ -2657,5 +2754,74 @@ mod tests {
             .unwrap()
             .expect("healthy disk key readable");
         assert_eq!(buf, p0);
+    }
+
+    #[test]
+    fn p1_2_nvme_rejects_u64_max_and_zero_hlc_and_floor_poison() {
+        let (dir, _guard) = unique_dir("hlc-sentinels");
+        let cfg = small_cfg(dir.join("node.slab"), 8, 0);
+        let tier = NvmeTier::open(cfg).unwrap();
+        let key = BlockKey::new(0x81, 1);
+        let payload = sample_payload(3);
+        for bad_hlc in [0u64, u64::MAX] {
+            let err = tier
+                .write_batch(&[batch_item(key, &payload, bad_hlc)])
+                .expect_err("poison/zero write_batch HLC must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            let err = tier
+                .delete(key, bad_hlc)
+                .expect_err("poison/zero delete HLC must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert!(!tier.contains(key));
+        assert_eq!(tier.recovered_key_states().len(), 0);
+        assert_eq!(tier.gc_floor_hlc(), 0);
+
+        let err = tier
+            .advance_gc_floor_hlc(u64::MAX)
+            .expect_err("gc floor at u64::MAX must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(tier.gc_floor_hlc(), 0);
+
+        // Tier stays writable after rejected sentinels (no permanent lock).
+        assert_eq!(
+            tier.write_batch(&[batch_item(key, &payload, 1)]).unwrap(),
+            1
+        );
+        assert!(tier.contains(key));
+    }
+
+    #[test]
+    fn p1_3_nvme_live_pre_floor_key_updates_and_deletes() {
+        let (dir, _guard) = unique_dir("live-pre-floor");
+        let cfg = small_cfg(dir.join("node.slab"), 8, 0);
+        let tier = NvmeTier::open(cfg).unwrap();
+        let key = BlockKey::new(0x82, 2);
+        let v1 = sample_payload(4);
+        let v2 = sample_payload(5);
+        assert_eq!(tier.write_batch(&[batch_item(key, &v1, 100)]).unwrap(), 1);
+        tier.advance_gc_floor_hlc(200).unwrap();
+        assert_eq!(
+            tier.write_batch(&[batch_item(key, &v2, 150)]).unwrap(),
+            1,
+            "live pre-floor NVMe key must remain updatable"
+        );
+        let mut buf = Vec::new();
+        let (_, hlc) = tier.read_one(key, &mut buf).unwrap().unwrap();
+        assert_eq!(hlc, 150);
+        assert_eq!(buf, v2);
+        assert!(
+            tier.delete(key, 160).unwrap(),
+            "live pre-floor NVMe key must remain deletable"
+        );
+        assert!(!tier.contains(key));
+
+        // Absent key with no retained state is still rejected at/below floor.
+        let absent = BlockKey::new(0x82, 3);
+        assert_eq!(
+            tier.write_batch(&[batch_item(absent, &v1, 150)]).unwrap(),
+            0
+        );
+        assert!(!tier.delete(absent, 150).unwrap());
     }
 }

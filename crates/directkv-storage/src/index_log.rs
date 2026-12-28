@@ -476,12 +476,20 @@ impl IndexLog {
             .append(true)
             .open(&log_path)?;
         if !log_existed {
-            if fail_new_log_dir_sync {
-                return Err(io::Error::other(
+            let sync_res = if fail_new_log_dir_sync {
+                Err(io::Error::other(
                     "injected new log parent dir sync_all failure",
-                ));
+                ))
+            } else {
+                sync_parent_dir_for(&log_path)
+            };
+            if let Err(e) = sync_res {
+                // Unlink the newly-created log so a retry recreates it and
+                // re-runs the parent-directory fsync.
+                drop(file);
+                let _ = std::fs::remove_file(&log_path);
+                return Err(e);
             }
-            sync_parent_dir_for(&log_path)?;
         }
 
         let mut raw = Vec::new();
@@ -899,10 +907,20 @@ mod tests {
             .expect("injected new-log parent dir fsync failure must propagate");
         assert!(err.to_string().contains("injected new log parent dir"));
         assert!(
-            log_path_for(&slab).exists(),
-            "log file is created before the parent dir fsync"
+            !log_path_for(&slab).exists(),
+            "failed parent dir fsync must unlink the newly created log"
         );
-        // A second recover sees an existing log and no longer needs creation sync.
+        // Retry recreates the log and must re-run the parent dir fsync.
+        let err = IndexLog::recover_inner(&slab, 100, true)
+            .err()
+            .expect("retry must re-run the creation dir fsync");
+        assert!(err.to_string().contains("injected new log parent dir"));
+        assert!(!log_path_for(&slab).exists());
+        // With dir-sync healthy, creation succeeds.
+        let (_log, _replayed) =
+            IndexLog::recover_inner(&slab, 100, false).expect("create log with healthy dir sync");
+        assert!(log_path_for(&slab).exists());
+        // A subsequent recover sees an existing log and skips creation sync.
         let (_log, _replayed) =
             IndexLog::recover_inner(&slab, 100, true).expect("existing log skips create fsync");
     }

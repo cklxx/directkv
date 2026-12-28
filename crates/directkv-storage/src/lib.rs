@@ -10,3 +10,11 @@ pub use index_log::{
 };
 pub use nvme_tier::{NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeStats, NvmeTier, PAYLOAD_OFFSET};
 pub use striped::NvmeStripedTier;
+
+/// HLC timestamps are 64-bit nanosecond wall-clock values. `0` is reserved as
+/// the "no tombstone / no GC floor" sentinel and `u64::MAX` is reserved as a
+/// poison sentinel; neither may be accepted as a mutation timestamp.
+#[inline]
+pub(crate) fn valid_mutation_hlc(hlc: u64) -> bool {
+    hlc != 0 && hlc != u64::MAX
+}

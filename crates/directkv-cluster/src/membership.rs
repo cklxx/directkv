@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use directkv_core::protocol::MAX_SHM_NAME_LEN;
 use directkv_core::{ConsistentHashRing, NodeDescriptor, NodeStatus};
 use parking_lot::RwLock;
 
@@ -75,6 +76,11 @@ impl MembershipTable {
             .filter(|n| n.node_id != g.self_id && n.status == NodeStatus::Alive)
             .cloned()
             .collect()
+    }
+
+    /// Look up a currently known member by node identity.
+    pub fn member_by_node_id(&self, node_id: u32) -> Option<NodeDescriptor> {
+        self.inner.read().ring.nodes.get(&node_id).cloned()
     }
 
     /// Look up a currently known member by its control-plane UDP endpoint.
@@ -306,6 +312,11 @@ fn endpoint_fields_differ(a: &NodeDescriptor, b: &NodeDescriptor) -> bool {
         || a.data_addr != b.data_addr
         || a.arena_id != b.arena_id
         || a.shm_name != b.shm_name
+        || a.rkey != b.rkey
+        || a.arena_len != b.arena_len
+        || a.num_slots != b.num_slots
+        || a.slot_stride != b.slot_stride
+        || a.numa_node != b.numa_node
 }
 
 /// Merge one descriptor into the table.
@@ -315,19 +326,28 @@ fn merge_one_locked(
     direct_contact: bool,
     now: Instant,
 ) -> MergeOutcome {
+    // `u64::MAX` is reserved as a poison sentinel: accepting it would pin a
+    // node's incarnation permanently at the saturation ceiling.
+    if desc.incarnation == u64::MAX {
+        return MergeOutcome::REJECTED;
+    }
+    if desc.shm_name.len() > MAX_SHM_NAME_LEN {
+        return MergeOutcome::REJECTED;
+    }
     let self_id = g.self_id;
     if desc.node_id == self_id {
-        // Reject descriptors that would saturate/wrap incarnation arithmetic.
-        if desc.incarnation == u64::MAX {
-            return MergeOutcome::REJECTED;
-        }
         let Some(me) = g.ring.nodes.get_mut(&self_id) else {
             return MergeOutcome::REJECTED;
         };
         if desc.status != NodeStatus::Alive {
             // Refute suspicion only when it is at least as fresh as our state.
             if desc.incarnation >= me.incarnation {
-                me.incarnation = desc.incarnation.saturating_add(1);
+                if desc.incarnation >= u64::MAX - 1 {
+                    // Cannot refute without overflowing into the reserved
+                    // `u64::MAX` sentinel.
+                    return MergeOutcome::REJECTED;
+                }
+                me.incarnation = desc.incarnation + 1;
                 me.status = NodeStatus::Alive;
                 return MergeOutcome {
                     accepted: true,
@@ -340,11 +360,14 @@ fn merge_one_locked(
         if desc.incarnation > me.incarnation
             || (desc.incarnation == me.incarnation && self_endpoint_differs)
         {
+            if desc.incarnation >= u64::MAX - 1 {
+                return MergeOutcome::REJECTED;
+            }
             // A peer still remembers an older Alive incarnation (or endpoint)
             // for us (e.g. we restarted with a fresh socket). Outbid it so
             // peers accept our new descriptor instead of wedging on the stale
             // high incarnation / endpoint.
-            me.incarnation = desc.incarnation.saturating_add(1);
+            me.incarnation = desc.incarnation + 1;
             me.status = NodeStatus::Alive;
             return MergeOutcome {
                 accepted: true,
@@ -379,6 +402,16 @@ fn merge_one_locked(
     let endpoint_changed = prev
         .as_ref()
         .is_some_and(|cur| endpoint_fields_differ(cur, &desc));
+    if !direct_contact {
+        if let Some(cur) = &prev {
+            if cur.control_addr != desc.control_addr && cur.status != NodeStatus::Dead {
+                // Unverified gossip (indirect Ack/Snapshot member lists) must
+                // never move an existing Alive/Suspect node to a different
+                // control endpoint.
+                return MergeOutcome::REJECTED;
+            }
+        }
+    }
     let accept = match &prev {
         None => true,
         Some(cur) => {
@@ -796,5 +829,75 @@ mod tests {
         let me = t.self_descriptor();
         assert_eq!(me.incarnation, 2);
         assert_eq!(me.status, NodeStatus::Alive);
+    }
+
+    #[test]
+    fn merge_rejects_u64_max_incarnation_for_peer_and_existing_member() {
+        let t = table();
+        assert!(!t.merge_member(desc(2, u64::MAX, NodeStatus::Alive), true));
+        assert!(t.ring_snapshot().get_node(2).is_none());
+
+        let original = desc(2, 1, NodeStatus::Alive);
+        assert!(t.merge_member(original.clone(), true));
+        let mut poisoned = original.clone();
+        poisoned.incarnation = u64::MAX;
+        poisoned.data_addr = "127.0.0.1:49999".parse().unwrap();
+        poisoned.rkey = 0xDEAD_BEEF;
+        assert!(!t.merge_member(poisoned, true));
+        let snap = t.ring_snapshot();
+        let kept = snap.get_node(2).unwrap();
+        assert_eq!(kept.incarnation, 1);
+        assert_eq!(kept.data_addr, original.data_addr);
+        assert_eq!(kept.rkey, original.rkey);
+    }
+
+    #[test]
+    fn endpoint_fields_differ_covers_all_rdma_and_geometry_fields() {
+        type FieldMutation = (&'static str, fn(&mut NodeDescriptor));
+        let fields: Vec<FieldMutation> = vec![
+            ("control_addr", |d| {
+                d.control_addr = "127.0.0.1:49001".parse().unwrap()
+            }),
+            ("data_addr", |d| {
+                d.data_addr = "127.0.0.1:49002".parse().unwrap()
+            }),
+            ("arena_id", |d| d.arena_id = 99),
+            ("shm_name", |d| d.shm_name = "/evil".into()),
+            ("rkey", |d| d.rkey = 0x1234),
+            ("arena_len", |d| d.arena_len = 1 << 20),
+            ("num_slots", |d| d.num_slots = 32),
+            ("slot_stride", |d| d.slot_stride = 8192),
+            ("numa_node", |d| d.numa_node = 7),
+        ];
+        for (name, mutate) in fields {
+            let t = table();
+            let original = desc(2, 1, NodeStatus::Alive);
+            assert!(t.merge_member(original.clone(), true));
+            let mut changed = original.clone();
+            mutate(&mut changed);
+            assert!(
+                !t.merge_member(changed.clone(), true),
+                "equal-incarnation {name} change must be rejected"
+            );
+            let snap = t.ring_snapshot();
+            let kept = snap.get_node(2).unwrap();
+            assert_eq!(kept, &original, "{name} change mutated live member");
+            // Unverified (indirect) gossip must never move an existing
+            // Alive/Suspect member to a different control endpoint, even at a
+            // higher incarnation. Other fields may refresh at higher
+            // incarnation (e.g. consistent-hash snapshot refresh).
+            changed.incarnation = 5;
+            let res = t.merge_member(changed.clone(), false);
+            if name == "control_addr" {
+                assert!(
+                    !res,
+                    "unverified control_addr change at higher incarnation must be rejected"
+                );
+                assert_eq!(t.ring_snapshot().get_node(2).unwrap(), &original);
+            } else {
+                assert!(res, "{name} refresh at higher incarnation should apply");
+                assert_eq!(t.ring_snapshot().get_node(2).unwrap().incarnation, 5);
+            }
+        }
     }
 }

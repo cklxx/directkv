@@ -22,7 +22,7 @@
 //!      detected with 100% certainty.
 
 use std::io;
-use std::mem::size_of;
+use std::mem::{align_of, size_of};
 use std::ptr;
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1246,6 +1246,12 @@ fn validate_superblock_for_attach(
     if slot_stride < min_stride || slot_stride > u32::MAX as usize {
         return Err(bad("arena slot_stride out of range"));
     }
+    // `SlotHeader`/`SlotTrailer` are 64-byte aligned; a zero-copy attach must
+    // not create mis-aligned typed references into the mapped region.
+    let header_align = align_of::<SlotHeader>();
+    if !slot_stride.is_multiple_of(header_align) {
+        return Err(bad("arena slot_stride is not 64-byte aligned"));
+    }
     let max_payload_len = sb.max_payload_len as usize;
     if max_payload_len > slot_stride - min_stride {
         return Err(bad("arena max_payload_len exceeds slot capacity"));
@@ -1259,7 +1265,11 @@ fn validate_superblock_for_attach(
     if dir_offset < 4096 || !dir_offset.is_multiple_of(4096) {
         return Err(bad("arena dir_offset invalid"));
     }
-    if data_offset < 4096 || !data_offset.is_multiple_of(4096) || data_offset < dir_offset {
+    if data_offset < 4096
+        || !data_offset.is_multiple_of(4096)
+        || !data_offset.is_multiple_of(header_align)
+        || data_offset < dir_offset
+    {
         return Err(bad("arena data_offset invalid"));
     }
     let dir_bytes = num_buckets
@@ -1993,6 +2003,10 @@ mod tests {
             |sb| sb.num_buckets = 3,
             |sb| sb.num_slots = 0,
             |sb| sb.slot_stride = 64,
+            |sb| {
+                sb.slot_stride = 129;
+                sb.max_payload_len = 1;
+            },
             |sb| sb.max_payload_len = sb.slot_stride,
             |sb| sb.subchunk_size = 0,
             |sb| sb.dir_offset = 0,
