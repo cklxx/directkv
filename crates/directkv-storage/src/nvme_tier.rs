@@ -109,6 +109,8 @@ struct RingWorker {
     ring: IoUringEngine,
     dma_pool: OwnedMemRegion,
     batch_cap: usize,
+    next_slot: usize,
+    recovered_holes: Vec<usize>,
 }
 
 pub struct NvmeTier {
@@ -120,7 +122,6 @@ pub struct NvmeTier {
     index: RwLock<HashMap<BlockKey, NvmeIndexEntry>>,
     slot_keys: Mutex<Vec<Option<BlockKey>>>,
     log: Mutex<IndexLog>,
-    next_slot: AtomicU64,
     total_writes: AtomicU64,
     total_reads: AtomicU64,
     total_bytes_written: AtomicU64,
@@ -153,7 +154,17 @@ fn apply_upsert(
             }
         }
     }
-    index.insert(key, NvmeIndexEntry { disk_slot, payload_len });
+    if let Some(previous) = index.insert(
+        key,
+        NvmeIndexEntry {
+            disk_slot,
+            payload_len,
+        },
+    ) {
+        if previous.disk_slot != disk_slot {
+            slot_keys[previous.disk_slot as usize] = None;
+        }
+    }
 }
 
 impl NvmeTier {
@@ -168,17 +179,27 @@ impl NvmeTier {
             .to_str()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-utf8 path"))?;
 
-        let (fd, is_direct) = IoUringEngine::open_direct_file(path_str, prealloc_bytes)?;
-        let qd = config.queue_depth.clamp(8, 256);
-        let batch_cap = (qd as usize).min(64);
-        let ring = IoUringEngine::new(qd)?;
-        let dma_pool = OwnedMemRegion::alloc_ddr(slot_bytes * batch_cap, config.numa_node, false)?;
-
         // Replay the crash-safe index log + snapshot before serving reads.
         let (index_log, replayed) = IndexLog::recover(&config.path, config.snapshot_every)?;
         let mut index = HashMap::with_capacity(replayed.snapshot.len() + replayed.ops.len());
         let mut slot_keys = vec![None; config.num_slots];
+        if config.num_slots == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty NVMe ring",
+            ));
+        }
+        let validate = |slot: u32, len: u32| {
+            if slot as usize >= config.num_slots || len as usize > config.max_payload_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "index entry exceeds NVMe geometry",
+                ));
+            }
+            Ok(())
+        };
         for e in &replayed.snapshot {
+            validate(e.disk_slot, e.payload_len)?;
             apply_upsert(&mut index, &mut slot_keys, e.key, e.disk_slot, e.payload_len);
         }
         for op in &replayed.ops {
@@ -190,9 +211,25 @@ impl NvmeTier {
                     }
                 }
             } else {
+                validate(op.disk_slot, op.payload_len)?;
                 apply_upsert(&mut index, &mut slot_keys, op.key, op.disk_slot, op.payload_len);
             }
         }
+
+        let tail = slot_keys
+            .iter()
+            .rposition(Option::is_some)
+            .map_or(0, |i| i + 1);
+        let recovered_holes = (0..tail)
+            .rev()
+            .filter(|&i| slot_keys[i].is_none())
+            .collect();
+        let next_slot = tail % config.num_slots;
+        let (fd, is_direct) = IoUringEngine::open_direct_file(path_str, prealloc_bytes)?;
+        let qd = config.queue_depth.clamp(8, 256);
+        let batch_cap = (qd as usize).min(64);
+        let ring = IoUringEngine::new(qd)?;
+        let dma_pool = OwnedMemRegion::alloc_ddr(slot_bytes * batch_cap, config.numa_node, false)?;
 
         Ok(Self {
             log: Mutex::new(index_log),
@@ -205,9 +242,10 @@ impl NvmeTier {
                 ring,
                 dma_pool,
                 batch_cap,
+                next_slot,
+                recovered_holes,
             }),
             index: RwLock::new(index),
-            next_slot: AtomicU64::new(0),
             total_writes: AtomicU64::new(0),
             total_reads: AtomicU64::new(0),
             total_bytes_written: AtomicU64::new(0),
@@ -250,7 +288,8 @@ impl NvmeTier {
 
     /// Write a batch of KV blocks to NVMe in a single `io_uring_enter` syscall with `O_DIRECT`.
     pub fn write_batch(&self, items: &[NvmeBatchItem<'_>]) -> io::Result<usize> {
-        if self.log.lock().is_poisoned() {
+        let mut log = self.log.lock();
+        if log.is_poisoned() {
             return Err(io::Error::other(
                 "index log poisoned after prior I/O failure",
             ));
@@ -258,16 +297,18 @@ impl NvmeTier {
         if items.is_empty() {
             return Ok(0);
         }
-        let mut guard = self.worker.lock();
-        if self.log.lock().is_poisoned() {
-            return Err(io::Error::other(
-                "index log poisoned after prior I/O failure",
-            ));
-        }
-        let cap = guard.batch_cap;
         let mut written = 0usize;
 
-        for chunk in items.chunks(cap) {
+        while written < items.len() {
+            let mut guard = self.worker.lock();
+            let cap = guard.batch_cap.min(self.config.num_slots);
+            // Finish the recovered free-list before starting a ring I/O batch.
+            let count = if guard.recovered_holes.is_empty() {
+                cap
+            } else {
+                cap.min(guard.recovered_holes.len())
+            };
+            let chunk = &items[written..items.len().min(written + count)];
             let mut reqs = Vec::with_capacity(chunk.len());
             let mut assigned = Vec::with_capacity(chunk.len());
 
@@ -275,8 +316,11 @@ impl NvmeTier {
                 if item.payload.len() > self.config.max_payload_len {
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, "nvme payload too large"));
                 }
-                let disk_slot = (self.next_slot.fetch_add(1, Ordering::Relaxed) as usize)
-                    % self.config.num_slots;
+                let disk_slot = guard.recovered_holes.pop().unwrap_or_else(|| {
+                    let slot = guard.next_slot;
+                    guard.next_slot = (slot + 1) % self.config.num_slots;
+                    slot
+                });
                 let buf_ptr = unsafe { guard.dma_pool.as_mut_ptr().add(i * self.slot_bytes) };
 
                 // Fused copy payload into page-aligned DMA buffer + verify CRC bridge
@@ -350,9 +394,10 @@ impl NvmeTier {
                 })
                 .collect();
 
-            let mut idx_map = self.index.write();
-            let mut log = self.log.lock();
+            // The log mutex orders slab writes, WAL sync, publication and snapshots
+            // against every other mutation, including tombstones.
             log.append_batch(&mut records)?;
+            let mut idx_map = self.index.write();
             let mut slot_keys = self.slot_keys.lock();
             for (i, rec) in records.iter().enumerate() {
                 let io_len = assigned[i].5;
@@ -367,6 +412,8 @@ impl NvmeTier {
                 self.total_writes.fetch_add(1, Ordering::Relaxed);
                 self.total_bytes_written.fetch_add(io_len as u64, Ordering::Relaxed);
             }
+            drop(slot_keys);
+            drop(guard);
             if log.should_compact() {
                 let snap: Vec<SnapshotEntry> = idx_map
                     .iter()
@@ -376,6 +423,7 @@ impl NvmeTier {
                         payload_len: e.payload_len,
                     })
                     .collect();
+                drop(idx_map);
                 // Batch is already durably committed in WAL and published in memory:
                 // isolate compaction failures so we never report Err for a committed write.
                 if log.compact(&snap).is_err() {
@@ -657,20 +705,19 @@ impl NvmeTier {
     /// Persist a deletion tombstone to the index log before removing the key
     /// from the in-memory maps, so a restart does not resurrect the block.
     pub fn delete(&self, key: BlockKey) -> io::Result<bool> {
-        let mut idx_map = self.index.write();
         let mut log = self.log.lock();
         if log.is_poisoned() {
             return Err(io::Error::other(
                 "index log poisoned after prior I/O failure",
             ));
         }
-        let entry = match idx_map.get(&key).copied() {
+        let entry = match self.index.read().get(&key).copied() {
             Some(e) => e,
             None => return Ok(false),
         };
         let mut rec = IndexRecord::delete(0, key);
         log.append_batch(std::slice::from_mut(&mut rec))?;
-        idx_map.remove(&key);
+        self.index.write().remove(&key);
         let mut slot_keys = self.slot_keys.lock();
         let slot = entry.disk_slot as usize;
         if slot < slot_keys.len() && slot_keys[slot] == Some(key) {

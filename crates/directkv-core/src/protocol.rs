@@ -5,6 +5,9 @@ use std::net::SocketAddr;
 
 use crate::key::BlockKey;
 
+/// Maximum TCP data-plane body, independent of a node's local slab geometry.
+pub const MAX_DP_PAYLOAD: usize = 64 * 1024 * 1024;
+
 pub const DATA_MAGIC: u32 = 0x444B_5644; // "DKVD"
 pub const CTRL_MAGIC: u32 = 0x444B_5643; // "DKVC"
 

@@ -11,7 +11,7 @@ use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
 
-use directkv_core::protocol::DATA_HEADER_LEN;
+use directkv_core::protocol::{DATA_HEADER_LEN, MAX_DP_PAYLOAD};
 use directkv_core::{
     BlockKey, DataFrameHeader, DataOp, DataStatus, NodeDescriptor, RemoteSlabReader,
 };
@@ -168,7 +168,13 @@ impl TcpPool {
             stream.read_exact(&mut rh)?;
             let resp = DataFrameHeader::from_bytes(&rh)?;
             let plen = resp.payload_len as usize;
-            if DataStatus::from_u16(resp.status) == DataStatus::Ok && plen > 0 {
+            if plen > MAX_DP_PAYLOAD || (resp.status != DataStatus::Ok as u16 && plen != 0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid GET body length",
+                ));
+            }
+            if plen > 0 {
                 out_buf.resize(plen, 0);
                 stream.read_exact(out_buf)?;
             } else {
@@ -234,6 +240,12 @@ impl TcpPool {
             stream.read_exact(&mut rh)?;
             let resp = DataFrameHeader::from_bytes(&rh)?;
             let plen = resp.payload_len as usize;
+            if plen > MAX_DP_PAYLOAD || plen != keys.len().saturating_mul(12) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid prefix response length",
+                ));
+            }
             let mut body = vec![0u8; plen];
             if plen > 0 {
                 stream.read_exact(&mut body)?;
@@ -314,4 +326,30 @@ fn write_vectored_all(stream: &mut TcpStream, hdr: &[u8], payload: &[u8]) -> io:
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_get_response_leaves_buffer_and_pool_empty() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0; DATA_HEADER_LEN];
+            stream.read_exact(&mut header).unwrap();
+            let mut response = DataFrameHeader::from_bytes(&header).unwrap();
+            response.payload_len = u32::MAX;
+            stream.write_all(&response.to_bytes()).unwrap();
+        });
+        let pool = TcpPool::new(1);
+        let mut out = Vec::new();
+        let error = pool.rpc_get(addr, 1, BlockKey::ZERO, &mut out).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(out.capacity(), 0);
+        assert!(pool.get_bucket(addr).lock().is_empty());
+        peer.join().unwrap();
+    }
 }

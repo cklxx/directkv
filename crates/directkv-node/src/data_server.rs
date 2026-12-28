@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use directkv_core::protocol::DATA_HEADER_LEN;
+use directkv_core::protocol::{DATA_HEADER_LEN, MAX_DP_PAYLOAD};
 use directkv_core::{BlockKey, DataFrameHeader, DataOp, DataStatus};
 use directkv_storage::StorageEngine;
 use parking_lot::Mutex;
@@ -120,7 +120,8 @@ fn handle_connection(
     total_requests: Arc<AtomicU64>,
 ) {
     let mut hdr_buf = [0u8; DATA_HEADER_LEN];
-    let mut rx_payload = Vec::with_capacity(262_144);
+    const RETAINED_BYTES: usize = 262_144;
+    let mut rx_payload = Vec::new();
     let mut tx_payload = Vec::with_capacity(262_144);
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -141,6 +142,17 @@ fn handle_connection(
         };
 
         let plen = req.payload_len as usize;
+        let limit = match op {
+            DataOp::Put => storage.slab.config.max_payload_len.min(MAX_DP_PAYLOAD),
+            DataOp::PrefixResolve => MAX_DP_PAYLOAD,
+            _ => 0,
+        };
+        if plen > limit {
+            let mut resp = DataFrameHeader::new(op, req.req_id, req.key(), 0, 0, 0);
+            resp.status = DataStatus::BadRequest as u16;
+            let _ = stream.write_all(&resp.to_bytes());
+            break;
+        }
         if plen > 0 {
             if rx_payload.len() < plen {
                 rx_payload.resize(plen, 0);
@@ -184,7 +196,7 @@ fn handle_connection(
                 tx_payload.clear();
                 let mut resp = DataFrameHeader::new(DataOp::Get, req.req_id, key, 0, 0, 0);
                 match storage.get(key, &mut tx_payload) {
-                    Ok(Some(gr)) => {
+                    Ok(Some(gr)) if gr.len <= MAX_DP_PAYLOAD => {
                         resp.status = DataStatus::Ok as u16;
                         resp.payload_len = gr.len as u32;
                         resp.payload_crc32c = gr.crc32c;
@@ -202,7 +214,7 @@ fn handle_connection(
                             break;
                         }
                     }
-                    Err(_) => {
+                    Ok(Some(_)) | Err(_) => {
                         resp.status = DataStatus::StorageErr as u16;
                         if stream.write_all(&resp.to_bytes()).is_err() {
                             break;
@@ -286,6 +298,12 @@ fn handle_connection(
                 }
             }
         }
+        if rx_payload.capacity() > RETAINED_BYTES {
+            rx_payload = Vec::new();
+        }
+        if tx_payload.capacity() > RETAINED_BYTES {
+            tx_payload = Vec::new();
+        }
     }
 }
 
@@ -343,4 +361,33 @@ fn write_vectored_all(stream: &mut TcpStream, hdr: &[u8], payload: &[u8]) -> io:
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DirectKvNode, NodeConfig};
+
+    #[test]
+    fn oversized_header_is_rejected_before_body_read() {
+        let mut cfg = NodeConfig::local_default(1, 8, 4096);
+        cfg.enable_shm_rdma = false;
+        cfg.try_mlock = false;
+        let node = DirectKvNode::start(cfg).unwrap();
+        let exchange = |op, len| {
+            let mut client = TcpStream::connect(node.data_server.local_addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let hdr = DataFrameHeader::new(op, 1, BlockKey::ZERO, len, 0, 0);
+            client.write_all(&hdr.to_bytes()).unwrap();
+            let mut reply = [0; DATA_HEADER_LEN];
+            client.read_exact(&mut reply).unwrap();
+            (client, DataFrameHeader::from_bytes(&reply).unwrap())
+        };
+        let (mut client, reply) = exchange(DataOp::Put, u32::MAX);
+        assert_eq!(reply.status, DataStatus::BadRequest as u16);
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        assert_eq!(exchange(DataOp::Ping, 0).1.status, DataStatus::Ok as u16);
+    }
 }
