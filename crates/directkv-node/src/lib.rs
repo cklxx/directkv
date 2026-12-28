@@ -58,11 +58,13 @@ impl NodeConfig {
 
 pub struct DirectKvNode {
     pub node_id: u32,
-    pub storage: Arc<StorageEngine>,
-    pub data_server: DataServer,
-    pub gossip: GossipAgent,
-    pub descriptor: NodeDescriptor,
+    /// Drop order matters: deregister the RDMA MR *before* `storage` drops and
+    /// unmaps/frees the slab arena it covers.
     pub ib_mr: Option<IbMrRegistration>,
+    pub gossip: GossipAgent,
+    pub data_server: DataServer,
+    pub storage: Arc<StorageEngine>,
+    pub descriptor: NodeDescriptor,
 }
 
 impl DirectKvNode {

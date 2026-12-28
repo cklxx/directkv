@@ -31,6 +31,9 @@ impl Shard {
         }
         if let Some((old, _)) = self.map.remove(&key) {
             self.bytes = self.bytes.saturating_sub(old.len());
+            // Refresh must move the key to MRU instead of leaving a stale
+            // entry in `order` that would push out live MRU keys later.
+            self.order.retain(|k| *k != key);
         }
         while self.bytes + data.len() > self.max_bytes {
             if let Some(ev) = self.order.pop_front() {
@@ -81,5 +84,47 @@ impl L0ClientCache {
         self.shards[Self::shard_idx(key)]
             .write()
             .insert(key, data, crc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_moves_key_to_mru_and_does_not_leak_order_entries() {
+        // Per-shard capacity = 100 bytes; keys share shard 0 (`lo & 63 == 0`).
+        let cache = L0ClientCache::new(64 * 100);
+        let key = |lo: u64, tag: u8| BlockKey {
+            lo: lo & !63,
+            hi: tag as u64,
+        };
+        let a = key(0, 0xA);
+        let b = key(64, 0xB);
+        let c = key(128, 0xC);
+        // Sanity: all three hash to the same shard.
+        assert_eq!(L0ClientCache::shard_idx(a), 0);
+        assert_eq!(L0ClientCache::shard_idx(b), 0);
+        assert_eq!(L0ClientCache::shard_idx(c), 0);
+
+        let payload = |tag: u8| vec![tag; 50];
+        cache.put(a, payload(0xA), 1);
+        cache.put(b, payload(0xB), 2);
+        // Refresh A -> A becomes MRU, B is now LRU.
+        cache.put(a, payload(0xA), 3);
+        // Inserting C must evict B, not A.
+        cache.put(c, payload(0xC), 4);
+
+        let mut out = Vec::new();
+        assert!(cache.get(b, &mut out).is_none(), "B must be evicted");
+        assert_eq!(cache.get(a, &mut out), Some(3), "A must stay live");
+        assert_eq!(out, payload(0xA));
+        assert_eq!(cache.get(c, &mut out), Some(4), "C must stay live");
+        assert_eq!(out, payload(0xC));
+
+        // The per-shard LRU queue must have no stale duplicate entries.
+        let shard = cache.shards[0].read();
+        assert_eq!(shard.order.len(), shard.map.len());
+        assert_eq!(shard.bytes, 100);
     }
 }

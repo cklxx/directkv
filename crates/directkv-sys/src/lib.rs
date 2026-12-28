@@ -353,13 +353,46 @@ impl IoUringEngine {
         Ok((fd, is_direct != 0))
     }
 
-    pub fn submit_and_wait(
+    /// Submit a batch of async I/O requests and wait for at least `min_complete`
+    /// completions. Returns the number of CQEs written into `out_cqes`.
+    ///
+    /// # Safety
+    /// For every request in `reqs`, `buf` must point to at least `len` writable
+    /// bytes that remain valid and exclusively owned until this call returns,
+    /// and `fd` must be a valid descriptor open for the requested direction.
+    pub unsafe fn submit_and_wait(
         &mut self,
         reqs: &[DkvIoReq],
         out_cqes: &mut [DkvIoCqe],
         min_complete: u32,
     ) -> io::Result<usize> {
+        if reqs.len() > u32::MAX as usize || out_cqes.len() > u32::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "io_uring batch length exceeds u32",
+            ));
+        }
+        if reqs.len() > out_cqes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "reqs length must not exceed out_cqes length",
+            ));
+        }
+        if min_complete > reqs.len() as u32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "min_complete must not exceed reqs length",
+            ));
+        }
+        if min_complete > out_cqes.len() as u32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "min_complete must not exceed out_cqes length",
+            ));
+        }
         let rc = unsafe {
+            // SAFETY: caller guarantees buffer/fd validity and lifetime for all
+            // requests; lengths and min_complete bounds were validated above.
             dkv_uring_submit_and_wait(
                 self.raw,
                 reqs.as_ptr(),
@@ -547,9 +580,8 @@ mod tests {
             pad: [0; 7],
         }];
         let mut cqes = [DkvIoCqe::default(); 4];
-        let n = ring
-            .submit_and_wait(&wreq, &mut cqes, 1)
-            .expect("uring write");
+        // SAFETY: buffers are live, page-aligned DDR regions; `cqes` has >= reqs.len() entries.
+        let n = unsafe { ring.submit_and_wait(&wreq, &mut cqes, 1) }.expect("uring write");
         assert_eq!(n, 1);
         assert_eq!(cqes[0].res, 65536);
 
@@ -562,9 +594,8 @@ mod tests {
             is_write: 0,
             pad: [0; 7],
         }];
-        let n = ring
-            .submit_and_wait(&rreq, &mut cqes, 1)
-            .expect("uring read");
+        // SAFETY: buffers are live, page-aligned DDR regions; `cqes` has >= reqs.len() entries.
+        let n = unsafe { ring.submit_and_wait(&rreq, &mut cqes, 1) }.expect("uring read");
         assert_eq!(n, 1);
         assert_eq!(cqes[0].res, 65536);
 
@@ -583,6 +614,14 @@ mod tests {
     }
 
     #[test]
+    fn alloc_ddr_rejects_page_align_overflow() {
+        let err = OwnedMemRegion::alloc_ddr(usize::MAX, None, false)
+            .err()
+            .expect("overflowing length must be rejected");
+        assert_eq!(err.raw_os_error(), Some(libc::EOVERFLOW));
+    }
+
+    #[test]
     fn pin_thread_cpu_rejects_out_of_bounds_cpu_ids() {
         for cpu in [10_000usize, 100_000, 1 << 20] {
             let err = pin_thread_cpu(cpu).expect_err("out-of-range cpu id must fail");
@@ -590,5 +629,149 @@ mod tests {
         }
         let err = pin_thread_cpu(usize::MAX).expect_err("negative cpu id must fail");
         assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+    }
+
+    #[test]
+    fn uring_create_rejects_absurd_entry_counts() {
+        for entries in [u32::MAX, 1u32 << 31, (1u32 << 31) + 1, 1u32 << 20, 32_769] {
+            match IoUringEngine::new(entries) {
+                Err(e) => assert_eq!(
+                    e.raw_os_error(),
+                    Some(libc::EINVAL),
+                    "entries={entries} should be rejected with EINVAL"
+                ),
+                Ok(_) => panic!("entries={entries} must be rejected, not accepted/hung"),
+            }
+        }
+    }
+
+    #[test]
+    fn uring_submit_validates_batch_bounds() {
+        let mut ring = IoUringEngine::new(8).expect("io_uring_create");
+        let req = DkvIoReq {
+            user_data: 0,
+            fd: -1,
+            len: 0,
+            offset: 0,
+            buf: ptr::null_mut(),
+            is_write: 0,
+            pad: [0; 7],
+        };
+        let mut cqes = [DkvIoCqe::default(); 2];
+        let empty: [DkvIoReq; 0] = [];
+        let two = [req, req];
+        let mut one_cqe = [DkvIoCqe::default(); 1];
+        unsafe {
+            // min_complete > reqs.len()
+            let err = ring.submit_and_wait(&[req], &mut cqes, 2).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            // reqs.len() > out_cqes.len()
+            let err = ring.submit_and_wait(&two, &mut one_cqe, 1).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            // min_complete > out_cqes.len()
+            let err = ring.submit_and_wait(&empty, &mut cqes, 1).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            // min_complete > reqs.len() even when out_cqes is large enough
+            let err = ring.submit_and_wait(&[req], &mut cqes, 2).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            // Valid empty batch.
+            assert_eq!(ring.submit_and_wait(&empty, &mut cqes, 0).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn uring_back_to_back_batches_with_partial_min_complete() {
+        let mut ring = IoUringEngine::new(8).expect("io_uring_create");
+        let base_dir = if std::path::Path::new("/data00").is_dir() {
+            std::path::PathBuf::from("/data00")
+        } else {
+            std::env::temp_dir()
+        };
+        let test_file = base_dir
+            .join(format!("dkv_uring_b2b_{}.bin", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let (fd, _is_direct) =
+            IoUringEngine::open_direct_file(&test_file, 256 * 1024).expect("open_direct");
+
+        let w1 = OwnedMemRegion::alloc_ddr(65536, None, false).unwrap();
+        let w2 = OwnedMemRegion::alloc_ddr(65536, None, false).unwrap();
+        let r1 = OwnedMemRegion::alloc_ddr(65536, None, false).unwrap();
+        let r2 = OwnedMemRegion::alloc_ddr(65536, None, false).unwrap();
+        unsafe {
+            ptr::write_bytes(w1.as_mut_ptr(), 0x11, 65536);
+            ptr::write_bytes(w2.as_mut_ptr(), 0x22, 65536);
+        }
+
+        let wreqs = [
+            DkvIoReq {
+                user_data: 0,
+                fd,
+                len: 65536,
+                offset: 0,
+                buf: w1.as_mut_ptr() as *mut c_void,
+                is_write: 1,
+                pad: [0; 7],
+            },
+            DkvIoReq {
+                user_data: 1,
+                fd,
+                len: 65536,
+                offset: 65536,
+                buf: w2.as_mut_ptr() as *mut c_void,
+                is_write: 1,
+                pad: [0; 7],
+            },
+        ];
+        let mut cqes = [DkvIoCqe::default(); 4];
+        // Ask for only 1 completion of a 2-request batch: the 2nd CQE may be left
+        // pending and must be drained before the next batch is submitted.
+        // SAFETY: buffers are live DDR regions and cqes.len() >= wreqs.len().
+        let n = unsafe { ring.submit_and_wait(&wreqs, &mut cqes, 1) }.expect("first write batch");
+        assert!((1..=2).contains(&n));
+
+        let rreqs = [
+            DkvIoReq {
+                user_data: 0,
+                fd,
+                len: 65536,
+                offset: 0,
+                buf: r1.as_mut_ptr() as *mut c_void,
+                is_write: 0,
+                pad: [0; 7],
+            },
+            DkvIoReq {
+                user_data: 1,
+                fd,
+                len: 65536,
+                offset: 65536,
+                buf: r2.as_mut_ptr() as *mut c_void,
+                is_write: 0,
+                pad: [0; 7],
+            },
+        ];
+        let mut rcqes = [DkvIoCqe::default(); 4];
+        // SAFETY: buffers are live DDR regions and rcqes.len() >= rreqs.len().
+        let n = unsafe { ring.submit_and_wait(&rreqs, &mut rcqes, 2) }
+            .expect("second back-to-back read batch");
+        assert_eq!(n, 2, "back-to-back batch must return fresh CQEs only");
+        for cqe in &rcqes[..2] {
+            assert_eq!(cqe.res, 65536);
+            assert!(cqe.user_data < 2);
+        }
+        let mut seen = [false; 2];
+        for cqe in &rcqes[..2] {
+            seen[cqe.user_data as usize] = true;
+        }
+        assert_eq!(seen, [true, true]);
+
+        unsafe {
+            let s1 = std::slice::from_raw_parts(r1.as_ptr(), 65536);
+            let s2 = std::slice::from_raw_parts(r2.as_ptr(), 65536);
+            assert!(s1.iter().all(|&b| b == 0x11));
+            assert!(s2.iter().all(|&b| b == 0x22));
+            libc::close(fd);
+        }
+        let _ = std::fs::remove_file(&test_file);
     }
 }

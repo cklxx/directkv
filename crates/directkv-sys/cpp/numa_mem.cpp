@@ -29,9 +29,13 @@ static int try_mbind_numa(void* ptr, size_t len, int numa_node) {
     return (rc == 0) ? 0 : -errno;
 }
 
-static size_t align_up_page(size_t n) {
+static bool align_up_page(size_t n, size_t* out) {
     constexpr size_t kAlign = 4096;
-    return (n + kAlign - 1) & ~(kAlign - 1);
+    if (n > static_cast<size_t>(-1) - (kAlign - 1)) {
+        return false;
+    }
+    *out = (n + kAlign - 1) & ~(kAlign - 1);
+    return true;
 }
 
 } // namespace
@@ -44,7 +48,8 @@ int dkv_alloc_ddr_arena(size_t len, int numa_node, int try_mlock, DkvMemRegion* 
     out->shm_fd = -1;
     out->numa_node = numa_node;
 
-    size_t aligned = align_up_page(len);
+    size_t aligned = 0;
+    if (!align_up_page(len, &aligned)) return -EOVERFLOW;
     void* ptr = mmap(nullptr, aligned, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (ptr == MAP_FAILED) {
@@ -81,7 +86,8 @@ int dkv_create_shm_arena(const char* shm_name, size_t len, int numa_node, int tr
     out->shm_fd = -1;
     out->numa_node = numa_node;
 
-    size_t aligned = align_up_page(len);
+    size_t aligned = 0;
+    if (!align_up_page(len, &aligned)) return -EOVERFLOW;
 
     // Ensure clean recreate
     shm_unlink(shm_name);
@@ -132,7 +138,8 @@ int dkv_attach_shm_arena(const char* shm_name, size_t len, int writable, DkvMemR
     out->shm_fd = -1;
     out->numa_node = -1;
 
-    size_t aligned = align_up_page(len);
+    size_t aligned = 0;
+    if (!align_up_page(len, &aligned)) return -EOVERFLOW;
     int oflags = writable ? O_RDWR : O_RDONLY;
     int prot   = writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
 

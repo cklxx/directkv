@@ -147,6 +147,12 @@ impl TcpPool {
         payload_crc32c: u32,
         hlc_ts: u64,
     ) -> io::Result<DataFrameHeader> {
+        if payload.len() > MAX_DP_PAYLOAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PUT payload exceeds MAX_DP_PAYLOAD",
+            ));
+        }
         let mut stream = self.checkout(addr)?;
         let hdr = DataFrameHeader::new(
             DataOp::Put,
@@ -161,15 +167,11 @@ impl TcpPool {
             write_vectored_all(&mut stream, &hb, payload)?;
             let mut rh = [0u8; DATA_HEADER_LEN];
             stream.read_exact(&mut rh)?;
-            DataFrameHeader::from_bytes(&rh)
+            let resp = DataFrameHeader::from_bytes(&rh)?;
+            validate_response(&resp, DataOp::Put, req_id)?;
+            Ok(resp)
         })();
-        match res {
-            Ok(resp) => {
-                self.checkin(addr, stream);
-                Ok(resp)
-            }
-            Err(e) => Err(e),
-        }
+        self.finish_rpc(addr, stream, res)
     }
 
     pub fn rpc_get(
@@ -187,6 +189,7 @@ impl TcpPool {
             let mut rh = [0u8; DATA_HEADER_LEN];
             stream.read_exact(&mut rh)?;
             let resp = DataFrameHeader::from_bytes(&rh)?;
+            validate_response(&resp, DataOp::Get, req_id)?;
             let plen = resp.payload_len as usize;
             if plen > MAX_DP_PAYLOAD || (resp.status != DataStatus::Ok as u16 && plen != 0) {
                 return Err(io::Error::new(
@@ -202,13 +205,7 @@ impl TcpPool {
             }
             Ok(resp)
         })();
-        match res {
-            Ok(resp) => {
-                self.checkin(addr, stream);
-                Ok(resp)
-            }
-            Err(e) => Err(e),
-        }
+        self.finish_rpc(addr, stream, res)
     }
 
     pub fn rpc_prefix_resolve(
@@ -217,6 +214,14 @@ impl TcpPool {
         req_id: u64,
         keys: &[BlockKey],
     ) -> io::Result<Vec<Option<(u32, u32)>>> {
+        if keys.len().saturating_mul(16) > MAX_DP_PAYLOAD
+            || keys.len().saturating_mul(12) > MAX_DP_PAYLOAD
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "prefix resolve request exceeds MAX_DP_PAYLOAD",
+            ));
+        }
         let mut stream = self.checkout(addr)?;
         let mut req_payload = Vec::with_capacity(keys.len() * 16);
         for k in keys {
@@ -236,6 +241,13 @@ impl TcpPool {
             let mut rh = [0u8; DATA_HEADER_LEN];
             stream.read_exact(&mut rh)?;
             let resp = DataFrameHeader::from_bytes(&rh)?;
+            validate_response(&resp, DataOp::PrefixResolve, req_id)?;
+            if resp.status != DataStatus::Ok as u16 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "prefix resolve response not OK",
+                ));
+            }
             let plen = resp.payload_len as usize;
             if plen > MAX_DP_PAYLOAD || plen != keys.len().saturating_mul(12) {
                 return Err(io::Error::new(
@@ -270,6 +282,57 @@ impl TcpPool {
             Err(e) => Err(e),
         }
     }
+
+    /// Return a response only if the connection is still in a clean framing state.
+    /// A `BadRequest` response may mean the peer rejected a malformed frame without
+    /// consuming its body, so the stream must be dropped instead of pooled.
+    fn finish_rpc<T>(
+        &self,
+        addr: SocketAddr,
+        stream: TcpStream,
+        res: io::Result<T>,
+    ) -> io::Result<T>
+    where
+        T: ResponseStatus,
+    {
+        match res {
+            Ok(resp) if resp.response_status() != DataStatus::BadRequest => {
+                self.checkin(addr, stream);
+                Ok(resp)
+            }
+            Ok(resp) => Ok(resp),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+trait ResponseStatus {
+    fn response_status(&self) -> DataStatus;
+}
+
+impl ResponseStatus for DataFrameHeader {
+    fn response_status(&self) -> DataStatus {
+        DataStatus::from_u16(self.status)
+    }
+}
+
+impl ResponseStatus for Vec<Option<(u32, u32)>> {
+    fn response_status(&self) -> DataStatus {
+        DataStatus::Ok
+    }
+}
+
+fn validate_response(resp: &DataFrameHeader, op: DataOp, req_id: u64) -> io::Result<()> {
+    if resp.req_id != req_id || resp.opcode != op as u8 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "mismatched data-plane response: req_id={} (want {}), opcode={} (want {})",
+                resp.req_id, req_id, resp.opcode, op as u8
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -297,6 +360,55 @@ mod tests {
         let error = pool.rpc_get(addr, 1, BlockKey::ZERO, &mut out).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(out.capacity(), 0);
+        assert!(pool.get_bucket(addr).lock().is_empty());
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn mismatched_response_req_id_is_rejected_and_socket_dropped() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0; DATA_HEADER_LEN];
+            stream.read_exact(&mut header).unwrap();
+            let mut response = DataFrameHeader::from_bytes(&header).unwrap();
+            response.req_id = response.req_id.wrapping_add(1);
+            stream.write_all(&response.to_bytes()).unwrap();
+            // Keep the connection open; the pool must drop it rather than reuse.
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        let pool = TcpPool::new(2);
+        let mut out = Vec::new();
+        let error = pool.rpc_get(addr, 7, BlockKey::ZERO, &mut out).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(pool.get_bucket(addr).lock().is_empty());
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn bad_request_response_is_not_returned_to_pool() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0; DATA_HEADER_LEN];
+            stream.read_exact(&mut header).unwrap();
+            let req = DataFrameHeader::from_bytes(&header).unwrap();
+            let payload_len = req.payload_len as usize;
+            let mut payload = vec![0u8; payload_len];
+            stream.read_exact(&mut payload).unwrap();
+            let mut response =
+                DataFrameHeader::new(DataOp::Put, req.req_id, req.key(), 0, 0, req.hlc_ts);
+            response.status = DataStatus::BadRequest as u16;
+            stream.write_all(&response.to_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        let pool = TcpPool::new(2);
+        let resp = pool
+            .rpc_put(addr, 11, BlockKey::from_bytes(1, b"k"), b"small", 0, 1)
+            .expect("client receives BadRequest response");
+        assert_eq!(resp.status, DataStatus::BadRequest as u16);
         assert!(pool.get_bucket(addr).lock().is_empty());
         peer.join().unwrap();
     }

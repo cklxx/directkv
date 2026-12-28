@@ -109,15 +109,23 @@ static inline uint32_t crc32c_hw_scalar(uint32_t raw_state, const uint8_t* p, si
     }
     // 64-byte unrolled loop
     while (len >= 64) {
-        const uint64_t* w = reinterpret_cast<const uint64_t*>(p);
-        state = _mm_crc32_u64(state, w[0]);
-        state = _mm_crc32_u64(state, w[1]);
-        state = _mm_crc32_u64(state, w[2]);
-        state = _mm_crc32_u64(state, w[3]);
-        state = _mm_crc32_u64(state, w[4]);
-        state = _mm_crc32_u64(state, w[5]);
-        state = _mm_crc32_u64(state, w[6]);
-        state = _mm_crc32_u64(state, w[7]);
+        uint64_t w0, w1, w2, w3, w4, w5, w6, w7;
+        std::memcpy(&w0, p + 0, 8);
+        std::memcpy(&w1, p + 8, 8);
+        std::memcpy(&w2, p + 16, 8);
+        std::memcpy(&w3, p + 24, 8);
+        std::memcpy(&w4, p + 32, 8);
+        std::memcpy(&w5, p + 40, 8);
+        std::memcpy(&w6, p + 48, 8);
+        std::memcpy(&w7, p + 56, 8);
+        state = _mm_crc32_u64(state, w0);
+        state = _mm_crc32_u64(state, w1);
+        state = _mm_crc32_u64(state, w2);
+        state = _mm_crc32_u64(state, w3);
+        state = _mm_crc32_u64(state, w4);
+        state = _mm_crc32_u64(state, w5);
+        state = _mm_crc32_u64(state, w6);
+        state = _mm_crc32_u64(state, w7);
         p += 64;
         len -= 64;
     }
