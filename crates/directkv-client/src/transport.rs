@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use directkv_core::protocol::{
-    tune_tcp_socket, write_vectored_all, DATA_HEADER_LEN, MAX_DP_PAYLOAD,
+    tune_tcp_socket, write_vectored_all, DATA_HEADER_LEN, MAX_DP_PAYLOAD, MAX_PREFIX_RESOLVE_BYTES,
+    MAX_PREFIX_RESOLVE_KEYS,
 };
 use directkv_core::{
     BlockKey, DataFrameHeader, DataOp, DataStatus, NodeDescriptor, RemoteSlabReader,
@@ -42,6 +43,11 @@ impl ShmRdmaFabric {
 
     pub fn ensure_attached(&self, desc: &NodeDescriptor) -> Option<Arc<RemoteSlabReader>> {
         if desc.shm_name.is_empty() || desc.arena_len == 0 || desc.arena_id == 0 {
+            // A descriptor without a valid RDMA arena must not leave an older
+            // mapping cached for the same node.
+            self.attached
+                .write()
+                .retain(|k, _| k.node_id != desc.node_id);
             return None;
         }
         let key = ShmCacheKey {
@@ -53,7 +59,9 @@ impl ShmRdmaFabric {
         {
             let r = self.attached.read();
             if let Some(reader) = r.get(&key) {
-                return Some(reader.clone());
+                if reader.arena_id == desc.arena_id {
+                    return Some(reader.clone());
+                }
             }
         }
         // Attach remote server's shared-memory RDMA Memory Region read-only
@@ -63,14 +71,20 @@ impl ShmRdmaFabric {
             desc.node_id,
             desc.arena_id,
         ) {
-            Ok(reader) => {
+            Ok(reader) if reader.arena_id == desc.arena_id => {
                 let arc = Arc::new(reader);
                 let mut w = self.attached.write();
                 w.retain(|k, _| k.node_id != desc.node_id);
                 w.insert(key, arc.clone());
                 Some(arc)
             }
-            Err(_) => None,
+            Err(_) | Ok(_) => {
+                // Never keep a stale mapping for this node after a failed
+                // re-attach (e.g. restarted arena with a new arena_id).
+                let mut w = self.attached.write();
+                w.retain(|k, _| k.node_id != desc.node_id);
+                None
+            }
         }
     }
 
@@ -80,6 +94,21 @@ impl ShmRdmaFabric {
         r.iter()
             .find(|(k, _)| k.node_id == node_id)
             .map(|(_, reader)| reader.clone())
+    }
+
+    /// Return the attached reader only when it matches both node and arena id.
+    pub fn get_attached_for(&self, node_id: u32, arena_id: u64) -> Option<Arc<RemoteSlabReader>> {
+        let r = self.attached.read();
+        r.iter()
+            .find(|(k, reader)| {
+                k.node_id == node_id && k.arena_id == arena_id && reader.arena_id == arena_id
+            })
+            .map(|(_, reader)| reader.clone())
+    }
+
+    pub fn attached_node_ids(&self) -> Vec<u32> {
+        let r = self.attached.read();
+        r.keys().map(|k| k.node_id).collect()
     }
 
     pub fn detach(&self, node_id: u32) {
@@ -127,7 +156,11 @@ impl TcpPool {
     }
 
     pub fn checkin(&self, addr: SocketAddr, stream: TcpStream) {
-        let bucket = self.get_bucket(addr);
+        // Never recreate a bucket for an evicted address; if no live bucket
+        // exists the connection is simply dropped.
+        let Some(bucket) = self.pools.read().get(&addr).cloned() else {
+            return;
+        };
         let mut g = bucket.lock();
         if g.len() < self.max_idle_per_node {
             g.push(stream);
@@ -169,6 +202,39 @@ impl TcpPool {
             stream.read_exact(&mut rh)?;
             let resp = DataFrameHeader::from_bytes(&rh)?;
             validate_response(&resp, DataOp::Put, req_id)?;
+            if resp.payload_len != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "PUT response must not carry a payload",
+                ));
+            }
+            Ok(resp)
+        })();
+        self.finish_rpc(addr, stream, res)
+    }
+
+    pub fn rpc_delete(
+        &self,
+        addr: SocketAddr,
+        req_id: u64,
+        key: BlockKey,
+        hlc_ts: u64,
+    ) -> io::Result<DataFrameHeader> {
+        let mut stream = self.checkout(addr)?;
+        let hdr = DataFrameHeader::new(DataOp::Delete, req_id, key, 0, 0, hlc_ts);
+        let hb = hdr.to_bytes();
+        let res = (|| -> io::Result<DataFrameHeader> {
+            stream.write_all(&hb)?;
+            let mut rh = [0u8; DATA_HEADER_LEN];
+            stream.read_exact(&mut rh)?;
+            let resp = DataFrameHeader::from_bytes(&rh)?;
+            validate_response(&resp, DataOp::Delete, req_id)?;
+            if resp.payload_len != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "DELETE response must not carry a payload",
+                ));
+            }
             Ok(resp)
         })();
         self.finish_rpc(addr, stream, res)
@@ -214,12 +280,13 @@ impl TcpPool {
         req_id: u64,
         keys: &[BlockKey],
     ) -> io::Result<Vec<Option<(u32, u32)>>> {
-        if keys.len().saturating_mul(16) > MAX_DP_PAYLOAD
+        if keys.len() > MAX_PREFIX_RESOLVE_KEYS
+            || keys.len().saturating_mul(16) > MAX_PREFIX_RESOLVE_BYTES
             || keys.len().saturating_mul(12) > MAX_DP_PAYLOAD
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "prefix resolve request exceeds MAX_DP_PAYLOAD",
+                "prefix resolve request exceeds key/payload caps",
             ));
         }
         let mut stream = self.checkout(addr)?;
@@ -274,13 +341,7 @@ impl TcpPool {
             }
             Ok(out)
         })();
-        match res {
-            Ok(v) => {
-                self.checkin(addr, stream);
-                Ok(v)
-            }
-            Err(e) => Err(e),
-        }
+        self.finish_rpc(addr, stream, res)
     }
 
     /// Return a response only if the connection is still in a clean framing state.
@@ -464,6 +525,114 @@ mod tests {
             .ensure_attached(&desc2)
             .expect("reattach fresh arena");
         assert_eq!(reader2.arena_id, id2);
-        assert_eq!(fabric.get_attached(1).unwrap().arena_id, id2);
+        assert_eq!(fabric.get_attached_for(1, id2).unwrap().arena_id, id2);
+        assert!(
+            fabric.get_attached_for(1, id1).is_none(),
+            "mismatched arena_id must not return a cached reader"
+        );
+    }
+
+    #[test]
+    fn p2_1_attach_failure_removes_stale_rdma_entry() {
+        let n = SHM_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let shm_name = format!("/dkv_client_shm_fail_{}_{}", std::process::id(), n);
+        let cfg = SlabConfig {
+            node_id: 5,
+            num_slots: 8,
+            max_payload_len: 4096,
+            subchunk_size: 65_536,
+            numa_node: None,
+            try_mlock: false,
+            shm_name: Some(shm_name.clone()),
+        };
+        let arena = SlabArena::create(cfg).unwrap();
+        let id = arena.arena_id();
+        let desc = NodeDescriptor {
+            node_id: 5,
+            arena_id: id,
+            incarnation: 1,
+            status: NodeStatus::Alive,
+            control_addr: "127.0.0.1:1".parse().unwrap(),
+            data_addr: "127.0.0.1:2".parse().unwrap(),
+            numa_node: -1,
+            rkey: 0,
+            arena_len: arena.total_len() as u64,
+            num_slots: arena.num_slots() as u32,
+            slot_stride: arena.slot_stride() as u32,
+            shm_name,
+        };
+        let fabric = ShmRdmaFabric::new();
+        assert!(fabric.ensure_attached(&desc).is_some());
+        assert!(fabric.get_attached(5).is_some());
+
+        // A descriptor with no RDMA arena also clears the stale mapping.
+        let no_rdma = NodeDescriptor {
+            shm_name: String::new(),
+            ..desc.clone()
+        };
+        assert!(fabric.ensure_attached(&no_rdma).is_none());
+        assert!(fabric.get_attached(5).is_none());
+
+        assert!(fabric.ensure_attached(&desc).is_some());
+        // Same shm name/node but mismatched arena_id: attach must fail and
+        // purge the previously cached mapping instead of leaving it stale.
+        let bad = NodeDescriptor {
+            arena_id: id ^ 1,
+            ..desc
+        };
+        assert!(fabric.ensure_attached(&bad).is_none());
+        assert!(
+            fabric.get_attached(5).is_none(),
+            "stale attached entry must be removed on ensure_attached failure"
+        );
+        assert!(fabric.attached_node_ids().is_empty());
+    }
+
+    #[test]
+    fn p2_7_put_response_with_payload_is_rejected_and_socket_dropped() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0; DATA_HEADER_LEN];
+            stream.read_exact(&mut header).unwrap();
+            let req = DataFrameHeader::from_bytes(&header).unwrap();
+            let plen = req.payload_len as usize;
+            let mut payload = vec![0u8; plen];
+            stream.read_exact(&mut payload).unwrap();
+            let mut response =
+                DataFrameHeader::new(DataOp::Put, req.req_id, req.key(), 4, 0, req.hlc_ts);
+            response.status = DataStatus::Ok as u16;
+            stream.write_all(&response.to_bytes()).unwrap();
+            stream.write_all(&[1, 2, 3, 4]).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        let pool = TcpPool::new(2);
+        let err = pool
+            .rpc_put(addr, 21, BlockKey::from_bytes(1, b"k"), b"payload", 0, 1)
+            .expect_err("PUT response with payload_len != 0 must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(pool.get_bucket(addr).lock().is_empty());
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn p2_7_checkin_does_not_recreate_evicted_pool_bucket() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            s
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let _server_stream = acceptor.join().unwrap();
+
+        let pool = TcpPool::new(2);
+        pool.evict_node(addr);
+        pool.checkin(addr, stream);
+        assert!(
+            pool.pools.read().get(&addr).is_none(),
+            "checkin after evict_node must not recreate a pool bucket"
+        );
     }
 }

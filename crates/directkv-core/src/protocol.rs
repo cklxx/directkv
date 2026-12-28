@@ -10,6 +10,12 @@ use crate::key::BlockKey;
 /// Maximum TCP data-plane body, independent of a node's local slab geometry.
 pub const MAX_DP_PAYLOAD: usize = 64 * 1024 * 1024;
 
+/// Hard cap on PrefixResolve request payload bytes (returned early as BadRequest).
+pub const MAX_PREFIX_RESOLVE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Hard cap on the number of BlockKeys in one PrefixResolve request.
+pub const MAX_PREFIX_RESOLVE_KEYS: usize = 64 * 1024;
+
 pub const DATA_MAGIC: u32 = 0x444B_5644; // "DKVD"
 pub const CTRL_MAGIC: u32 = 0x444B_5643; // "DKVC"
 
@@ -337,6 +343,8 @@ pub enum DataStatus {
     CrcMismatch = 2,
     StorageErr = 4,
     BadRequest = 5,
+    /// Put was rejected by LWW/tombstone ordering (an equal-or-newer state exists).
+    Stale = 6,
 }
 
 impl DataStatus {
@@ -347,6 +355,8 @@ impl DataStatus {
             1 => Self::NotFound,
             2 => Self::CrcMismatch,
             4 => Self::StorageErr,
+            5 => Self::BadRequest,
+            6 => Self::Stale,
             _ => Self::BadRequest,
         }
     }

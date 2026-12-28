@@ -7,6 +7,14 @@ use directkv_core::BlockKey;
 use parking_lot::RwLock;
 
 const NUM_SHARDS: usize = 64;
+/// Minimum per-entry accounting overhead (key + map/LRU metadata) so zero-byte
+/// values cannot grow the cache map without bound.
+const ENTRY_OVERHEAD: usize = 64;
+
+#[inline]
+fn entry_cost(len: usize) -> usize {
+    len.saturating_add(ENTRY_OVERHEAD)
+}
 
 struct Shard {
     map: HashMap<BlockKey, (Arc<Vec<u8>>, u32)>,
@@ -26,25 +34,26 @@ impl Shard {
     }
 
     fn insert(&mut self, key: BlockKey, data: Vec<u8>, crc: u32) {
-        if self.max_bytes == 0 || data.len() > self.max_bytes {
+        let cost = entry_cost(data.len());
+        if self.max_bytes == 0 || cost > self.max_bytes {
             return;
         }
         if let Some((old, _)) = self.map.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(old.len());
+            self.bytes = self.bytes.saturating_sub(entry_cost(old.len()));
             // Refresh must move the key to MRU instead of leaving a stale
             // entry in `order` that would push out live MRU keys later.
             self.order.retain(|k| *k != key);
         }
-        while self.bytes + data.len() > self.max_bytes {
+        while self.bytes.saturating_add(cost) > self.max_bytes {
             if let Some(ev) = self.order.pop_front() {
                 if let Some((v, _)) = self.map.remove(&ev) {
-                    self.bytes = self.bytes.saturating_sub(v.len());
+                    self.bytes = self.bytes.saturating_sub(entry_cost(v.len()));
                 }
             } else {
                 break;
             }
         }
-        self.bytes += data.len();
+        self.bytes = self.bytes.saturating_add(cost);
         self.map.insert(key, (Arc::new(data), crc));
         self.order.push_back(key);
     }
@@ -85,6 +94,14 @@ impl L0ClientCache {
             .write()
             .insert(key, data, crc);
     }
+
+    pub fn remove(&self, key: BlockKey) {
+        let mut g = self.shards[Self::shard_idx(key)].write();
+        if let Some((old, _)) = g.map.remove(&key) {
+            g.bytes = g.bytes.saturating_sub(entry_cost(old.len()));
+            g.order.retain(|k| *k != key);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -93,8 +110,8 @@ mod tests {
 
     #[test]
     fn refresh_moves_key_to_mru_and_does_not_leak_order_entries() {
-        // Per-shard capacity = 100 bytes; keys share shard 0 (`lo & 63 == 0`).
-        let cache = L0ClientCache::new(64 * 100);
+        // Per-shard capacity = 400 bytes; keys share shard 0 (`lo & 63 == 0`).
+        let cache = L0ClientCache::new(64 * 400);
         let key = |lo: u64, tag: u8| BlockKey {
             lo: lo & !63,
             hi: tag as u64,
@@ -107,7 +124,7 @@ mod tests {
         assert_eq!(L0ClientCache::shard_idx(b), 0);
         assert_eq!(L0ClientCache::shard_idx(c), 0);
 
-        let payload = |tag: u8| vec![tag; 50];
+        let payload = |tag: u8| vec![tag; 100];
         cache.put(a, payload(0xA), 1);
         cache.put(b, payload(0xB), 2);
         // Refresh A -> A becomes MRU, B is now LRU.
@@ -125,6 +142,21 @@ mod tests {
         // The per-shard LRU queue must have no stale duplicate entries.
         let shard = cache.shards[0].read();
         assert_eq!(shard.order.len(), shard.map.len());
-        assert_eq!(shard.bytes, 100);
+        assert_eq!(shard.bytes, 2 * entry_cost(100));
+    }
+
+    #[test]
+    fn zero_byte_values_are_bounded_by_minimum_entry_cost() {
+        // Per-shard capacity = 128 bytes => at most 2 zero-byte entries/shard.
+        let cache = L0ClientCache::new(64 * 128);
+        for i in 0..100u64 {
+            let key = BlockKey { lo: 0, hi: i + 1 };
+            assert_eq!(L0ClientCache::shard_idx(key), 0);
+            cache.put(key, Vec::new(), i as u32);
+        }
+        let shard = cache.shards[0].read();
+        assert!(shard.map.len() <= 2, "zero-byte entries must be bounded");
+        assert_eq!(shard.order.len(), shard.map.len());
+        assert_eq!(shard.bytes, shard.map.len() * ENTRY_OVERHEAD);
     }
 }

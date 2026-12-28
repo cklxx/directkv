@@ -13,7 +13,7 @@
 pub mod l0_cache;
 pub mod transport;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,10 +21,11 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use directkv_cluster::MembershipTable;
 use directkv_core::protocol::MAX_DP_PAYLOAD;
 use directkv_core::{
-    BlockKey, ConsistentHashRing, ControlMsg, CrcBridgeManifest, DataStatus, NodeStatus,
-    PrefixHasher, SlabReadOutcome,
+    BlockKey, ConsistentHashRing, ControlMsg, CrcBridgeManifest, DataStatus, NodeDescriptor,
+    NodeStatus, PrefixHasher, SlabReadOutcome,
 };
 use directkv_sys::crc32c_hw;
 use parking_lot::{Mutex, RwLock};
@@ -164,7 +165,7 @@ impl RoutingSnapshot {
         let mut rdma_overflow = HashMap::new();
         for (&id, desc) in &ring.nodes {
             if desc.status == NodeStatus::Alive {
-                if let Some(r) = rdma.get_attached(id) {
+                if let Some(r) = rdma.get_attached_for(id, desc.arena_id) {
                     if (id as usize) < rdma_fast.len() {
                         rdma_fast[id as usize] = Some(r);
                     } else {
@@ -203,6 +204,8 @@ pub struct DirectKvClient {
     /// Sharded client-side `RemoteSlotHint` cache: `(BlockKey, node_id) -> slot_idx`.
     hints: Vec<RwLock<HashMap<(BlockKey, u32), u32>>>,
     req_id_gen: AtomicU64,
+    /// Strictly monotonic per-client HLC timestamp source.
+    last_hlc_ts: AtomicU64,
     shutdown: Arc<AtomicBool>,
     refresh_thread: Mutex<Option<JoinHandle<()>>>,
     /// Serializes topology refreshes (manual + background) so concurrent
@@ -212,6 +215,26 @@ pub struct DirectKvClient {
 }
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn current_time_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+}
+
+/// Compute the next strictly monotonic HLC timestamp: `max(last + 1, now_ns)`.
+fn monotonic_hlc_ts(last: &AtomicU64, now_ns: u64) -> u64 {
+    let mut prev = last.load(Ordering::Relaxed);
+    loop {
+        let next = now_ns.max(prev.saturating_add(1));
+        match last.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(cur) => prev = cur,
+        }
+    }
+}
 
 thread_local! {
     static TL_RR: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -289,6 +312,7 @@ impl DirectKvClient {
             l0,
             hints,
             req_id_gen: AtomicU64::new(1),
+            last_hlc_ts: AtomicU64::new(0),
             shutdown,
             refresh_thread: Mutex::new(Some(refresh_thread)),
             refresh_lock,
@@ -335,12 +359,7 @@ impl DirectKvClient {
 
     #[inline]
     fn next_hlc_ts(&self) -> u64 {
-        let now_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
-        let seq = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
-        (now_ns & !0xFFFF) | (seq & 0xFFFF)
+        monotonic_hlc_ts(&self.last_hlc_ts, current_time_ns())
     }
 
     #[inline]
@@ -420,6 +439,7 @@ impl DirectKvClient {
             ));
         }
         let mut acks = 0usize;
+        let mut saw_stale = false;
         let mut last_err = None;
 
         for &node_id in replicas.as_slice() {
@@ -432,20 +452,28 @@ impl DirectKvClient {
                 .tcp
                 .rpc_put(desc.data_addr, req_id, key, payload, payload_crc, hlc_ts)
             {
-                Ok(resp) if DataStatus::from_u16(resp.status) == DataStatus::Ok => {
-                    acks += 1;
-                    self.put_hint(key, node_id, resp.slot_idx);
-                }
-                Ok(resp) => {
-                    last_err = Some(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "node {} put rejected: {:?}",
-                            node_id,
-                            DataStatus::from_u16(resp.status)
-                        ),
-                    ));
-                }
+                Ok(resp) => match DataStatus::from_u16(resp.status) {
+                    DataStatus::Ok => {
+                        acks += 1;
+                        self.put_hint(key, node_id, resp.slot_idx);
+                    }
+                    DataStatus::Stale => {
+                        saw_stale = true;
+                        if let Some(l0) = &self.l0 {
+                            l0.remove(key);
+                        }
+                        last_err = Some(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("node {} rejected stale put (newer state exists)", node_id),
+                        ));
+                    }
+                    status => {
+                        last_err = Some(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("node {} put rejected: {:?}", node_id, status),
+                        ));
+                    }
+                },
                 Err(e) => {
                     self.tcp.evict_node(desc.data_addr);
                     last_err = Some(e);
@@ -462,8 +490,11 @@ impl DirectKvClient {
             }));
         }
 
-        if let Some(l0) = &self.l0 {
-            l0.put(key, payload.to_vec(), payload_crc);
+        // Never cache a payload that any replica rejected as stale.
+        if !saw_stale {
+            if let Some(l0) = &self.l0 {
+                l0.put(key, payload.to_vec(), payload_crc);
+            }
         }
         Ok(payload_crc)
     }
@@ -651,76 +682,102 @@ impl DirectKvClient {
                 "no alive nodes",
             ));
         }
+        // Never clamp R down to the number of alive replicas: fail closed.
+        let required_r = self.config.read_quorum.max(1);
+        if replicas.len < required_r {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!(
+                    "insufficient alive replicas for read quorum: alive={} < R={}",
+                    replicas.len, required_r
+                ),
+            ));
+        }
 
-        let required_r = self.config.read_quorum.min(replicas.len).max(1);
-        let mut best: Option<(Vec<u8>, ClientReadResult)> = None;
-        let mut stale_or_missing: Vec<(u32, SocketAddr)> = Vec::new();
-        let mut responded = 0usize;
+        struct ReplicaResp {
+            node_id: u32,
+            addr: SocketAddr,
+            hlc_ts: u64,
+            tombstone: bool,
+            data: Vec<u8>,
+            crc: u32,
+            result: Option<ClientReadResult>,
+        }
 
+        let mut responses: Vec<ReplicaResp> = Vec::with_capacity(replicas.len);
         for &node_id in replicas.as_slice() {
             let desc = match ring.get_node(node_id) {
                 Some(d) => d,
                 None => continue,
             };
             let mut tmp = Vec::new();
-            let hit = if self.config.transport_mode == TransportMode::RdmaDirectFirst {
-                self.rdma.get_attached(node_id).and_then(|reader| {
+            let mut rdma_hit: Option<ClientReadResult> = None;
+            if self.config.transport_mode == TransportMode::RdmaDirectFirst {
+                if let Some(reader) = self.rdma.get_attached_for(node_id, desc.arena_id) {
                     let outcome =
                         rdma_read_with_retry(&reader, key, self.get_hint(key, node_id), &mut tmp);
-                    rdma_outcome_hit(outcome, node_id).map(|(slot_idx, res)| {
+                    if let Some((slot_idx, res)) = rdma_outcome_hit(outcome, node_id) {
                         self.put_hint(key, node_id, slot_idx);
-                        res
-                    })
-                })
-            } else {
-                None
-            };
-
-            let hit = match hit {
-                Some(h) => Some(h),
-                None => {
-                    let req_id = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
-                    match self.tcp.rpc_get(desc.data_addr, req_id, key, &mut tmp) {
-                        Ok(resp) if DataStatus::from_u16(resp.status) == DataStatus::Ok => {
-                            let crc = crc32c_hw(&tmp);
-                            if resp.payload_crc32c == 0 || crc == resp.payload_crc32c {
-                                self.put_hint(key, node_id, resp.slot_idx);
-                                Some(ClientReadResult {
-                                    len: tmp.len(),
-                                    crc32c: crc,
-                                    hlc_ts: resp.hlc_ts,
-                                    served_by_node: node_id,
-                                    path: ReadPath::OneHopTcpOrNvmePromote,
-                                })
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
+                        rdma_hit = Some(res);
                     }
                 }
-            };
-
-            if let Some(res) = hit {
-                responded += 1;
-                match &best {
-                    None => best = Some((tmp, res)),
-                    Some((_, cur)) => {
-                        if res.hlc_ts > cur.hlc_ts {
-                            if let Some(old_desc) = ring.get_node(cur.served_by_node) {
-                                stale_or_missing.push((cur.served_by_node, old_desc.data_addr));
-                            }
-                            best = Some((tmp, res));
-                        } else if res.hlc_ts < cur.hlc_ts {
-                            stale_or_missing.push((node_id, desc.data_addr));
+            }
+            if let Some(res) = rdma_hit {
+                responses.push(ReplicaResp {
+                    node_id,
+                    addr: desc.data_addr,
+                    hlc_ts: res.hlc_ts,
+                    tombstone: false,
+                    data: tmp.clone(),
+                    crc: res.crc32c,
+                    result: Some(res),
+                });
+                continue;
+            }
+            let req_id = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
+            if let Ok(resp) = self.tcp.rpc_get(desc.data_addr, req_id, key, &mut tmp) {
+                match DataStatus::from_u16(resp.status) {
+                    DataStatus::Ok => {
+                        let crc = crc32c_hw(&tmp);
+                        if resp.payload_crc32c == 0 || crc == resp.payload_crc32c {
+                            self.put_hint(key, node_id, resp.slot_idx);
+                            let res = ClientReadResult {
+                                len: tmp.len(),
+                                crc32c: crc,
+                                hlc_ts: resp.hlc_ts,
+                                served_by_node: node_id,
+                                path: ReadPath::OneHopTcpOrNvmePromote,
+                            };
+                            responses.push(ReplicaResp {
+                                node_id,
+                                addr: desc.data_addr,
+                                hlc_ts: resp.hlc_ts,
+                                tombstone: false,
+                                data: tmp.clone(),
+                                crc,
+                                result: Some(res),
+                            });
                         }
                     }
+                    DataStatus::NotFound => {
+                        // Valid replica response carrying durable tombstone HLC
+                        // (0 when the key simply does not exist on this replica).
+                        responses.push(ReplicaResp {
+                            node_id,
+                            addr: desc.data_addr,
+                            hlc_ts: resp.hlc_ts,
+                            tombstone: true,
+                            data: Vec::new(),
+                            crc: 0,
+                            result: None,
+                        });
+                    }
+                    _ => {}
                 }
-            } else {
-                stale_or_missing.push((node_id, desc.data_addr));
             }
         }
 
+        let responded = responses.len();
         if responded < required_r {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -730,20 +787,64 @@ impl DirectKvClient {
                 ),
             ));
         }
-        if let Some((best_data, best_res)) = best {
-            // Repair stale or missing replicas asynchronously / inline
-            for (stale_id, addr) in stale_or_missing {
+
+        // Newest state wins across BOTH values and tombstones; a tombstone
+        // beats a value at the exact same HLC.
+        let mut best_idx: Option<usize> = None;
+        let mut stale_idx: Vec<usize> = Vec::new();
+        for (i, r) in responses.iter().enumerate() {
+            match best_idx {
+                None => best_idx = Some(i),
+                Some(b) => {
+                    let cur = &responses[b];
+                    let cand_newer = r.hlc_ts > cur.hlc_ts
+                        || (r.hlc_ts == cur.hlc_ts && r.tombstone && !cur.tombstone);
+                    if cand_newer {
+                        stale_idx.push(b);
+                        best_idx = Some(i);
+                    } else {
+                        let cur_newer = cur.hlc_ts > r.hlc_ts
+                            || (r.hlc_ts == cur.hlc_ts && cur.tombstone && !r.tombstone);
+                        if cur_newer {
+                            stale_idx.push(i);
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(bi) = best_idx else {
+            return Ok(None);
+        };
+        let best_hlc = responses[bi].hlc_ts;
+        if responses[bi].tombstone {
+            // Newest state is a tombstone: repair strictly older replicas with
+            // a durable delete at the winning HLC, never resurrect with a value.
+            for &si in &stale_idx {
+                let target = &responses[si];
                 let req_id = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
-                if let Ok(resp) = self.tcp.rpc_put(
-                    addr,
-                    req_id,
-                    key,
-                    &best_data,
-                    best_res.crc32c,
-                    best_res.hlc_ts,
-                ) {
+                if let Ok(resp) = self.tcp.rpc_delete(target.addr, req_id, key, best_hlc) {
                     if DataStatus::from_u16(resp.status) == DataStatus::Ok {
-                        self.put_hint(key, stale_id, resp.slot_idx);
+                        self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            out_buf.clear();
+            Ok(None)
+        } else {
+            let best_data = responses[bi].data.clone();
+            let best_crc = responses[bi].crc;
+            let best_res = responses[bi].result.expect("value response carries result");
+            // Repair only replicas whose state is strictly older than best.
+            for &si in &stale_idx {
+                let target = &responses[si];
+                let req_id = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
+                if let Ok(resp) =
+                    self.tcp
+                        .rpc_put(target.addr, req_id, key, &best_data, best_crc, best_hlc)
+                {
+                    if DataStatus::from_u16(resp.status) == DataStatus::Ok {
+                        self.put_hint(key, target.node_id, resp.slot_idx);
                         self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -751,8 +852,6 @@ impl DirectKvClient {
             out_buf.clear();
             out_buf.extend_from_slice(&best_data);
             Ok(Some(best_res))
-        } else {
-            Ok(None)
         }
     }
 
@@ -830,6 +929,8 @@ fn bind_udp_for_target(target: &SocketAddr) -> io::Result<UdpSocket> {
     Ok(sock)
 }
 
+static SNAPSHOT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn refresh_topology_once(
     seeds: &[SocketAddr],
     ring_lock: &RwLock<ConsistentHashRing>,
@@ -837,9 +938,6 @@ fn refresh_topology_once(
     topo_epoch: &AtomicU64,
     snapshot_lock: &RwLock<Arc<RoutingSnapshot>>,
 ) -> io::Result<usize> {
-    const REQ_SEQ: u64 = 1;
-    let req = ControlMsg::SnapshotReq { seq: REQ_SEQ }.encode();
-
     // Try all known alive nodes first, then static seeds (zero master!)
     let mut targets: Vec<SocketAddr> = {
         let r = ring_lock.read();
@@ -858,6 +956,10 @@ fn refresh_topology_once(
     let mut rx = vec![0u8; 65_536];
     let mut v4_sock: Option<UdpSocket> = None;
     let mut v6_sock: Option<UdpSocket> = None;
+    let mut collected_members: Vec<NodeDescriptor> = Vec::new();
+    let mut max_epoch: u64 = 0;
+    let mut responses = 0usize;
+
     for target in targets {
         let sock = match target {
             SocketAddr::V4(_) => {
@@ -873,6 +975,8 @@ fn refresh_topology_once(
                 v6_sock.as_ref().unwrap()
             }
         };
+        let req_seq = SNAPSHOT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        let req = ControlMsg::SnapshotReq { seq: req_seq }.encode();
         if sock.send_to(&req, target).is_err() {
             continue;
         }
@@ -891,29 +995,17 @@ fn refresh_topology_once(
                         seq,
                         epoch,
                         members,
-                        ..
                     }) = ControlMsg::decode(&rx[..n])
                     else {
                         continue;
                     };
-                    if seq != REQ_SEQ {
+                    if seq != req_seq {
                         continue;
                     }
-                    let new_ring = ConsistentHashRing::from_members(epoch, members.iter().cloned());
-                    let alive = new_ring.alive_count();
-                    for m in &members {
-                        if m.status == NodeStatus::Alive {
-                            let _ = rdma.ensure_attached(m);
-                        } else {
-                            rdma.detach(m.node_id);
-                        }
-                    }
-                    let next_ep = topo_epoch.load(Ordering::Relaxed).wrapping_add(1).max(1);
-                    let new_snap = Arc::new(RoutingSnapshot::from_ring(new_ring.clone(), rdma));
-                    *ring_lock.write() = new_ring;
-                    *snapshot_lock.write() = new_snap;
-                    topo_epoch.store(next_ep, Ordering::Release);
-                    return Ok(alive);
+                    collected_members.extend(members);
+                    max_epoch = max_epoch.max(epoch);
+                    responses += 1;
+                    break; // one valid snapshot per target; keep querying others
                 }
                 Err(e)
                     if e.kind() == io::ErrorKind::WouldBlock
@@ -927,16 +1019,73 @@ fn refresh_topology_once(
         }
     }
 
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        "failed to query topology snapshot from any node",
-    ))
+    if responses == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "failed to query topology snapshot from any node",
+        ));
+    }
+
+    // Merge all received snapshots with SWIM incarnation CRDT rules rather
+    // than trusting a single (possibly partitioned/stale) responder wholesale.
+    let mut sentinel_id: u32 = 0;
+    while collected_members.iter().any(|m| m.node_id == sentinel_id) {
+        sentinel_id = sentinel_id.checked_add(1).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "no free sentinel node id")
+        })?;
+    }
+    let dummy: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let sentinel = NodeDescriptor {
+        node_id: sentinel_id,
+        arena_id: 1,
+        incarnation: 0,
+        status: NodeStatus::Alive,
+        control_addr: dummy,
+        data_addr: dummy,
+        numa_node: -1,
+        rkey: 0,
+        arena_len: 0,
+        num_slots: 0,
+        slot_stride: 0,
+        shm_name: String::new(),
+    };
+    let table = MembershipTable::new(sentinel, Duration::from_secs(60), Duration::from_secs(120));
+    table.merge_members(collected_members, None);
+    let mut new_ring = table.ring_snapshot();
+    new_ring.nodes.remove(&sentinel_id);
+    new_ring.rebuild_vnodes();
+    new_ring.epoch = max_epoch;
+    let alive = new_ring.alive_count();
+
+    // Attach alive RDMA mappings and detach dead/absent nodes.
+    let mut alive_ids: HashSet<u32> = HashSet::new();
+    for m in new_ring.nodes.values() {
+        if m.status == NodeStatus::Alive {
+            alive_ids.insert(m.node_id);
+            let _ = rdma.ensure_attached(m);
+        }
+    }
+    for id in rdma.attached_node_ids() {
+        if !alive_ids.contains(&id) {
+            rdma.detach(id);
+        }
+    }
+
+    let next_ep = topo_epoch.load(Ordering::Relaxed).wrapping_add(1).max(1);
+    let new_snap = Arc::new(RoutingSnapshot::from_ring(new_ring.clone(), rdma));
+    *ring_lock.write() = new_ring;
+    *snapshot_lock.write() = new_snap;
+    topo_epoch.store(next_ep, Ordering::Release);
+    Ok(alive)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use directkv_core::{ConsistentHashRing, ControlMsg, NodeDescriptor, NodeStatus};
+    use directkv_core::{
+        ConsistentHashRing, ControlMsg, NodeDescriptor, NodeStatus, SlabArena, SlabConfig,
+    };
+    use std::sync::atomic::AtomicU64;
 
     #[test]
     fn udp_bind_uses_wildcard_matching_target_family() {
@@ -981,8 +1130,13 @@ mod tests {
             let mut buf = [0u8; 1024];
             let (n, src) = server.recv_from(&mut buf).unwrap();
             assert!(n > 0);
+            let req_seq = match ControlMsg::decode(&buf[..n]).unwrap() {
+                ControlMsg::SnapshotReq { seq } => seq,
+                _ => panic!("expected SnapshotReq"),
+            };
+            assert_ne!(req_seq, 0, "request must carry a fresh nonce");
             let wrong_seq = ControlMsg::SnapshotResp {
-                seq: 999,
+                seq: req_seq.wrapping_add(1),
                 epoch: 1,
                 members: vec![desc_thread],
             }
@@ -991,7 +1145,7 @@ mod tests {
 
             let spoof = UdpSocket::bind("127.0.0.1:0").unwrap();
             let spoof_msg = ControlMsg::SnapshotResp {
-                seq: 1,
+                seq: req_seq,
                 epoch: 66,
                 members: vec![desc_spoof],
             }
@@ -999,7 +1153,7 @@ mod tests {
             spoof.send_to(&spoof_msg, src).unwrap();
 
             let ok = ControlMsg::SnapshotResp {
-                seq: 1,
+                seq: req_seq,
                 epoch: 2,
                 members: vec![desc_ok],
             }
@@ -1019,5 +1173,182 @@ mod tests {
         assert_eq!(alive, 1);
         assert_eq!(ring.read().epoch, 2);
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn topology_refresh_merges_stale_and_fresh_snapshots_by_incarnation() {
+        let stale_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fresh_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let stale_addr = stale_sock.local_addr().unwrap();
+        let fresh_addr = fresh_sock.local_addr().unwrap();
+
+        let mut stale_desc = NodeDescriptor {
+            node_id: 1,
+            arena_id: 42,
+            incarnation: 1,
+            status: NodeStatus::Alive,
+            control_addr: stale_addr,
+            data_addr: "127.0.0.1:9".parse().unwrap(),
+            numa_node: -1,
+            rkey: 0,
+            arena_len: 0,
+            num_slots: 8,
+            slot_stride: 4096,
+            shm_name: String::new(),
+        };
+        let mut fresh_desc = NodeDescriptor {
+            incarnation: 2,
+            ..stale_desc.clone()
+        };
+        stale_desc.arena_id = 42;
+        fresh_desc.arena_id = 43;
+        let extra = NodeDescriptor {
+            node_id: 2,
+            arena_id: 99,
+            incarnation: 1,
+            status: NodeStatus::Alive,
+            control_addr: "127.0.0.1:17099".parse().unwrap(),
+            data_addr: "127.0.0.1:18099".parse().unwrap(),
+            numa_node: -1,
+            rkey: 0,
+            arena_len: 0,
+            num_slots: 8,
+            slot_stride: 4096,
+            shm_name: String::new(),
+        };
+
+        let spawn_responder = |sock: UdpSocket, members: Vec<NodeDescriptor>, epoch: u64| {
+            thread::spawn(move || {
+                let mut buf = [0u8; 1024];
+                let (n, src) = sock.recv_from(&mut buf).unwrap();
+                let seq = match ControlMsg::decode(&buf[..n]).unwrap() {
+                    ControlMsg::SnapshotReq { seq } => seq,
+                    _ => panic!("expected SnapshotReq"),
+                };
+                let resp = ControlMsg::SnapshotResp {
+                    seq,
+                    epoch,
+                    members,
+                }
+                .encode();
+                sock.send_to(&resp, src).unwrap();
+            })
+        };
+        let stale_thread = spawn_responder(stale_sock, vec![stale_desc], 1);
+        let fresh_thread = spawn_responder(fresh_sock, vec![fresh_desc, extra], 2);
+
+        let ring = RwLock::new(ConsistentHashRing::new(128));
+        let rdma = ShmRdmaFabric::new();
+        let epoch = AtomicU64::new(0);
+        let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
+            ConsistentHashRing::new(128),
+            &rdma,
+        )));
+        // Stale seed is queried first; must not pin the ring to incarnation 1.
+        let alive = refresh_topology_once(&[stale_addr, fresh_addr], &ring, &rdma, &epoch, &snap)
+            .expect("refresh ok");
+        assert_eq!(alive, 2, "both merged alive members must be visible");
+        let r = ring.read();
+        let node1 = r.get_node(1).expect("node 1 present");
+        assert_eq!(node1.incarnation, 2, "fresh incarnation must win");
+        assert_eq!(node1.arena_id, 43, "fresh descriptor must win");
+        assert!(r.get_node(2).is_some(), "union of snapshots preserved");
+        stale_thread.join().unwrap();
+        fresh_thread.join().unwrap();
+    }
+
+    #[test]
+    fn topology_refresh_detaches_rdma_mappings_for_absent_or_dead_nodes() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let make_arena = |node_id: u32| {
+            let cfg = SlabConfig {
+                node_id,
+                num_slots: 8,
+                max_payload_len: 4096,
+                subchunk_size: 65_536,
+                numa_node: None,
+                try_mlock: false,
+                shm_name: Some(format!(
+                    "/dkv_topo_detach_{}_{}",
+                    std::process::id(),
+                    n + node_id as u64
+                )),
+            };
+            let shm_name = cfg.shm_name.clone().unwrap();
+            let arena = SlabArena::create(cfg).expect("create shm arena");
+            let desc = NodeDescriptor {
+                node_id,
+                arena_id: arena.arena_id(),
+                incarnation: 1,
+                status: NodeStatus::Alive,
+                control_addr: "127.0.0.1:1".parse().unwrap(),
+                data_addr: "127.0.0.1:2".parse().unwrap(),
+                numa_node: -1,
+                rkey: 0,
+                arena_len: arena.total_len() as u64,
+                num_slots: arena.num_slots() as u32,
+                slot_stride: arena.slot_stride() as u32,
+                shm_name,
+            };
+            (arena, desc)
+        };
+        let (_arena1, desc1) = make_arena(1);
+        let (_arena2, desc2) = make_arena(2);
+        let rdma = ShmRdmaFabric::new();
+        assert!(rdma.ensure_attached(&desc1).is_some());
+        assert!(rdma.ensure_attached(&desc2).is_some());
+        assert_eq!(rdma.attached_node_ids().len(), 2);
+
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let desc_ok = desc1.clone();
+        let server_thread = thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            let (n, src) = server.recv_from(&mut buf).unwrap();
+            let seq = match ControlMsg::decode(&buf[..n]).unwrap() {
+                ControlMsg::SnapshotReq { seq } => seq,
+                _ => panic!("expected SnapshotReq"),
+            };
+            let resp = ControlMsg::SnapshotResp {
+                seq,
+                epoch: 5,
+                // node2 is absent from the fresh snapshot -> must be detached.
+                members: vec![desc_ok],
+            }
+            .encode();
+            server.send_to(&resp, src).unwrap();
+        });
+
+        let ring = RwLock::new(ConsistentHashRing::new(128));
+        let epoch = AtomicU64::new(0);
+        let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
+            ConsistentHashRing::new(128),
+            &rdma,
+        )));
+        assert_eq!(
+            refresh_topology_once(&[addr], &ring, &rdma, &epoch, &snap).unwrap(),
+            1
+        );
+        assert!(rdma.get_attached_for(1, desc1.arena_id).is_some());
+        assert!(
+            rdma.get_attached_for(2, desc2.arena_id).is_none(),
+            "RDMA mapping for absent node must be detached"
+        );
+        assert_eq!(rdma.attached_node_ids(), vec![1]);
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn monotonic_hlc_is_strict_even_when_clock_regresses() {
+        let last = AtomicU64::new(0);
+        let t1 = monotonic_hlc_ts(&last, 1_000);
+        let t2 = monotonic_hlc_ts(&last, 1_000);
+        let t3 = monotonic_hlc_ts(&last, 500);
+        let t4 = monotonic_hlc_ts(&last, 10_000);
+        assert_eq!(t1, 1_000);
+        assert!(t2 > t1, "same clock tick must still advance");
+        assert!(t3 > t2, "clock regression must still advance");
+        assert_eq!(t4, 10_000);
     }
 }

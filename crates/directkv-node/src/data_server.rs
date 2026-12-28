@@ -12,7 +12,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use directkv_core::protocol::{
-    tune_tcp_socket, write_vectored_all, DATA_HEADER_LEN, MAX_DP_PAYLOAD,
+    tune_tcp_socket, write_vectored_all, DATA_HEADER_LEN, MAX_DP_PAYLOAD, MAX_PREFIX_RESOLVE_BYTES,
+    MAX_PREFIX_RESOLVE_KEYS,
 };
 use directkv_core::{BlockKey, DataFrameHeader, DataOp, DataStatus};
 use directkv_storage::StorageEngine;
@@ -177,12 +178,17 @@ fn handle_connection(
         };
 
         let plen = req.payload_len as usize;
+        let prefix_cap = MAX_PREFIX_RESOLVE_KEYS
+            .saturating_mul(16)
+            .min(MAX_PREFIX_RESOLVE_BYTES);
         let limit = match op {
             DataOp::Put => storage.slab.config.max_payload_len.min(MAX_DP_PAYLOAD),
-            DataOp::PrefixResolve => MAX_DP_PAYLOAD,
+            DataOp::PrefixResolve => prefix_cap,
             _ => 0,
         };
-        if plen > limit {
+        let bad_prefix = op == DataOp::PrefixResolve
+            && (!plen.is_multiple_of(16) || plen / 16 > MAX_PREFIX_RESOLVE_KEYS);
+        if plen > limit || bad_prefix {
             let mut resp = DataFrameHeader::new(op, req.req_id, req.key(), 0, 0, 0);
             resp.status = DataStatus::BadRequest as u16;
             let _ = stream.write_all(&resp.to_bytes());
@@ -227,11 +233,14 @@ fn handle_connection(
                 };
                 let mut resp = DataFrameHeader::new(DataOp::Put, req.req_id, key, 0, 0, req.hlc_ts);
                 match storage.put(key, &rx_payload[..plen], exp_crc, req.hlc_ts) {
-                    Ok(pr) => {
+                    Ok(pr) if pr.applied => {
                         resp.status = DataStatus::Ok as u16;
                         resp.payload_crc32c = pr.payload_crc32c;
                         resp.slot_idx = pr.slot_idx;
                         resp.slot_gen_lo = (pr.slot_gen & 0xFFFF_FFFF) as u32;
+                    }
+                    Ok(_) => {
+                        resp.status = DataStatus::Stale as u16;
                     }
                     Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                         resp.status = DataStatus::CrcMismatch as u16;
@@ -263,6 +272,7 @@ fn handle_connection(
                     }
                     Ok(None) => {
                         resp.status = DataStatus::NotFound as u16;
+                        resp.hlc_ts = storage.tombstone_ts(key).unwrap_or(0);
                         if stream.write_all(&resp.to_bytes()).is_err() {
                             break;
                         }
@@ -317,6 +327,7 @@ fn handle_connection(
                     Ok(false) => DataStatus::NotFound as u16,
                     Err(_) => DataStatus::StorageErr as u16,
                 };
+                resp.hlc_ts = storage.tombstone_ts(key).unwrap_or(0);
                 if stream.write_all(&resp.to_bytes()).is_err() {
                     break;
                 }
@@ -460,12 +471,15 @@ mod tests {
             .set_read_timeout(Some(FRAME_TIMEOUT + Duration::from_secs(3)))
             .unwrap();
 
-        // PrefixResolve frames are allowed up to the full 64 MiB MAX_DP_PAYLOAD.
+        // PrefixResolve frames are capped at MAX_PREFIX_RESOLVE_KEYS * 16 (1 MiB).
+        let max_prefix = MAX_PREFIX_RESOLVE_KEYS
+            .saturating_mul(16)
+            .min(MAX_PREFIX_RESOLVE_BYTES);
         let hdr = DataFrameHeader::new(
             DataOp::PrefixResolve,
             1,
             BlockKey::ZERO,
-            MAX_DP_PAYLOAD as u32,
+            max_prefix as u32,
             0,
             0,
         );
@@ -512,5 +526,114 @@ mod tests {
             "slowloris header must not allocate 64 MiB; peak buffer = {peak} bytes"
         );
         trickle.join().unwrap();
+    }
+
+    fn send_put(addr: SocketAddr, key: BlockKey, hlc_ts: u64, payload: &[u8]) -> DataFrameHeader {
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let hdr = DataFrameHeader::new(
+            DataOp::Put,
+            1,
+            key,
+            payload.len() as u32,
+            directkv_sys::crc32c_hw(payload),
+            hlc_ts,
+        );
+        client.write_all(&hdr.to_bytes()).unwrap();
+        client.write_all(payload).unwrap();
+        let mut reply = [0u8; DATA_HEADER_LEN];
+        client.read_exact(&mut reply).unwrap();
+        DataFrameHeader::from_bytes(&reply).unwrap()
+    }
+
+    fn send_get(addr: SocketAddr, key: BlockKey) -> (DataFrameHeader, Vec<u8>) {
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let hdr = DataFrameHeader::new(DataOp::Get, 1, key, 0, 0, 0);
+        client.write_all(&hdr.to_bytes()).unwrap();
+        let mut reply = [0u8; DATA_HEADER_LEN];
+        client.read_exact(&mut reply).unwrap();
+        let resp = DataFrameHeader::from_bytes(&reply).unwrap();
+        let mut body = vec![0u8; resp.payload_len as usize];
+        if !body.is_empty() {
+            client.read_exact(&mut body).unwrap();
+        }
+        (resp, body)
+    }
+
+    #[test]
+    fn stale_put_returns_explicit_stale_and_get_returns_tombstone_hlc() {
+        let mut cfg = NodeConfig::local_default(1, 8, 4096);
+        cfg.enable_shm_rdma = false;
+        cfg.try_mlock = false;
+        let node = DirectKvNode::start(cfg).unwrap();
+        let addr = node.data_server.local_addr;
+        let key = BlockKey::from_bytes(77, b"server-stale-put");
+        let high = 1u64 << 40;
+        let high_payload = vec![0xA1u8; 128];
+        let stale_payload = vec![0xB2u8; 128];
+        assert!(
+            node.storage
+                .put(key, &high_payload, None, high)
+                .unwrap()
+                .applied
+        );
+
+        let reply = send_put(addr, key, high - 1, &stale_payload);
+        assert_eq!(
+            DataStatus::from_u16(reply.status),
+            DataStatus::Stale,
+            "stale put must report explicit Stale status, not Ok"
+        );
+        assert_eq!(reply.payload_len, 0);
+        let (resp, body) = send_get(addr, key);
+        assert_eq!(DataStatus::from_u16(resp.status), DataStatus::Ok);
+        assert_eq!(body, high_payload);
+        assert_eq!(resp.hlc_ts, high);
+
+        let delete_ts = high + 10;
+        assert!(node.storage.delete(key, delete_ts).unwrap());
+        let (resp, body) = send_get(addr, key);
+        assert_eq!(DataStatus::from_u16(resp.status), DataStatus::NotFound);
+        assert!(body.is_empty());
+        assert_eq!(
+            resp.hlc_ts, delete_ts,
+            "NotFound response must carry durable tombstone HLC"
+        );
+    }
+
+    #[test]
+    fn prefix_resolve_over_key_or_payload_cap_is_rejected_early() {
+        let mut cfg = NodeConfig::local_default(1, 8, 4096);
+        cfg.enable_shm_rdma = false;
+        cfg.try_mlock = false;
+        let node = DirectKvNode::start(cfg).unwrap();
+        let addr = node.data_server.local_addr;
+
+        for plen in [
+            ((MAX_PREFIX_RESOLVE_KEYS as u32) + 1) * 16,
+            MAX_PREFIX_RESOLVE_BYTES as u32 + 16,
+            8u32, // not a whole number of 16-byte keys
+        ] {
+            let mut client = TcpStream::connect(addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let hdr = DataFrameHeader::new(DataOp::PrefixResolve, 7, BlockKey::ZERO, plen, 0, 0);
+            client.write_all(&hdr.to_bytes()).unwrap();
+            let mut reply = [0u8; DATA_HEADER_LEN];
+            client.read_exact(&mut reply).unwrap();
+            let resp = DataFrameHeader::from_bytes(&reply).unwrap();
+            assert_eq!(
+                DataStatus::from_u16(resp.status),
+                DataStatus::BadRequest,
+                "plen={plen} must be rejected before reading body"
+            );
+            assert_eq!(resp.payload_len, 0);
+        }
     }
 }

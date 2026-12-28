@@ -7,7 +7,9 @@
 //! Batched writes/reads are fanned out across disks concurrently via a scoped
 //! thread per disk; each disk's queue is fully independent.
 
+use std::collections::HashSet;
 use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -21,23 +23,46 @@ pub struct NvmeStripedTier {
 
 impl NvmeStripedTier {
     /// Open one slab per directory: `config.path` for the primary disk and the
-    /// same file name under each `config.extra_dirs` entry.
+    /// same file name under each `config.extra_dirs` entry. Extra directories
+    /// resolving to the same directory as the primary (or each other) are
+    /// deduplicated so one slab file is never striped onto itself.
     pub fn open(config: NvmeConfig) -> io::Result<Self> {
         let file_name = config
             .path
             .file_name()
             .map(std::ffi::OsStr::to_os_string)
             .unwrap_or_default();
-        let mut pending = Vec::with_capacity(1 + config.extra_dirs.len());
+        let primary_dir = config
+            .path
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        if !primary_dir.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(&primary_dir);
+        }
+        let canonical = |p: &PathBuf| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        seen.insert(canonical(&primary_dir));
+        let mut extra_dirs = Vec::with_capacity(config.extra_dirs.len());
+        for dir in &config.extra_dirs {
+            let _ = std::fs::create_dir_all(dir);
+            let canon = canonical(dir);
+            if seen.insert(canon) {
+                extra_dirs.push(dir.clone());
+            }
+        }
+        let mut pending = Vec::with_capacity(1 + extra_dirs.len());
 
         // Open every disk with deletion disabled first: if a later disk fails,
         // dropping already-opened tiers must not unlink existing slab data.
         let mut primary_cfg = config.clone();
+        primary_cfg.extra_dirs = Vec::new();
         primary_cfg.remove_on_drop = false;
         pending.push(NvmeTier::open(primary_cfg)?);
-        for dir in &config.extra_dirs {
+        for dir in &extra_dirs {
             let mut disk_cfg = config.clone();
             disk_cfg.path = dir.join(&file_name);
+            disk_cfg.extra_dirs = Vec::new();
             disk_cfg.remove_on_drop = false;
             pending.push(NvmeTier::open(disk_cfg)?);
         }
@@ -170,12 +195,20 @@ impl NvmeBackend for NvmeStripedTier {
         self.tiers[self.placement_disk(key)].read_one(key, out_buf)
     }
 
-    fn delete(&self, key: BlockKey) -> io::Result<bool> {
-        self.tiers[self.placement_disk(key)].delete(key)
+    fn delete(&self, key: BlockKey, hlc_ts: u64) -> io::Result<bool> {
+        self.tiers[self.placement_disk(key)].delete(key, hlc_ts)
     }
 
     fn contains(&self, key: BlockKey) -> bool {
         self.tiers[self.placement_disk(key)].contains(key)
+    }
+
+    fn recovered_key_states(&self) -> Vec<(BlockKey, u64, Option<u64>)> {
+        let mut out = Vec::new();
+        for tier in &self.tiers {
+            out.extend(tier.recovered_key_states());
+        }
+        out
     }
 
     fn stats(&self) -> NvmeStats {
@@ -189,6 +222,7 @@ impl NvmeBackend for NvmeStripedTier {
             agg.total_bytes_read += s.total_bytes_read;
             agg.stored_keys += s.stored_keys;
             agg.compact_errors += s.compact_errors;
+            agg.slot_evictions += s.slot_evictions;
         }
         agg
     }
