@@ -30,8 +30,8 @@ use directkv_core::{
 use directkv_sys::crc32c_hw;
 use parking_lot::{Mutex, RwLock};
 
-use crate::l0_cache::L0ClientCache;
-use crate::transport::{ShmRdmaFabric, TcpPool};
+use crate::l0_cache::{L0ClientCache, DEFAULT_L0_TTL};
+use crate::transport::{ShmRdmaFabric, TcpPool, MAX_IDLE_PER_NODE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportMode {
@@ -50,6 +50,8 @@ pub struct ClientConfig {
     pub transport_mode: TransportMode,
     pub spread_hot_reads: bool,
     pub l0_cache_bytes: usize,
+    /// Freshness TTL for entries cached in the optional L0 client cache.
+    pub l0_cache_ttl: Duration,
     pub topology_refresh_interval: Duration,
 }
 
@@ -63,6 +65,7 @@ impl ClientConfig {
             transport_mode: TransportMode::RdmaDirectFirst,
             spread_hot_reads: true,
             l0_cache_bytes: 0,
+            l0_cache_ttl: DEFAULT_L0_TTL,
             topology_refresh_interval: Duration::from_millis(120),
         }
     }
@@ -94,6 +97,8 @@ pub struct ClientMetrics {
 }
 
 const RDMA_RETRY_ATTEMPTS: usize = 4;
+/// Hard cap on descriptors merged from one topology refresh round.
+const MAX_TOPOLOGY_MEMBERS: usize = 2048;
 
 fn rdma_read_with_retry(
     reader: &directkv_core::RemoteSlabReader,
@@ -252,7 +257,7 @@ impl DirectKvClient {
         let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
         let ring = Arc::new(RwLock::new(ConsistentHashRing::new(128)));
         let rdma = Arc::new(ShmRdmaFabric::new());
-        let tcp = Arc::new(TcpPool::new(64));
+        let tcp = Arc::new(TcpPool::new(MAX_IDLE_PER_NODE));
         let topo_epoch = Arc::new(AtomicU64::new(0));
         let init_snap = Arc::new(RoutingSnapshot::from_ring(
             ConsistentHashRing::new(128),
@@ -260,7 +265,10 @@ impl DirectKvClient {
         ));
         let snapshot = Arc::new(RwLock::new(init_snap));
         let l0 = if config.l0_cache_bytes > 0 {
-            Some(L0ClientCache::new(config.l0_cache_bytes))
+            Some(L0ClientCache::with_ttl(
+                config.l0_cache_bytes,
+                config.l0_cache_ttl,
+            ))
         } else {
             None
         };
@@ -493,7 +501,7 @@ impl DirectKvClient {
         // Never cache a payload that any replica rejected as stale.
         if !saw_stale {
             if let Some(l0) = &self.l0 {
-                l0.put(key, payload.to_vec(), payload_crc);
+                l0.put(key, payload.to_vec(), payload_crc, hlc_ts);
             }
         }
         Ok(payload_crc)
@@ -511,12 +519,12 @@ impl DirectKvClient {
     ) -> io::Result<Option<ClientReadResult>> {
         // 1. L0 Client Cache
         if let Some(l0) = &self.l0 {
-            if let Some(crc) = l0.get(key, out_buf) {
+            if let Some((crc, hlc_ts)) = l0.get(key, out_buf) {
                 self.metrics.l0_hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(Some(ClientReadResult {
                     len: out_buf.len(),
                     crc32c: crc,
-                    hlc_ts: 0,
+                    hlc_ts,
                     served_by_node: 0,
                     path: ReadPath::L0ClientCache,
                 }));
@@ -587,7 +595,7 @@ impl DirectKvClient {
                                     .fetch_add(1, Ordering::Relaxed);
                             }
                             if let Some(l0) = &self.l0 {
-                                l0.put(key, out_buf.clone(), res.crc32c);
+                                l0.put(key, out_buf.clone(), res.crc32c, res.hlc_ts);
                             }
                             return FastResult::Hit(res);
                         }
@@ -623,6 +631,9 @@ impl DirectKvClient {
 
         // 3. Path B & C: 1-Hop Direct TCP Data Plane Read (also promotes from L2 NVMe `io_uring`!)
         //    with automatic failover across surviving replicas!
+        let mut saw_clean_miss = false;
+        let mut saw_attempt = false;
+        let mut last_err: Option<io::Error> = None;
         for attempt in 0..replicas.len {
             let idx = (start_idx + attempt) % replicas.len;
             let node_id = replicas.ids[idx];
@@ -630,11 +641,16 @@ impl DirectKvClient {
                 Some(a) => a,
                 None => continue,
             };
+            saw_attempt = true;
             let req_id = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
             match self.tcp.rpc_get(addr, req_id, key, out_buf) {
                 Ok(resp) if DataStatus::from_u16(resp.status) == DataStatus::Ok => {
                     let crc = crc32c_hw(out_buf);
                     if resp.payload_crc32c != 0 && crc != resp.payload_crc32c {
+                        last_err = Some(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("replica {} returned payload CRC mismatch", node_id),
+                        ));
                         continue; // Corruption on wire -> failover to next replica!
                     }
                     self.metrics.tcp_fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -645,7 +661,7 @@ impl DirectKvClient {
                     }
                     self.put_hint(key, node_id, resp.slot_idx);
                     if let Some(l0) = &self.l0 {
-                        l0.put(key, out_buf.clone(), crc);
+                        l0.put(key, out_buf.clone(), crc, resp.hlc_ts);
                     }
                     return Ok(Some(ClientReadResult {
                         len: out_buf.len(),
@@ -655,17 +671,33 @@ impl DirectKvClient {
                         path: ReadPath::OneHopTcpOrNvmePromote,
                     }));
                 }
-                Ok(_) => {
-                    // NotFound on this replica -> try next replica!
+                Ok(resp) => {
+                    let status = DataStatus::from_u16(resp.status);
+                    if status == DataStatus::NotFound {
+                        // Valid authoritative miss on this replica.
+                        saw_clean_miss = true;
+                    } else {
+                        last_err = Some(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("replica {} get failed: {:?}", node_id, status),
+                        ));
+                    }
                 }
-                Err(_) => {
+                Err(e) => {
                     self.tcp.evict_node(addr);
                     self.rdma.detach(node_id);
+                    last_err = Some(e);
                 }
             }
         }
 
-        Ok(None)
+        if saw_clean_miss || !saw_attempt {
+            Ok(None)
+        } else {
+            Err(last_err.unwrap_or_else(|| {
+                io::Error::other("all replicas failed to serve GET without a clean miss")
+            }))
+        }
     }
 
     /// Strong Masterless Quorum Read (`R` replicas) with automatic Read-Repair for stale/missing replicas.
@@ -820,6 +852,9 @@ impl DirectKvClient {
         if responses[bi].tombstone {
             // Newest state is a tombstone: repair strictly older replicas with
             // a durable delete at the winning HLC, never resurrect with a value.
+            if let Some(l0) = &self.l0 {
+                l0.remove(key);
+            }
             for &si in &stale_idx {
                 let target = &responses[si];
                 let req_id = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
@@ -848,6 +883,9 @@ impl DirectKvClient {
                         self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
                     }
                 }
+            }
+            if let Some(l0) = &self.l0 {
+                l0.put(key, best_data.clone(), best_crc, best_hlc);
             }
             out_buf.clear();
             out_buf.extend_from_slice(&best_data);
@@ -1002,7 +1040,10 @@ fn refresh_topology_once(
                     if seq != req_seq {
                         continue;
                     }
-                    collected_members.extend(members);
+                    let remaining = MAX_TOPOLOGY_MEMBERS.saturating_sub(collected_members.len());
+                    if remaining > 0 {
+                        collected_members.extend(members.into_iter().take(remaining));
+                    }
                     max_epoch = max_epoch.max(epoch);
                     responses += 1;
                     break; // one valid snapshot per target; keep querying others

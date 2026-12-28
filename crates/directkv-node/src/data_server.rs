@@ -30,6 +30,11 @@ const FRAME_READ_CHUNK: usize = 64 * 1024;
 /// header byte arrives, the whole frame must complete within this window.
 pub const FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Default idle timeout for data-plane connections.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+// Keep socket poll slices short so shutdown/idle checks stay responsive.
+const SOCKET_POLL_TIMEOUT: Duration = Duration::from_millis(250);
+
 pub struct DataServer {
     pub local_addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
@@ -44,6 +49,16 @@ impl DataServer {
         bind_addr: SocketAddr,
         storage: Arc<StorageEngine>,
         node_id: u32,
+    ) -> io::Result<Self> {
+        Self::start_with_idle_timeout(bind_addr, storage, node_id, DEFAULT_IDLE_TIMEOUT)
+    }
+
+    /// Start the server with an explicit per-connection idle timeout.
+    pub fn start_with_idle_timeout(
+        bind_addr: SocketAddr,
+        storage: Arc<StorageEngine>,
+        node_id: u32,
+        idle_timeout: Duration,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind(bind_addr)?;
         listener.set_nonblocking(true)?;
@@ -76,7 +91,9 @@ impl DataServer {
                     }
                     match listener.accept() {
                         Ok((stream, _peer)) => {
-                            configure_tcp_socket(&stream);
+                            let poll = SOCKET_POLL_TIMEOUT
+                                .min(idle_timeout.max(Duration::from_millis(10)));
+                            configure_tcp_socket_with_poll(&stream, poll);
                             if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CONNECTIONS {
                                 active.fetch_sub(1, Ordering::AcqRel);
                                 drop(stream);
@@ -97,7 +114,14 @@ impl DataServer {
                                         }
                                     }
                                     let _guard = ActiveGuard(active_c);
-                                    handle_connection(stream, st, stop_c, reqs_c, peak_c);
+                                    handle_connection(
+                                        stream,
+                                        st,
+                                        stop_c,
+                                        reqs_c,
+                                        peak_c,
+                                        idle_timeout,
+                                    );
                                 });
                             match spawned {
                                 Ok(h) => handles.push(h),
@@ -144,8 +168,12 @@ impl Drop for DataServer {
 }
 
 pub fn configure_tcp_socket(stream: &TcpStream) {
+    configure_tcp_socket_with_poll(stream, SOCKET_POLL_TIMEOUT);
+}
+
+fn configure_tcp_socket_with_poll(stream: &TcpStream, poll_timeout: Duration) {
     let _ = stream.set_nonblocking(false);
-    tune_tcp_socket(stream, Duration::from_millis(250), Duration::from_secs(5));
+    tune_tcp_socket(stream, poll_timeout, Duration::from_secs(5));
 }
 
 fn handle_connection(
@@ -154,18 +182,27 @@ fn handle_connection(
     shutdown: Arc<AtomicBool>,
     total_requests: Arc<AtomicU64>,
     peak_rx_payload_bytes: Arc<AtomicUsize>,
+    idle_timeout: Duration,
 ) {
     let mut hdr_buf = [0u8; DATA_HEADER_LEN];
     const RETAINED_BYTES: usize = 262_144;
     let mut rx_payload = Vec::new();
     let mut tx_payload = Vec::with_capacity(262_144);
+    let mut last_activity = Instant::now();
 
     while !shutdown.load(Ordering::Relaxed) {
         // Read fixed 56-byte frame header with a deadline once bytes start arriving.
         let frame_deadline = match read_frame_header(&mut stream, &mut hdr_buf, &shutdown) {
             Ok(Some(deadline)) => deadline,
-            Ok(None) => continue, // idle timeout, check shutdown flag
-            Err(_) => break,      // peer closed, timed out, or error
+            Ok(None) => {
+                // No bytes arrived during this poll slice; reclaim the
+                // connection once it has been idle past the configured limit.
+                if last_activity.elapsed() >= idle_timeout {
+                    break;
+                }
+                continue;
+            }
+            Err(_) => break, // peer closed, timed out, or error
         };
 
         let req = match DataFrameHeader::from_bytes(&hdr_buf) {
@@ -347,6 +384,7 @@ fn handle_connection(
         if tx_payload.capacity() > RETAINED_BYTES {
             tx_payload = Vec::new();
         }
+        last_activity = Instant::now();
     }
 }
 
@@ -635,5 +673,61 @@ mod tests {
             );
             assert_eq!(resp.payload_len, 0);
         }
+    }
+
+    #[test]
+    fn idle_data_plane_connections_are_reclaimed_and_new_requests_succeed() {
+        let mut cfg = NodeConfig::local_default(1, 8, 4096);
+        cfg.enable_shm_rdma = false;
+        cfg.try_mlock = false;
+        cfg.data_idle_timeout = Duration::from_millis(150);
+        let node = DirectKvNode::start(cfg).unwrap();
+        let addr = node.data_server.local_addr;
+
+        // Open several idle connections that send no bytes.
+        let mut idle = Vec::new();
+        for _ in 0..8 {
+            let s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            idle.push(s);
+        }
+        let started = Instant::now();
+        for mut s in idle {
+            let mut buf = [0u8; 16];
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e)
+                        if e.kind() == io::ErrorKind::ConnectionReset
+                            || e.kind() == io::ErrorKind::BrokenPipe =>
+                    {
+                        break
+                    }
+                    Err(e) => panic!("idle connection was not closed: {e}"),
+                }
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "idle connections closed too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "idle connections were not reclaimed promptly: {elapsed:?}"
+        );
+
+        // A fresh connection must still be accepted and served.
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let hdr = DataFrameHeader::new(DataOp::Ping, 7, BlockKey::ZERO, 0, 0, 0);
+        client.write_all(&hdr.to_bytes()).unwrap();
+        let mut reply = [0u8; DATA_HEADER_LEN];
+        client.read_exact(&mut reply).unwrap();
+        let resp = DataFrameHeader::from_bytes(&reply).unwrap();
+        assert_eq!(DataStatus::from_u16(resp.status), DataStatus::Ok);
     }
 }

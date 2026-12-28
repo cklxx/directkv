@@ -197,15 +197,15 @@ pub struct ArenaSuperblock {
 #[repr(C, align(64))]
 pub struct DirEntry {
     pub ver_begin: AtomicU64,
-    pub key_lo: u64,
-    pub key_hi: u64,
-    pub slot_idx: u32,
-    pub payload_len: u32,
-    pub payload_crc32c: u32,
-    pub hlc_epoch: u32,
-    pub slot_gen: u64,
+    pub key_lo: AtomicU64,
+    pub key_hi: AtomicU64,
+    pub slot_idx: AtomicU32,
+    pub payload_len: AtomicU32,
+    pub payload_crc32c: AtomicU32,
+    pub hlc_epoch: AtomicU32,
+    pub slot_gen: AtomicU64,
     pub access_bit: AtomicU32,
-    pub flags: u32,
+    pub flags: AtomicU32,
     pub ver_end: AtomicU64,
 }
 
@@ -220,17 +220,17 @@ const _: () = assert!(size_of::<DirBucket>() == 512);
 
 #[repr(C, align(64))]
 pub struct SlotHeader {
-    pub magic: u32,
-    pub flags: u32,
+    pub magic: AtomicU32,
+    pub flags: AtomicU32,
     pub ver_begin: AtomicU64,
-    pub key_lo: u64,
-    pub key_hi: u64,
-    pub payload_len: u32,
-    pub payload_crc32c: u32,
-    pub salted_crc32c: u32,
-    pub subchunk_size: u32,
-    pub hlc_ts: u64,
-    pub bridge_digest: u64,
+    pub key_lo: AtomicU64,
+    pub key_hi: AtomicU64,
+    pub payload_len: AtomicU32,
+    pub payload_crc32c: AtomicU32,
+    pub salted_crc32c: AtomicU32,
+    pub subchunk_size: AtomicU32,
+    pub hlc_ts: AtomicU64,
+    pub bridge_digest: AtomicU64,
 }
 
 const _: () = assert!(size_of::<SlotHeader>() == 64);
@@ -238,12 +238,12 @@ const _: () = assert!(size_of::<SlotHeader>() == 64);
 #[repr(C, align(64))]
 pub struct SlotTrailer {
     pub ver_end: AtomicU64,
-    pub key_lo: u64,
-    pub key_hi: u64,
-    pub payload_crc32c: u32,
-    pub salted_crc32c: u32,
-    pub subchunk_count: u32,
-    pub bridge_digest: u32,
+    pub key_lo: AtomicU64,
+    pub key_hi: AtomicU64,
+    pub payload_crc32c: AtomicU32,
+    pub salted_crc32c: AtomicU32,
+    pub subchunk_count: AtomicU32,
+    pub bridge_digest: AtomicU32,
     pub pad: [u64; 3],
 }
 
@@ -526,15 +526,17 @@ impl SlabArena {
         let _bguard = self.bucket_locks[bucket_idx & (LOCK_STRIPES - 1)].lock();
 
         // 1. Check if key already exists in this bucket, or find a free/victim way
-        let bucket = unsafe { &mut *self.bucket_ptr(bucket_idx) };
+        let bucket = unsafe { &*self.bucket_ptr(bucket_idx) };
         let mut existing_slot: Option<(usize, usize)> = None;
         let mut free_way: Option<usize> = None;
 
         for w in 0..ASSOC_WAYS {
             let e = &bucket.ways[w];
-            if (e.flags & DIR_FLAG_VALID) != 0 {
-                if e.key_lo == key.lo && e.key_hi == key.hi {
-                    existing_slot = Some((w, e.slot_idx as usize));
+            if (e.flags.load(Ordering::Acquire) & DIR_FLAG_VALID) != 0 {
+                if e.key_lo.load(Ordering::Relaxed) == key.lo
+                    && e.key_hi.load(Ordering::Relaxed) == key.hi
+                {
+                    existing_slot = Some((w, e.slot_idx.load(Ordering::Relaxed) as usize));
                     break;
                 }
             } else if free_way.is_none() {
@@ -556,19 +558,19 @@ impl SlabArena {
             }
             let slot_ptr = self.slot_base_ptr(s);
             let header = unsafe { &*(slot_ptr as *const SlotHeader) };
-            let magic = unsafe { ptr::read_volatile(&header.magic) };
-            let existing_hlc = unsafe { ptr::read_volatile(&header.hlc_ts) };
+            let magic = header.magic.load(Ordering::Acquire);
+            let existing_hlc = header.hlc_ts.load(Ordering::Relaxed);
             if magic == SLOT_MAGIC && hlc_ts < existing_hlc {
                 let trailer = unsafe {
                     &*(slot_ptr.add(self.slot_stride - size_of::<SlotTrailer>())
                         as *const SlotTrailer)
                 };
                 let entry = &bucket.ways[w];
-                let salted = unsafe { ptr::read_volatile(&trailer.salted_crc32c) };
+                let salted = trailer.salted_crc32c.load(Ordering::Relaxed);
                 return Ok(SlabPutResult {
                     slot_idx: s as u32,
-                    slot_gen: entry.slot_gen,
-                    payload_crc32c: entry.payload_crc32c,
+                    slot_gen: entry.slot_gen.load(Ordering::Relaxed),
+                    payload_crc32c: entry.payload_crc32c.load(Ordering::Relaxed),
                     salted_crc32c: salted,
                     evicted: Vec::new(),
                     applied: false,
@@ -580,8 +582,8 @@ impl SlabArena {
         let (way_idx, slot_idx) = if let Some((w, s)) = existing_slot {
             (w, s)
         } else {
-            let w = match free_way {
-                Some(fw) => fw,
+            let (w, preacquired_slot) = match free_way {
+                Some(fw) => (fw, None),
                 None => {
                     // Pick victim way in this bucket (clock sweep across 8 ways)
                     let mut chosen = 0usize;
@@ -591,56 +593,106 @@ impl SlabArena {
                             break;
                         }
                     }
-                    let old_slot = bucket.ways[chosen].slot_idx as usize;
-                    let old_key =
-                        BlockKey::new(bucket.ways[chosen].key_lo, bucket.ways[chosen].key_hi);
-                    // The victim lives in this same bucket, so its stripe is
-                    // already held. Hold the slot owner lock across snapshot,
-                    // directory invalidation, and owner release.
+                    let old_slot = bucket.ways[chosen].slot_idx.load(Ordering::Relaxed) as usize;
+                    let old_key = BlockKey::new(
+                        bucket.ways[chosen].key_lo.load(Ordering::Relaxed),
+                        bucket.ways[chosen].key_hi.load(Ordering::Relaxed),
+                    );
+                    // Phase A: while still holding the bucket stripe, validate
+                    // the bucket victim and snapshot it (read-only) BEFORE
+                    // claiming any DataSlot. A WouldBlock / snapshot failure
+                    // must leave the victim entry and slab slot fully intact.
+                    let mut live_victim = false;
+                    let mut pre_snapshot: Option<EvictedBlock> = None;
                     if old_slot < self.config.num_slots {
-                        let mut own = self.slot_owners[old_slot].lock();
+                        let own = self.slot_owners[old_slot].lock();
                         let owner_matches = own.occupied
                             && own.bucket_idx == bucket_idx
                             && own.way_idx == chosen
                             && own.key == old_key;
-                        let entry_matches = (bucket.ways[chosen].flags & DIR_FLAG_VALID) != 0
-                            && bucket.ways[chosen].key_lo == old_key.lo
-                            && bucket.ways[chosen].key_hi == old_key.hi
-                            && bucket.ways[chosen].slot_idx as usize == old_slot;
+                        let entry = &bucket.ways[chosen];
+                        let entry_matches = (entry.flags.load(Ordering::Relaxed) & DIR_FLAG_VALID)
+                            != 0
+                            && entry.key_lo.load(Ordering::Relaxed) == old_key.lo
+                            && entry.key_hi.load(Ordering::Relaxed) == old_key.hi
+                            && entry.slot_idx.load(Ordering::Relaxed) as usize == old_slot;
                         if entry_matches && owner_matches {
+                            live_victim = true;
                             if capture_evicted {
-                                if let Some(ev) = self.snapshot_slot_locked(old_slot, old_key) {
-                                    evicted_blocks.push(ev);
-                                }
+                                pre_snapshot =
+                                    Some(self.snapshot_slot_locked(old_slot, old_key).ok_or_else(
+                                        || {
+                                            io::Error::new(
+                                                io::ErrorKind::InvalidData,
+                                                "failed to snapshot slab bucket eviction victim",
+                                            )
+                                        },
+                                    )?);
                             }
-                            self.clear_slot_locked(old_slot);
                         }
-                        Self::invalidate_dir_entry(&mut bucket.ways[chosen]);
-                        if own.occupied && own.bucket_idx == bucket_idx && own.way_idx == chosen {
-                            own.occupied = false;
-                        }
-                    } else {
-                        Self::invalidate_dir_entry(&mut bucket.ways[chosen]);
                     }
-                    chosen
+
+                    // Phase B: claim/acquire the new DataSlot first. If this
+                    // fails (e.g. WouldBlock on a contended foreign stripe),
+                    // the bucket victim above has not been cleared or
+                    // invalidated yet.
+                    let primary = key.primary_slot(self.config.num_slots);
+                    let (chosen_slot, ev) =
+                        self.acquire_slot(primary, bucket_idx, chosen, key, capture_evicted)?;
+                    if let Some(ev_blk) = ev {
+                        evicted_blocks.push(ev_blk);
+                    }
+
+                    // Phase C: release the old bucket victim only after a
+                    // DataSlot is guaranteed. When `acquire_slot` picked the
+                    // same slot it already snapshot/cleared/claimed it once.
+                    if chosen_slot != old_slot {
+                        if live_victim {
+                            let mut own = self.slot_owners[old_slot].lock();
+                            let owner_matches = own.occupied
+                                && own.bucket_idx == bucket_idx
+                                && own.way_idx == chosen
+                                && own.key == old_key;
+                            if owner_matches {
+                                if let Some(ev_blk) = pre_snapshot.take() {
+                                    evicted_blocks.push(ev_blk);
+                                }
+                                self.clear_slot_locked(old_slot);
+                                own.occupied = false;
+                            }
+                        }
+                        Self::invalidate_dir_entry(&bucket.ways[chosen]);
+                    } else {
+                        // Slot was reused in place by acquire_slot; drop the
+                        // duplicate read-only snapshot and invalidate the way.
+                        drop(pre_snapshot);
+                        Self::invalidate_dir_entry(&bucket.ways[chosen]);
+                    }
+                    (chosen, Some(chosen_slot))
                 }
             };
 
-            // Pick target DataSlot: strongly prefer deterministic `primary_slot` for 1-hop direct RDMA!
-            let primary = key.primary_slot(self.config.num_slots);
-            let (chosen_slot, ev) =
-                self.acquire_slot(primary, bucket_idx, w, key, capture_evicted)?;
-            if let Some(ev_blk) = ev {
-                evicted_blocks.push(ev_blk);
-            }
-            (w, chosen_slot)
+            let slot_idx = match preacquired_slot {
+                Some(s) => s,
+                None => {
+                    // Pick target DataSlot: strongly prefer deterministic `primary_slot` for 1-hop direct RDMA!
+                    let primary = key.primary_slot(self.config.num_slots);
+                    let (chosen_slot, ev) =
+                        self.acquire_slot(primary, bucket_idx, w, key, capture_evicted)?;
+                    if let Some(ev_blk) = ev {
+                        evicted_blocks.push(ev_blk);
+                    }
+                    chosen_slot
+                }
+            };
+            (w, slot_idx)
         };
 
         // 2. Write payload into chosen DataSlot using bookend seqlock protocol + fused copy+CRC
         let slot_ptr = self.slot_base_ptr(slot_idx);
-        let header = unsafe { &mut *(slot_ptr as *mut SlotHeader) };
+        let header = unsafe { &*(slot_ptr as *const SlotHeader) };
         let trailer = unsafe {
-            &mut *(slot_ptr.add(self.slot_stride - size_of::<SlotTrailer>()) as *mut SlotTrailer)
+            &*(slot_ptr.add(self.slot_stride - size_of::<SlotTrailer>()) as *const SlotTrailer)
         };
         let dst_payload_ptr = unsafe { slot_ptr.add(size_of::<SlotHeader>()) };
 
@@ -667,24 +719,35 @@ impl SlabArena {
         let salted_crc = SaltedSlotCrc::compute(key, even_ver, computed_crc, payload.len());
         let subchunks = payload.len().div_ceil(self.config.subchunk_size).max(1);
 
-        // Populate header + trailer metadata
-        header.magic = SLOT_MAGIC;
-        header.flags = DIR_FLAG_VALID;
-        header.key_lo = key.lo;
-        header.key_hi = key.hi;
-        header.payload_len = payload.len() as u32;
-        header.payload_crc32c = computed_crc;
-        header.salted_crc32c = salted_crc;
-        header.subchunk_size = self.config.subchunk_size as u32;
-        header.hlc_ts = hlc_ts;
-        header.bridge_digest = salted_crc as u64;
+        // Populate header + trailer metadata (atomics: lock-free readers race
+        // only through atomic loads bracketed by the bookend seqlock).
+        header.magic.store(SLOT_MAGIC, Ordering::Relaxed);
+        header.flags.store(DIR_FLAG_VALID, Ordering::Relaxed);
+        header.key_lo.store(key.lo, Ordering::Relaxed);
+        header.key_hi.store(key.hi, Ordering::Relaxed);
+        header
+            .payload_len
+            .store(payload.len() as u32, Ordering::Relaxed);
+        header.payload_crc32c.store(computed_crc, Ordering::Relaxed);
+        header.salted_crc32c.store(salted_crc, Ordering::Relaxed);
+        header
+            .subchunk_size
+            .store(self.config.subchunk_size as u32, Ordering::Relaxed);
+        header.hlc_ts.store(hlc_ts, Ordering::Relaxed);
+        header
+            .bridge_digest
+            .store(salted_crc as u64, Ordering::Relaxed);
 
-        trailer.key_lo = key.lo;
-        trailer.key_hi = key.hi;
-        trailer.payload_crc32c = computed_crc;
-        trailer.salted_crc32c = salted_crc;
-        trailer.subchunk_count = subchunks as u32;
-        trailer.bridge_digest = salted_crc;
+        trailer.key_lo.store(key.lo, Ordering::Relaxed);
+        trailer.key_hi.store(key.hi, Ordering::Relaxed);
+        trailer
+            .payload_crc32c
+            .store(computed_crc, Ordering::Relaxed);
+        trailer.salted_crc32c.store(salted_crc, Ordering::Relaxed);
+        trailer
+            .subchunk_count
+            .store(subchunks as u32, Ordering::Relaxed);
+        trailer.bridge_digest.store(salted_crc, Ordering::Relaxed);
 
         // Publish slot atomically
         fence(Ordering::SeqCst);
@@ -692,7 +755,7 @@ impl SlabArena {
         header.ver_begin.store(even_ver, Ordering::Release);
 
         // 3. Publish DirEntry atomically with its own bookend seqlock
-        let entry = &mut bucket.ways[way_idx];
+        let entry = &bucket.ways[way_idx];
         let d_prev = entry.ver_begin.load(Ordering::Relaxed);
         let d_odd = (d_prev & !1u64).wrapping_add(1);
         let d_even = d_odd.wrapping_add(1);
@@ -701,15 +764,19 @@ impl SlabArena {
         entry.ver_end.store(d_odd, Ordering::SeqCst);
         fence(Ordering::SeqCst);
 
-        entry.key_lo = key.lo;
-        entry.key_hi = key.hi;
-        entry.slot_idx = slot_idx as u32;
-        entry.payload_len = payload.len() as u32;
-        entry.payload_crc32c = computed_crc;
-        entry.hlc_epoch = (hlc_ts & 0xFFFF_FFFF) as u32;
-        entry.slot_gen = even_ver;
+        entry.key_lo.store(key.lo, Ordering::Relaxed);
+        entry.key_hi.store(key.hi, Ordering::Relaxed);
+        entry.slot_idx.store(slot_idx as u32, Ordering::Relaxed);
+        entry
+            .payload_len
+            .store(payload.len() as u32, Ordering::Relaxed);
+        entry.payload_crc32c.store(computed_crc, Ordering::Relaxed);
+        entry
+            .hlc_epoch
+            .store((hlc_ts & 0xFFFF_FFFF) as u32, Ordering::Relaxed);
+        entry.slot_gen.store(even_ver, Ordering::Relaxed);
         entry.access_bit.store(1, Ordering::Relaxed);
-        entry.flags = DIR_FLAG_VALID;
+        entry.flags.store(DIR_FLAG_VALID, Ordering::Relaxed);
 
         fence(Ordering::SeqCst);
         entry.ver_end.store(d_even, Ordering::Release);
@@ -793,17 +860,22 @@ impl SlabArena {
             {
                 continue; // Recycled while we acquired the stripe.
             }
-            let ob = unsafe { &mut *self.bucket_ptr(old_bucket) };
-            let entry = &mut ob.ways[old_way];
-            let entry_matches = (entry.flags & DIR_FLAG_VALID) != 0
-                && entry.key_lo == old_key.lo
-                && entry.key_hi == old_key.hi
-                && entry.slot_idx as usize == idx;
+            let ob = unsafe { &*self.bucket_ptr(old_bucket) };
+            let entry = &ob.ways[old_way];
+            let entry_matches = (entry.flags.load(Ordering::Relaxed) & DIR_FLAG_VALID) != 0
+                && entry.key_lo.load(Ordering::Relaxed) == old_key.lo
+                && entry.key_hi.load(Ordering::Relaxed) == old_key.hi
+                && entry.slot_idx.load(Ordering::Relaxed) as usize == idx;
             if !entry_matches {
                 continue;
             }
             let evicted = if capture_evicted {
-                self.snapshot_slot_locked(idx, old_key)
+                Some(self.snapshot_slot_locked(idx, old_key).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "failed to snapshot slab eviction victim",
+                    )
+                })?)
             } else {
                 None
             };
@@ -892,12 +964,12 @@ impl SlabArena {
                 "slab slot recycled during fallback eviction",
             ));
         }
-        let ob = unsafe { &mut *self.bucket_ptr(old_bucket) };
-        let entry = &mut ob.ways[old_way];
-        let entry_matches = (entry.flags & DIR_FLAG_VALID) != 0
-            && entry.key_lo == old_key.lo
-            && entry.key_hi == old_key.hi
-            && entry.slot_idx as usize == primary;
+        let ob = unsafe { &*self.bucket_ptr(old_bucket) };
+        let entry = &ob.ways[old_way];
+        let entry_matches = (entry.flags.load(Ordering::Relaxed) & DIR_FLAG_VALID) != 0
+            && entry.key_lo.load(Ordering::Relaxed) == old_key.lo
+            && entry.key_hi.load(Ordering::Relaxed) == old_key.hi
+            && entry.slot_idx.load(Ordering::Relaxed) as usize == primary;
         if !entry_matches {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -905,7 +977,12 @@ impl SlabArena {
             ));
         }
         let evicted = if capture_evicted {
-            self.snapshot_slot_locked(primary, old_key)
+            Some(self.snapshot_slot_locked(primary, old_key).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "failed to snapshot slab fallback eviction victim",
+                )
+            })?)
         } else {
             None
         };
@@ -950,23 +1027,23 @@ impl SlabArena {
                 Self::backoff_spin(attempt);
                 continue;
             }
-            let magic = unsafe { ptr::read_volatile(&header.magic) };
-            let klo = unsafe { ptr::read_volatile(&header.key_lo) };
-            let khi = unsafe { ptr::read_volatile(&header.key_hi) };
+            let magic = header.magic.load(Ordering::Relaxed);
+            let klo = header.key_lo.load(Ordering::Relaxed);
+            let khi = header.key_hi.load(Ordering::Relaxed);
             if magic != SLOT_MAGIC || klo != expected_key.lo || khi != expected_key.hi {
                 return None;
             }
-            let plen = unsafe { ptr::read_volatile(&header.payload_len) } as usize;
+            let plen = header.payload_len.load(Ordering::Relaxed) as usize;
             if plen > self.config.max_payload_len {
                 return None;
             }
-            let exp_crc = unsafe { ptr::read_volatile(&header.payload_crc32c) };
-            let exp_salted = unsafe { ptr::read_volatile(&header.salted_crc32c) };
-            let hlc_ts = unsafe { ptr::read_volatile(&header.hlc_ts) };
+            let exp_crc = header.payload_crc32c.load(Ordering::Relaxed);
+            let exp_salted = header.salted_crc32c.load(Ordering::Relaxed);
+            let hlc_ts = header.hlc_ts.load(Ordering::Relaxed);
             fence(Ordering::Acquire);
             let ver_e = trailer.ver_end.load(Ordering::Acquire);
-            let tklo = unsafe { ptr::read_volatile(&trailer.key_lo) };
-            let tkhi = unsafe { ptr::read_volatile(&trailer.key_hi) };
+            let tklo = trailer.key_lo.load(Ordering::Relaxed);
+            let tkhi = trailer.key_hi.load(Ordering::Relaxed);
             if ver_e != ver_b
                 || (ver_e & 1) != 0
                 || tklo != expected_key.lo
@@ -1017,9 +1094,9 @@ impl SlabArena {
             return;
         }
         let slot_ptr = self.slot_base_ptr(slot_idx);
-        let header = unsafe { &mut *(slot_ptr as *mut SlotHeader) };
+        let header = unsafe { &*(slot_ptr as *const SlotHeader) };
         let trailer = unsafe {
-            &mut *(slot_ptr.add(self.slot_stride - size_of::<SlotTrailer>()) as *mut SlotTrailer)
+            &*(slot_ptr.add(self.slot_stride - size_of::<SlotTrailer>()) as *const SlotTrailer)
         };
         let prev = header.ver_begin.load(Ordering::Relaxed);
         let odd = (prev & !1u64).wrapping_add(1);
@@ -1027,9 +1104,9 @@ impl SlabArena {
         header.ver_begin.store(odd, Ordering::SeqCst);
         trailer.ver_end.store(odd, Ordering::SeqCst);
         fence(Ordering::SeqCst);
-        header.magic = 0;
-        header.key_lo = 0;
-        header.key_hi = 0;
+        header.magic.store(0, Ordering::Relaxed);
+        header.key_lo.store(0, Ordering::Relaxed);
+        header.key_hi.store(0, Ordering::Relaxed);
         fence(Ordering::SeqCst);
         trailer.ver_end.store(even, Ordering::Release);
         header.ver_begin.store(even, Ordering::Release);
@@ -1044,16 +1121,16 @@ impl SlabArena {
         }
     }
 
-    fn invalidate_dir_entry(entry: &mut DirEntry) {
+    fn invalidate_dir_entry(entry: &DirEntry) {
         let prev = entry.ver_begin.load(Ordering::Relaxed);
         let odd = (prev & !1u64).wrapping_add(1);
         let even = odd.wrapping_add(1);
         entry.ver_begin.store(odd, Ordering::SeqCst);
         entry.ver_end.store(odd, Ordering::SeqCst);
         fence(Ordering::SeqCst);
-        entry.flags = 0;
-        entry.key_lo = 0;
-        entry.key_hi = 0;
+        entry.flags.store(0, Ordering::Relaxed);
+        entry.key_lo.store(0, Ordering::Relaxed);
+        entry.key_hi.store(0, Ordering::Relaxed);
         fence(Ordering::SeqCst);
         entry.ver_end.store(even, Ordering::Release);
         entry.ver_begin.store(even, Ordering::Release);
@@ -1087,40 +1164,26 @@ impl SlabArena {
     pub fn delete(&self, key: BlockKey, hlc_ts: u64) -> bool {
         let bucket_idx = key.bucket_index(self.num_buckets);
         let _bguard = self.bucket_locks[bucket_idx & (LOCK_STRIPES - 1)].lock();
-        let bucket = unsafe { &mut *self.bucket_ptr(bucket_idx) };
+        let bucket = unsafe { &*self.bucket_ptr(bucket_idx) };
         for w in 0..ASSOC_WAYS {
-            let e = &mut bucket.ways[w];
-            if (e.flags & DIR_FLAG_VALID) != 0 && e.key_lo == key.lo && e.key_hi == key.hi {
-                let slot_idx = e.slot_idx as usize;
+            let e = &bucket.ways[w];
+            if (e.flags.load(Ordering::Acquire) & DIR_FLAG_VALID) != 0
+                && e.key_lo.load(Ordering::Relaxed) == key.lo
+                && e.key_hi.load(Ordering::Relaxed) == key.hi
+            {
+                let slot_idx = e.slot_idx.load(Ordering::Relaxed) as usize;
                 if slot_idx < self.config.num_slots {
                     let slot_ptr = self.slot_base_ptr(slot_idx);
                     let header = unsafe { &*(slot_ptr as *const SlotHeader) };
-                    let header_magic = unsafe { ptr::read_volatile(&header.magic) };
-                    let header_hlc = unsafe { ptr::read_volatile(&header.hlc_ts) };
+                    let header_magic = header.magic.load(Ordering::Acquire);
+                    let header_hlc = header.hlc_ts.load(Ordering::Relaxed);
                     if header_magic == SLOT_MAGIC && hlc_ts < header_hlc {
                         return false;
                     }
                 }
                 Self::invalidate_dir_entry(e);
                 if slot_idx < self.config.num_slots {
-                    let slot_ptr = self.slot_base_ptr(slot_idx);
-                    let header = unsafe { &mut *(slot_ptr as *mut SlotHeader) };
-                    let trailer = unsafe {
-                        &mut *(slot_ptr.add(self.slot_stride - size_of::<SlotTrailer>())
-                            as *mut SlotTrailer)
-                    };
-                    let prev = header.ver_begin.load(Ordering::Relaxed);
-                    let odd = (prev & !1u64).wrapping_add(1);
-                    let even = odd.wrapping_add(1);
-                    header.ver_begin.store(odd, Ordering::SeqCst);
-                    trailer.ver_end.store(odd, Ordering::SeqCst);
-                    fence(Ordering::SeqCst);
-                    header.magic = 0;
-                    header.key_lo = 0;
-                    header.key_hi = 0;
-                    fence(Ordering::SeqCst);
-                    trailer.ver_end.store(even, Ordering::Release);
-                    header.ver_begin.store(even, Ordering::Release);
+                    self.clear_slot_locked(slot_idx);
                     let mut own = self.slot_owners[slot_idx].lock();
                     if own.occupied && own.key == key {
                         own.occupied = false;
@@ -1362,12 +1425,12 @@ impl RemoteSlabReaderView {
                     SlabArena::backoff_spin(attempt);
                     continue;
                 }
-                let flags = unsafe { ptr::read_volatile(&e.flags) };
-                let klo = unsafe { ptr::read_volatile(&e.key_lo) };
-                let khi = unsafe { ptr::read_volatile(&e.key_hi) };
-                let sidx = unsafe { ptr::read_volatile(&e.slot_idx) };
-                let sgen = unsafe { ptr::read_volatile(&e.slot_gen) };
-                let plen = unsafe { ptr::read_volatile(&e.payload_len) };
+                let flags = e.flags.load(Ordering::Relaxed);
+                let klo = e.key_lo.load(Ordering::Relaxed);
+                let khi = e.key_hi.load(Ordering::Relaxed);
+                let sidx = e.slot_idx.load(Ordering::Relaxed);
+                let sgen = e.slot_gen.load(Ordering::Relaxed);
+                let plen = e.payload_len.load(Ordering::Relaxed);
                 fence(Ordering::Acquire);
                 let ve = e.ver_end.load(Ordering::Acquire);
                 if vb != ve {
@@ -1411,28 +1474,28 @@ impl RemoteSlabReaderView {
                 SlabArena::backoff_spin(attempt);
                 continue;
             }
-            let magic = unsafe { ptr::read_volatile(&header.magic) };
+            let magic = header.magic.load(Ordering::Relaxed);
             if magic != SLOT_MAGIC {
                 return SlabReadOutcome::Miss;
             }
-            let klo = unsafe { ptr::read_volatile(&header.key_lo) };
-            let khi = unsafe { ptr::read_volatile(&header.key_hi) };
+            let klo = header.key_lo.load(Ordering::Relaxed);
+            let khi = header.key_hi.load(Ordering::Relaxed);
             if klo != key.lo || khi != key.hi {
                 return SlabReadOutcome::Miss;
             }
-            let plen = unsafe { ptr::read_volatile(&header.payload_len) } as usize;
+            let plen = header.payload_len.load(Ordering::Relaxed) as usize;
             if plen > self.max_payload_len {
                 SlabArena::backoff_spin(attempt);
                 continue;
             }
-            let exp_crc = unsafe { ptr::read_volatile(&header.payload_crc32c) };
-            let exp_salted = unsafe { ptr::read_volatile(&header.salted_crc32c) };
-            let hlc_ts = unsafe { ptr::read_volatile(&header.hlc_ts) };
+            let exp_crc = header.payload_crc32c.load(Ordering::Relaxed);
+            let exp_salted = header.salted_crc32c.load(Ordering::Relaxed);
+            let hlc_ts = header.hlc_ts.load(Ordering::Relaxed);
 
             fence(Ordering::Acquire);
             let ver_e = trailer.ver_end.load(Ordering::Acquire);
-            let tklo = unsafe { ptr::read_volatile(&trailer.key_lo) };
-            let tkhi = unsafe { ptr::read_volatile(&trailer.key_hi) };
+            let tklo = trailer.key_lo.load(Ordering::Relaxed);
+            let tkhi = trailer.key_hi.load(Ordering::Relaxed);
             if ver_b != ver_e || tklo != key.lo || tkhi != key.hi {
                 SlabArena::backoff_spin(attempt);
                 continue;
@@ -2001,7 +2064,7 @@ mod tests {
         let val = payload(3, 1024);
         let pr = arena.put(key, &val, None, 1, false).expect("put");
         let slot_ptr = arena.slot_base_ptr(pr.slot_idx as usize);
-        let header = unsafe { &mut *(slot_ptr as *mut SlotHeader) };
+        let header = unsafe { &*(slot_ptr as *const SlotHeader) };
         let prev = header.ver_begin.load(Ordering::Relaxed);
         header.ver_begin.store(prev | 1, Ordering::SeqCst);
         let mut buf = Vec::new();
@@ -2143,12 +2206,15 @@ mod tests {
         arena.put(key, &v1, None, 1, false).expect("initial put");
 
         let bidx = key.bucket_index(arena.num_buckets());
-        let bucket = unsafe { &mut *arena.bucket_ptr(bidx) };
+        let bucket = unsafe { &*arena.bucket_ptr(bidx) };
         let mut found = false;
         for w in 0..ASSOC_WAYS {
-            let e = &mut bucket.ways[w];
-            if (e.flags & DIR_FLAG_VALID) != 0 && e.key_lo == key.lo && e.key_hi == key.hi {
-                e.slot_idx = u32::MAX;
+            let e = &bucket.ways[w];
+            if (e.flags.load(Ordering::Acquire) & DIR_FLAG_VALID) != 0
+                && e.key_lo.load(Ordering::Acquire) == key.lo
+                && e.key_hi.load(Ordering::Acquire) == key.hi
+            {
+                e.slot_idx.store(u32::MAX, Ordering::Release);
                 found = true;
                 break;
             }
@@ -2160,5 +2226,124 @@ mod tests {
             .put(key, &v2, None, 2, false)
             .expect_err("out-of-bounds directory slot_idx must be rejected safely");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn p1_4_shared_memory_layout_is_preserved() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<DirEntry>(), 64);
+        assert_eq!(offset_of!(DirEntry, ver_begin), 0);
+        assert_eq!(offset_of!(DirEntry, key_lo), 8);
+        assert_eq!(offset_of!(DirEntry, key_hi), 16);
+        assert_eq!(offset_of!(DirEntry, slot_idx), 24);
+        assert_eq!(offset_of!(DirEntry, payload_len), 28);
+        assert_eq!(offset_of!(DirEntry, payload_crc32c), 32);
+        assert_eq!(offset_of!(DirEntry, hlc_epoch), 36);
+        assert_eq!(offset_of!(DirEntry, slot_gen), 40);
+        assert_eq!(offset_of!(DirEntry, access_bit), 48);
+        assert_eq!(offset_of!(DirEntry, flags), 52);
+        assert_eq!(offset_of!(DirEntry, ver_end), 56);
+
+        assert_eq!(size_of::<SlotHeader>(), 64);
+        assert_eq!(offset_of!(SlotHeader, magic), 0);
+        assert_eq!(offset_of!(SlotHeader, flags), 4);
+        assert_eq!(offset_of!(SlotHeader, ver_begin), 8);
+        assert_eq!(offset_of!(SlotHeader, key_lo), 16);
+        assert_eq!(offset_of!(SlotHeader, key_hi), 24);
+        assert_eq!(offset_of!(SlotHeader, payload_len), 32);
+        assert_eq!(offset_of!(SlotHeader, payload_crc32c), 36);
+        assert_eq!(offset_of!(SlotHeader, salted_crc32c), 40);
+        assert_eq!(offset_of!(SlotHeader, subchunk_size), 44);
+        assert_eq!(offset_of!(SlotHeader, hlc_ts), 48);
+        assert_eq!(offset_of!(SlotHeader, bridge_digest), 56);
+
+        assert_eq!(size_of::<SlotTrailer>(), 64);
+        assert_eq!(offset_of!(SlotTrailer, ver_end), 0);
+        assert_eq!(offset_of!(SlotTrailer, key_lo), 8);
+        assert_eq!(offset_of!(SlotTrailer, key_hi), 16);
+        assert_eq!(offset_of!(SlotTrailer, payload_crc32c), 24);
+        assert_eq!(offset_of!(SlotTrailer, salted_crc32c), 28);
+        assert_eq!(offset_of!(SlotTrailer, subchunk_count), 32);
+        assert_eq!(offset_of!(SlotTrailer, bridge_digest), 36);
+        assert_eq!(offset_of!(SlotTrailer, pad), 40);
+        assert_eq!(size_of::<DirBucket>(), 512);
+    }
+
+    #[test]
+    fn p1_1_bucket_eviction_snapshot_failure_does_not_clear_victim() {
+        let num_slots = 16usize;
+        let arena = SlabArena::create(test_config(num_slots)).expect("create arena");
+        let num_buckets = arena.num_buckets();
+        // Fill all 8 ways of bucket 0 with keys whose slots are distinct so
+        // none of them evicts another bucket-0 way while filling.
+        let mut keys: Vec<BlockKey> = Vec::new();
+        let mut used_slots = std::collections::HashSet::new();
+        for i in 0..4096u32 {
+            if keys.len() == ASSOC_WAYS {
+                break;
+            }
+            let k = BlockKey::from_bytes(99, format!("victim-bucket0-{i}").as_bytes());
+            if k.bucket_index(num_buckets) != 0 {
+                continue;
+            }
+            let p = k.primary_slot(num_slots);
+            if used_slots.insert(p) {
+                keys.push(k);
+            }
+        }
+        assert_eq!(keys.len(), ASSOC_WAYS, "need 8 distinct primary slots");
+        for (i, k) in keys.iter().enumerate() {
+            arena
+                .put(*k, &payload(i, 256), None, i as u64 + 1, true)
+                .expect("fill bucket");
+        }
+        // Bucket victim selection picks way 0 when all access bits were set.
+        let victim = keys[0];
+        let (victim_slot, victim_prev_ver) = {
+            let bucket = unsafe { &*arena.bucket_ptr(0) };
+            let e = &bucket.ways[0];
+            assert_eq!(e.key_lo.load(Ordering::Relaxed), victim.lo);
+            assert_eq!(e.key_hi.load(Ordering::Relaxed), victim.hi);
+            let slot = e.slot_idx.load(Ordering::Relaxed) as usize;
+            let header = unsafe { &*(arena.slot_base_ptr(slot) as *const SlotHeader) };
+            (slot, header.ver_begin.load(Ordering::Relaxed))
+        };
+        let evictions_before = arena.stats().total_evictions;
+        let puts_before = arena.stats().total_puts;
+        // Corrupt the victim's seqlock so snapshot_slot_locked returns None.
+        {
+            let header = unsafe { &*(arena.slot_base_ptr(victim_slot) as *const SlotHeader) };
+            header.ver_begin.store(0, Ordering::SeqCst);
+        }
+        let new_key = BlockKey::from_bytes(101, b"bucket-evict-new");
+        // Ensure new key also lands in bucket 0.
+        let new_key = (0..4096u32)
+            .map(|i| BlockKey::from_bytes(101, format!("bucket-evict-new-{i}").as_bytes()))
+            .find(|k| k.bucket_index(num_buckets) == 0)
+            .unwrap_or(new_key);
+        let err = arena
+            .put(new_key, &payload(200, 256), None, 500, true)
+            .expect_err("snapshot failure must surface as InvalidData");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Victim directory entry/owner must remain intact and no eviction
+        // counted; the victim's data slot must not have been cleared.
+        assert_eq!(arena.stats().total_evictions, evictions_before);
+        assert_eq!(arena.stats().total_puts, puts_before);
+        {
+            let bucket = unsafe { &*arena.bucket_ptr(0) };
+            let e = &bucket.ways[0];
+            assert_ne!(e.flags.load(Ordering::Acquire) & DIR_FLAG_VALID, 0);
+            assert_eq!(e.key_lo.load(Ordering::Relaxed), victim.lo);
+            assert_eq!(e.key_hi.load(Ordering::Relaxed), victim.hi);
+            assert_eq!(e.slot_idx.load(Ordering::Relaxed) as usize, victim_slot);
+        }
+        // Restoring the seqlock proves the payload/slot was never cleared.
+        {
+            let header = unsafe { &*(arena.slot_base_ptr(victim_slot) as *const SlotHeader) };
+            header.ver_begin.store(victim_prev_ver, Ordering::SeqCst);
+        }
+        let mut buf = Vec::new();
+        assert!(is_hit(arena.get_into(victim, &mut buf)));
+        assert_eq!(buf, payload(0, 256));
     }
 }

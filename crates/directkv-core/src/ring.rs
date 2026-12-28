@@ -71,16 +71,6 @@ impl ConsistentHashRing {
         }
     }
 
-    pub fn from_members(epoch: u64, members: impl IntoIterator<Item = NodeDescriptor>) -> Self {
-        let mut ring = Self::new(DEFAULT_VNODES_PER_NODE);
-        ring.epoch = epoch;
-        for m in members {
-            ring.nodes.insert(m.node_id, m);
-        }
-        ring.rebuild_vnodes();
-        ring
-    }
-
     pub fn upsert_member(&mut self, desc: NodeDescriptor) -> bool {
         let changed = match self.nodes.get(&desc.node_id) {
             None => true,

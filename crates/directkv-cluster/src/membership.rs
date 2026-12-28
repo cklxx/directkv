@@ -7,11 +7,17 @@ use std::time::{Duration, Instant};
 use directkv_core::{ConsistentHashRing, NodeDescriptor, NodeStatus};
 use parking_lot::RwLock;
 
+/// Hard cap on retained membership descriptors (including self). When full,
+/// the oldest Dead member is evicted; unverified new IDs are rejected if no
+/// dead entry can be reclaimed.
+pub const MAX_MEMBERS: usize = 1024;
+
 struct TableInner {
     self_id: u32,
     ring: ConsistentHashRing,
     last_heard: HashMap<u32, Instant>,
     suspect_since: HashMap<u32, Instant>,
+    dead_since: HashMap<u32, Instant>,
 }
 
 pub struct MembershipTable {
@@ -37,6 +43,7 @@ impl MembershipTable {
                 ring,
                 last_heard,
                 suspect_since: HashMap::new(),
+                dead_since: HashMap::new(),
             }),
             suspect_timeout,
             dead_timeout,
@@ -145,6 +152,7 @@ impl MembershipTable {
         let mut newly_suspected = Vec::new();
         let mut changed = false;
 
+        let dead_retention = self.dead_timeout;
         let ids: Vec<u32> = g.ring.nodes.keys().copied().collect();
         for id in ids {
             if id == self_id {
@@ -166,6 +174,19 @@ impl MembershipTable {
                     if let Some(m) = g.ring.nodes.get_mut(&id) {
                         m.status = NodeStatus::Dead;
                     }
+                    g.dead_since.insert(id, now);
+                    changed = true;
+                }
+            } else if cur_status == NodeStatus::Dead {
+                let dead_at = g
+                    .dead_since
+                    .get(&id)
+                    .copied()
+                    .or_else(|| g.suspect_since.get(&id).copied())
+                    .or_else(|| g.last_heard.get(&id).copied())
+                    .unwrap_or(now);
+                if now.duration_since(dead_at) > dead_retention {
+                    remove_member_locked(&mut g, id);
                     changed = true;
                 }
             }
@@ -181,6 +202,68 @@ impl MembershipTable {
 fn bump_epoch_locked(g: &mut TableInner) {
     g.ring.epoch = g.ring.epoch.wrapping_add(1);
     g.ring.rebuild_vnodes();
+}
+
+fn remove_member_locked(g: &mut TableInner, id: u32) {
+    g.ring.nodes.remove(&id);
+    g.last_heard.remove(&id);
+    g.suspect_since.remove(&id);
+    g.dead_since.remove(&id);
+}
+
+fn try_evict_oldest_dead_locked(g: &mut TableInner) -> bool {
+    let self_id = g.self_id;
+    let victim = g
+        .ring
+        .nodes
+        .iter()
+        .filter(|(&id, n)| id != self_id && n.status == NodeStatus::Dead)
+        .map(|(&id, _)| {
+            let since = g
+                .dead_since
+                .get(&id)
+                .copied()
+                .or_else(|| g.suspect_since.get(&id).copied())
+                .or_else(|| g.last_heard.get(&id).copied())
+                .unwrap_or_else(Instant::now);
+            (since, id)
+        })
+        .min_by_key(|&(since, id)| (since, id))
+        .map(|(_, id)| id);
+    match victim {
+        Some(id) => {
+            remove_member_locked(g, id);
+            true
+        }
+        None => false,
+    }
+}
+
+fn try_evict_oldest_suspect_locked(g: &mut TableInner) -> bool {
+    let self_id = g.self_id;
+    let victim = g
+        .ring
+        .nodes
+        .iter()
+        .filter(|(&id, n)| id != self_id && n.status == NodeStatus::Suspect)
+        .map(|(&id, _)| {
+            let since = g
+                .suspect_since
+                .get(&id)
+                .copied()
+                .or_else(|| g.last_heard.get(&id).copied())
+                .unwrap_or_else(Instant::now);
+            (since, id)
+        })
+        .min_by_key(|&(since, id)| (since, id))
+        .map(|(_, id)| id);
+    match victim {
+        Some(id) => {
+            remove_member_locked(g, id);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Merge one descriptor into the table. Returns `true` when the ring contents
@@ -221,6 +304,17 @@ fn merge_one_locked(
     }
 
     let prev = g.ring.nodes.get(&desc.node_id).cloned();
+    if prev.is_none() && g.ring.nodes.len() >= MAX_MEMBERS {
+        // Bounded table: reclaim the oldest Dead entry first. Verified direct
+        // contacts may also replace an oldest Suspect; otherwise new
+        // descriptors are rejected so the table can never grow unbounded.
+        if !try_evict_oldest_dead_locked(g) && direct_contact {
+            let _ = try_evict_oldest_suspect_locked(g);
+        }
+        if g.ring.nodes.len() >= MAX_MEMBERS {
+            return false;
+        }
+    }
     let accept = match &prev {
         None => true,
         Some(cur) => {
@@ -240,6 +334,7 @@ fn merge_one_locked(
     if direct_contact && desc.status == NodeStatus::Alive {
         g.last_heard.insert(desc.node_id, now);
         g.suspect_since.remove(&desc.node_id);
+        g.dead_since.remove(&desc.node_id);
     }
 
     if !accept {
@@ -258,8 +353,12 @@ fn merge_one_locked(
             g.last_heard.entry(desc.node_id).or_insert(now);
         }
         g.suspect_since.remove(&desc.node_id);
+        g.dead_since.remove(&desc.node_id);
     } else if desc.status == NodeStatus::Suspect {
         g.suspect_since.entry(desc.node_id).or_insert(now);
+        g.dead_since.remove(&desc.node_id);
+    } else {
+        g.dead_since.entry(desc.node_id).or_insert(now);
     }
 
     if prev.as_ref().is_none_or(|cur| cur != &desc) {
@@ -419,5 +518,64 @@ mod tests {
             epoch_before.wrapping_add(1),
             "batching descriptors must bump/rebuild once, not per member"
         );
+    }
+
+    #[test]
+    fn membership_table_is_bounded_and_rejects_unverified_overflow() {
+        let t = table();
+        let descs: Vec<NodeDescriptor> = (2..=(MAX_MEMBERS as u32 + 100))
+            .map(|id| desc(id, 1, NodeStatus::Alive))
+            .collect();
+        t.merge_members(descs, None);
+        assert_eq!(
+            t.ring_snapshot().nodes.len(),
+            MAX_MEMBERS,
+            "unverified descriptors must not grow past MAX_MEMBERS"
+        );
+        let extra_id = MAX_MEMBERS as u32 + 500;
+        t.merge_member(desc(extra_id, 1, NodeStatus::Alive), false);
+        assert!(t.ring_snapshot().get_node(extra_id).is_none());
+        assert_eq!(t.ring_snapshot().nodes.len(), MAX_MEMBERS);
+
+        // Mark one existing member Dead; a new descriptor must evict the
+        // oldest Dead entry and take its slot.
+        let dead_id = 2u32;
+        t.merge_member(desc(dead_id, 2, NodeStatus::Dead), false);
+        assert_eq!(
+            t.ring_snapshot().get_node(dead_id).unwrap().status,
+            NodeStatus::Dead
+        );
+        t.merge_member(desc(extra_id, 1, NodeStatus::Alive), false);
+        let snap = t.ring_snapshot();
+        assert!(
+            snap.get_node(dead_id).is_none(),
+            "oldest Dead must be evicted"
+        );
+        assert!(snap.get_node(extra_id).is_some());
+        assert_eq!(snap.nodes.len(), MAX_MEMBERS);
+    }
+
+    #[test]
+    fn sweep_prunes_long_dead_entries_from_all_maps() {
+        let t = MembershipTable::new(
+            desc(1, 1, NodeStatus::Alive),
+            Duration::from_millis(20),
+            Duration::from_millis(50),
+        );
+        t.merge_member(desc(2, 1, NodeStatus::Alive), false);
+        t.merge_member(desc(2, 2, NodeStatus::Dead), false);
+        {
+            let mut g = t.inner.write();
+            let old = Instant::now() - Duration::from_secs(5);
+            g.dead_since.insert(2, old);
+            g.last_heard.insert(2, old);
+            g.suspect_since.insert(2, old);
+        }
+        t.sweep_timeouts();
+        assert!(t.ring_snapshot().get_node(2).is_none());
+        let g = t.inner.read();
+        assert!(!g.last_heard.contains_key(&2));
+        assert!(!g.suspect_since.contains_key(&2));
+        assert!(!g.dead_since.contains_key(&2));
     }
 }

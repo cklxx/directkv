@@ -246,12 +246,15 @@ int dkv_open_direct_file(const char* path, uint64_t prealloc_bytes, int* out_is_
             return -e;
         }
         uint64_t size = (st.st_size > 0) ? static_cast<uint64_t>(st.st_size) : 0u;
-        if (existed && size < prealloc_bytes) {
-            // An existing slab file smaller than the required geometry was
-            // truncated/corrupted; fail closed instead of silently extending it.
+        if (existed && size > 0 && size < prealloc_bytes) {
+            // An existing non-empty slab file smaller than the required
+            // geometry was truncated/corrupted; fail closed instead of
+            // silently extending it.
             close(fd);
             return -EINVAL;
         }
+        // A leftover 0-byte slab file (e.g. from an interrupted create) is
+        // re-initialized in place by the preallocation below.
         if (size < prealloc_bytes) {
             if (fallocate(fd, 0, 0, static_cast<off_t>(prealloc_bytes)) != 0) {
                 // Fallback to ftruncate if fallocate unsupported
