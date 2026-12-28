@@ -3,11 +3,13 @@
 //! V2 record (52B LE): magic|seq|key_lo|key_hi|slot|len|flags|hlc_ts|crc32c,
 //! CRC32C over the first 48B via the hardware path. Legacy V1 records (44B,
 //! no `hlc_ts`) are still parsed so existing slabs upgrade transparently.
-//! `flags` distinguishes an upsert (0), a durable delete tombstone (1), and a
-//! durable ring-eviction intent (2). A torn tail (partial/bad-CRC record)
-//! stops replay and is truncated to the last good offset. Records are appended
-//! only after `io_uring` completion, so a truncated tail never indexes a torn
-//! payload.
+//! V3 records (52B, magic `DKVO`) reuse the same layout and add the durable GC
+//! HLC floor flag (3) whose `hlc_ts` field carries the monotonic floor.
+//! `flags` distinguishes an upsert (0), a durable delete tombstone (1), a
+//! durable ring-eviction intent (2), and a GC floor watermark (3). A torn tail
+//! (partial/bad-CRC record) stops replay and is truncated to the last good
+//! offset. Records are appended only after `io_uring` completion, so a
+//! truncated tail never indexes a torn payload.
 //!
 //! Periodically the full index is atomically snapshotted (tmp+rename+dir fsync)
 //! and the log truncated; a crash between rename and truncation is handled by
@@ -22,9 +24,11 @@ use directkv_sys::crc32c_hw;
 
 const LOG_MAGIC_V1: u32 = 0x444B_564C; // "DKVL" (legacy, 44B records)
 const LOG_MAGIC_V2: u32 = 0x444B_564E; // "DKVN" (versioned, 52B records)
+const LOG_MAGIC_V3: u32 = 0x444B_564F; // "DKVO" (52B records + GC floor flag)
 const SNAP_MAGIC: u32 = 0x444B_5653; // "DKVS"
 const SNAP_VERSION_V1: u32 = 1;
-const SNAP_VERSION: u32 = 2;
+const SNAP_VERSION_V2: u32 = 2;
+const SNAP_VERSION: u32 = 3;
 const RECORD_V1_LEN: usize = 44;
 const RECORD_LEN: usize = 52;
 pub const INDEX_RECORD_LEN: usize = RECORD_LEN;
@@ -32,7 +36,9 @@ const RECORD_CRC_OFF: usize = 48;
 const FLAG_UPSERT: u32 = 0;
 const FLAG_DELETE: u32 = 1;
 const FLAG_EVICT: u32 = 2;
+const FLAG_GC_FLOOR: u32 = 3;
 const SNAP_HEADER_LEN: usize = 20;
+const SNAP_HEADER_V3_LEN: usize = 28;
 const SNAP_ENTRY_V1_LEN: usize = 24;
 const SNAP_ENTRY_LEN: usize = 36;
 const SNAP_CRC_LEN: usize = 4;
@@ -48,6 +54,8 @@ pub struct IndexRecord {
     pub hlc_ts: u64,
     pub delete: bool,
     pub evict: bool,
+    /// True for a durable GC HLC floor watermark record (`hlc_ts` = floor).
+    pub gc_floor: bool,
 }
 
 impl IndexRecord {
@@ -70,6 +78,7 @@ impl IndexRecord {
             hlc_ts,
             delete: false,
             evict: false,
+            gc_floor: false,
         }
     }
 
@@ -82,6 +91,7 @@ impl IndexRecord {
             hlc_ts,
             delete: true,
             evict: false,
+            gc_floor: false,
         }
     }
 
@@ -94,6 +104,20 @@ impl IndexRecord {
             hlc_ts,
             delete: false,
             evict: true,
+            gc_floor: false,
+        }
+    }
+
+    pub fn gc_floor(seq: u64, floor_hlc: u64) -> Self {
+        Self {
+            seq,
+            key: BlockKey::ZERO,
+            disk_slot: 0,
+            payload_len: 0,
+            hlc_ts: floor_hlc,
+            delete: false,
+            evict: false,
+            gc_floor: true,
         }
     }
 }
@@ -149,6 +173,8 @@ pub struct ReplayedIndex {
     pub ops: Vec<IndexRecord>,
     /// Highest sequence number seen in snapshot + log.
     pub last_seq: u64,
+    /// Durable GC HLC floor recovered from the V3 snapshot and/or WAL records.
+    pub gc_floor_hlc: u64,
 }
 
 #[cfg(test)]
@@ -166,6 +192,7 @@ pub struct IndexLog {
     last_seq: u64,
     since_snapshot: u64,
     snapshot_every: u64,
+    gc_floor_hlc: u64,
     poisoned: bool,
     #[cfg(test)]
     pub(crate) faults: IndexLogFaults,
@@ -194,8 +221,10 @@ fn tmp_path_for(slab: &Path) -> PathBuf {
 }
 
 #[inline]
-fn encode_flags(delete: bool, evict: bool) -> u32 {
-    if delete {
+fn encode_flags(delete: bool, evict: bool, gc_floor: bool) -> u32 {
+    if gc_floor {
+        FLAG_GC_FLOOR
+    } else if delete {
         FLAG_DELETE
     } else if evict {
         FLAG_EVICT
@@ -204,19 +233,20 @@ fn encode_flags(delete: bool, evict: bool) -> u32 {
     }
 }
 
-fn record_flags(rec: &IndexRecord) -> u32 {
-    encode_flags(rec.delete, rec.evict)
-}
-
 pub fn encode_record(rec: &IndexRecord) -> [u8; RECORD_LEN] {
     let mut b = [0u8; RECORD_LEN];
-    b[0..4].copy_from_slice(&LOG_MAGIC_V2.to_le_bytes());
+    let magic = if rec.gc_floor {
+        LOG_MAGIC_V3
+    } else {
+        LOG_MAGIC_V2
+    };
+    b[0..4].copy_from_slice(&magic.to_le_bytes());
     b[4..12].copy_from_slice(&rec.seq.to_le_bytes());
     b[12..20].copy_from_slice(&rec.key.lo.to_le_bytes());
     b[20..28].copy_from_slice(&rec.key.hi.to_le_bytes());
     b[28..32].copy_from_slice(&rec.disk_slot.to_le_bytes());
     b[32..36].copy_from_slice(&rec.payload_len.to_le_bytes());
-    b[36..40].copy_from_slice(&record_flags(rec).to_le_bytes());
+    b[36..40].copy_from_slice(&encode_flags(rec.delete, rec.evict, rec.gc_floor).to_le_bytes());
     b[40..48].copy_from_slice(&rec.hlc_ts.to_le_bytes());
     let crc = crc32c_hw(&b[..RECORD_CRC_OFF]);
     b[RECORD_CRC_OFF..RECORD_LEN].copy_from_slice(&crc.to_le_bytes());
@@ -230,7 +260,7 @@ pub fn parse_record(buf: &[u8]) -> Option<IndexRecord> {
     }
     let magic = u32::from_le_bytes(buf[0..4].try_into().ok()?);
     match magic {
-        LOG_MAGIC_V2 => {
+        LOG_MAGIC_V2 | LOG_MAGIC_V3 => {
             if buf.len() < RECORD_LEN {
                 return None;
             }
@@ -245,10 +275,11 @@ pub fn parse_record(buf: &[u8]) -> Option<IndexRecord> {
             let payload_len = u32::from_le_bytes(buf[32..36].try_into().ok()?);
             let flags = u32::from_le_bytes(buf[36..40].try_into().ok()?);
             let hlc_ts = u64::from_le_bytes(buf[40..48].try_into().ok()?);
-            let (delete, evict) = match flags {
-                FLAG_UPSERT => (false, false),
-                FLAG_DELETE => (true, false),
-                FLAG_EVICT => (false, true),
+            let (delete, evict, gc_floor) = match flags {
+                FLAG_UPSERT => (false, false, false),
+                FLAG_DELETE => (true, false, false),
+                FLAG_EVICT => (false, true, false),
+                FLAG_GC_FLOOR if magic == LOG_MAGIC_V3 => (false, false, true),
                 _ => return None,
             };
             Some(IndexRecord {
@@ -259,6 +290,7 @@ pub fn parse_record(buf: &[u8]) -> Option<IndexRecord> {
                 hlc_ts,
                 delete,
                 evict,
+                gc_floor,
             })
         }
         LOG_MAGIC_V1 => {
@@ -288,13 +320,14 @@ pub fn parse_record(buf: &[u8]) -> Option<IndexRecord> {
                 hlc_ts: 0,
                 delete,
                 evict: false,
+                gc_floor: false,
             })
         }
         _ => None,
     }
 }
 
-fn load_snapshot(path: &Path) -> io::Result<Option<(u64, Vec<SnapshotEntry>)>> {
+fn load_snapshot(path: &Path) -> io::Result<Option<(u64, u64, Vec<SnapshotEntry>)>> {
     match std::fs::metadata(path) {
         Ok(m) if m.is_dir() => return Ok(None),
         Ok(_) => {}
@@ -307,25 +340,40 @@ fn load_snapshot(path: &Path) -> io::Result<Option<(u64, Vec<SnapshotEntry>)>> {
         Err(e) => return Err(e),
     };
     let bad = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_string());
-    if bytes.len() < SNAP_HEADER_LEN + SNAP_CRC_LEN {
+    if bytes.len() < SNAP_HEADER_LEN {
         return Err(bad("index snapshot truncated"));
     }
     let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
     let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    if magic != SNAP_MAGIC || (version != SNAP_VERSION && version != SNAP_VERSION_V1) {
+    if magic != SNAP_MAGIC
+        || (version != SNAP_VERSION && version != SNAP_VERSION_V2 && version != SNAP_VERSION_V1)
+    {
         return Err(bad("index snapshot has bad magic/version"));
     }
-    let entry_len = if version == SNAP_VERSION {
-        SNAP_ENTRY_LEN
+    let header_len = if version == SNAP_VERSION {
+        SNAP_HEADER_V3_LEN
     } else {
+        SNAP_HEADER_LEN
+    };
+    if bytes.len() < header_len + SNAP_CRC_LEN {
+        return Err(bad("index snapshot truncated"));
+    }
+    let entry_len = if version == SNAP_VERSION_V1 {
         SNAP_ENTRY_V1_LEN
+    } else {
+        SNAP_ENTRY_LEN
     };
     let last_seq = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
     let count = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+    let gc_floor_hlc = if version == SNAP_VERSION {
+        u64::from_le_bytes(bytes[20..28].try_into().unwrap())
+    } else {
+        0
+    };
     let entries_bytes = count
         .checked_mul(entry_len)
         .ok_or_else(|| bad("index snapshot entry count overflow"))?;
-    let body_len = SNAP_HEADER_LEN
+    let body_len = header_len
         .checked_add(entries_bytes)
         .ok_or_else(|| bad("index snapshot body overflow"))?;
     let expected_len = body_len
@@ -339,13 +387,15 @@ fn load_snapshot(path: &Path) -> io::Result<Option<(u64, Vec<SnapshotEntry>)>> {
         return Err(bad("index snapshot CRC mismatch"));
     }
     let mut entries = Vec::with_capacity(count);
-    let mut off = SNAP_HEADER_LEN;
+    let mut off = header_len;
     for _ in 0..count {
         let lo = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
         let hi = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
         let disk_slot = u32::from_le_bytes(bytes[off + 16..off + 20].try_into().unwrap());
         let payload_len = u32::from_le_bytes(bytes[off + 20..off + 24].try_into().unwrap());
-        let (hlc_ts, delete, evict) = if version == SNAP_VERSION {
+        let (hlc_ts, delete, evict) = if version == SNAP_VERSION_V1 {
+            (0, false, false)
+        } else {
             let hlc_ts = u64::from_le_bytes(bytes[off + 24..off + 32].try_into().unwrap());
             let flags = u32::from_le_bytes(bytes[off + 32..off + 36].try_into().unwrap());
             let (delete, evict) = match flags {
@@ -355,8 +405,6 @@ fn load_snapshot(path: &Path) -> io::Result<Option<(u64, Vec<SnapshotEntry>)>> {
                 _ => return Err(bad("index snapshot entry has unknown flags")),
             };
             (hlc_ts, delete, evict)
-        } else {
-            (0, false, false)
         };
         entries.push(SnapshotEntry {
             key: BlockKey::new(lo, hi),
@@ -368,7 +416,7 @@ fn load_snapshot(path: &Path) -> io::Result<Option<(u64, Vec<SnapshotEntry>)>> {
         });
         off += entry_len;
     }
-    Ok(Some((last_seq, entries)))
+    Ok(Some((last_seq, gc_floor_hlc, entries)))
 }
 
 fn snapshot_threshold(snapshot_every: u64) -> u64 {
@@ -387,9 +435,9 @@ impl IndexLog {
         let snap_path = snapshot_path_for(slab);
         let tmp_path = tmp_path_for(slab);
 
-        let (snap_seq, snapshot) = match load_snapshot(&snap_path)? {
-            Some((seq, entries)) => (seq, entries),
-            None => (0, Vec::new()),
+        let (snap_seq, snap_floor, snapshot) = match load_snapshot(&snap_path)? {
+            Some((seq, floor, entries)) => (seq, floor, entries),
+            None => (0, 0, Vec::new()),
         };
 
         let mut file = OpenOptions::new()
@@ -404,6 +452,7 @@ impl IndexLog {
         let mut ops = Vec::new();
         let mut last_seq = snap_seq;
         let mut applied = 0u64;
+        let mut gc_floor_hlc = snap_floor;
         let mut good_len = 0usize;
         let mut off = 0usize;
         while off < raw.len() {
@@ -412,7 +461,7 @@ impl IndexLog {
             }
             let magic = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
             let rec_len = match magic {
-                LOG_MAGIC_V2 => RECORD_LEN,
+                LOG_MAGIC_V2 | LOG_MAGIC_V3 => RECORD_LEN,
                 LOG_MAGIC_V1 => RECORD_V1_LEN,
                 _ => {
                     // Unknown magic: only acceptable as a torn trailing record.
@@ -430,8 +479,12 @@ impl IndexLog {
             }
             match parse_record(&raw[off..off + rec_len]) {
                 Some(rec) => {
-                    if rec.seq > snap_seq {
+                    if rec.gc_floor {
+                        gc_floor_hlc = gc_floor_hlc.max(rec.hlc_ts);
+                    } else if rec.seq > snap_seq {
                         ops.push(rec);
+                    }
+                    if rec.seq > snap_seq {
                         applied += 1;
                     }
                     if rec.seq > last_seq {
@@ -467,6 +520,7 @@ impl IndexLog {
             last_seq,
             since_snapshot: applied,
             snapshot_every: snapshot_threshold(snapshot_every),
+            gc_floor_hlc,
             poisoned: false,
             #[cfg(test)]
             faults: IndexLogFaults::default(),
@@ -477,6 +531,7 @@ impl IndexLog {
                 snapshot,
                 ops,
                 last_seq,
+                gc_floor_hlc,
             },
         ))
     }
@@ -491,6 +546,23 @@ impl IndexLog {
 
     pub fn should_compact(&self) -> bool {
         self.since_snapshot >= self.snapshot_every
+    }
+
+    pub fn gc_floor_hlc(&self) -> u64 {
+        self.gc_floor_hlc
+    }
+
+    /// Durably persist a monotonic GC HLC floor watermark before any pruned
+    /// tombstone/watermark state is dropped from snapshots. A failure poisons
+    /// the log via `append_batch`, leaving older on-disk state intact.
+    pub fn persist_gc_floor(&mut self, floor: u64) -> io::Result<()> {
+        if floor <= self.gc_floor_hlc {
+            return Ok(());
+        }
+        let mut rec = IndexRecord::gc_floor(0, floor);
+        self.append_batch(std::slice::from_mut(&mut rec))?;
+        self.gc_floor_hlc = floor;
+        Ok(())
     }
 
     fn write_and_sync_append(&mut self, buf: &[u8]) -> io::Result<()> {
@@ -553,13 +625,14 @@ impl IndexLog {
         if self.poisoned {
             return Err(io::Error::other(POISONED_ERR_MSG));
         }
-        let mut body = Vec::with_capacity(SNAP_HEADER_LEN + entries.len() * SNAP_ENTRY_LEN + 4);
+        let mut body = Vec::with_capacity(SNAP_HEADER_V3_LEN + entries.len() * SNAP_ENTRY_LEN + 4);
         body.extend_from_slice(&SNAP_MAGIC.to_le_bytes());
         body.extend_from_slice(&SNAP_VERSION.to_le_bytes());
         body.extend_from_slice(&self.last_seq.to_le_bytes());
         body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        body.extend_from_slice(&self.gc_floor_hlc.to_le_bytes());
         for e in entries {
-            let flags = encode_flags(e.delete, e.evict);
+            let flags = encode_flags(e.delete, e.evict, false);
             body.extend_from_slice(&e.key.lo.to_le_bytes());
             body.extend_from_slice(&e.key.hi.to_le_bytes());
             body.extend_from_slice(&e.disk_slot.to_le_bytes());
@@ -849,6 +922,55 @@ mod tests {
             std::fs::metadata(&log_path).unwrap().len(),
             clean_len as u64
         );
+    }
+
+    #[test]
+    fn v2_snapshot_backward_compat_and_v3_floor_persistence() {
+        let (slab, _guard) = temp_slab("v2-compat");
+        let key = BlockKey::new(7, 8);
+        // Hand-build a legacy V2 snapshot (20B header, 36B entries, no floor).
+        let mut snap = Vec::new();
+        snap.extend_from_slice(&SNAP_MAGIC.to_le_bytes());
+        snap.extend_from_slice(&SNAP_VERSION_V2.to_le_bytes());
+        snap.extend_from_slice(&1u64.to_le_bytes()); // last_seq
+        snap.extend_from_slice(&1u32.to_le_bytes()); // count
+        snap.extend_from_slice(&key.lo.to_le_bytes());
+        snap.extend_from_slice(&key.hi.to_le_bytes());
+        snap.extend_from_slice(&0u32.to_le_bytes()); // slot
+        snap.extend_from_slice(&64u32.to_le_bytes()); // len
+        snap.extend_from_slice(&111u64.to_le_bytes()); // hlc
+        snap.extend_from_slice(&FLAG_UPSERT.to_le_bytes());
+        let crc = crc32c_hw(&snap);
+        snap.extend_from_slice(&crc.to_le_bytes());
+        std::fs::write(snapshot_path_for(&slab), &snap).unwrap();
+
+        let (mut log, replayed) = IndexLog::recover(&slab, 100).unwrap();
+        assert_eq!(replayed.snapshot.len(), 1);
+        assert_eq!(replayed.gc_floor_hlc, 0, "V2 snapshot has no floor");
+        assert_eq!(replayed.snapshot[0].hlc_ts, 111);
+
+        // Persist a floor via a V3 WAL record, then compact into a V3 snapshot.
+        log.persist_gc_floor(4242).unwrap();
+        assert_eq!(log.gc_floor_hlc(), 4242);
+        log.compact(&replayed.snapshot).unwrap();
+        drop(log);
+
+        let (_reopened, replayed) = IndexLog::recover(&slab, 100).unwrap();
+        assert_eq!(replayed.gc_floor_hlc, 4242);
+        assert_eq!(replayed.snapshot.len(), 1);
+        assert!(replayed.ops.is_empty());
+
+        // Floor record round-trips through the record codec as V3 magic.
+        let mut rec = IndexRecord::gc_floor(9, 4242);
+        rec.seq = 9;
+        let bytes = encode_record(&rec);
+        assert_eq!(
+            u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            LOG_MAGIC_V3
+        );
+        let parsed = parse_record(&bytes).expect("floor record parses");
+        assert!(parsed.gc_floor);
+        assert_eq!(parsed.hlc_ts, 4242);
     }
 
     #[test]

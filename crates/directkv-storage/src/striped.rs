@@ -212,6 +212,21 @@ impl NvmeBackend for NvmeStripedTier {
         out
     }
 
+    fn gc_floor_hlc(&self) -> u64 {
+        self.tiers
+            .iter()
+            .map(|t| t.gc_floor_hlc())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn advance_gc_floor_hlc(&self, floor: u64) -> io::Result<()> {
+        for tier in &self.tiers {
+            tier.advance_gc_floor_hlc(floor)?;
+        }
+        Ok(())
+    }
+
     fn stats(&self) -> NvmeStats {
         let mut agg = NvmeStats::default();
         for tier in &self.tiers {

@@ -58,6 +58,14 @@ pub trait NvmeBackend: Send + Sync {
     fn recovered_key_states(&self) -> Vec<(BlockKey, u64, Option<u64>)> {
         Vec::new()
     }
+    /// Durable GC HLC floor: stale mutations with `hlc_ts <= floor` are rejected.
+    fn gc_floor_hlc(&self) -> u64 {
+        0
+    }
+    /// Durably advance the GC HLC floor watermark.
+    fn advance_gc_floor_hlc(&self, _floor: u64) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl NvmeBackend for NvmeTier {
@@ -78,6 +86,12 @@ impl NvmeBackend for NvmeTier {
     }
     fn recovered_key_states(&self) -> Vec<(BlockKey, u64, Option<u64>)> {
         NvmeTier::recovered_key_states(self)
+    }
+    fn gc_floor_hlc(&self) -> u64 {
+        NvmeTier::gc_floor_hlc(self)
+    }
+    fn advance_gc_floor_hlc(&self, floor: u64) -> io::Result<()> {
+        NvmeTier::advance_gc_floor_hlc(self, floor)
     }
 }
 
@@ -158,6 +172,9 @@ pub struct NvmeTier {
     total_bytes_read: AtomicU64,
     compact_errors: AtomicU64,
     slot_evictions: AtomicU64,
+    /// Durable GC HLC floor: any put/write_batch/delete with `hlc_ts <= floor`
+    /// is rejected so pruned tombstones/watermarks can never be resurrected.
+    gc_floor_hlc: AtomicU64,
     /// Set after a fatal io_uring submit failure; mutations fail closed.
     io_dead: AtomicBool,
 }
@@ -412,13 +429,16 @@ fn read_disk_slot_hlc(
     Some(hdr.hlc_ts)
 }
 
+/// Prune LWW states absent from the live index once over `cap`. Returns
+/// `(removed_count, max_pruned_hlc)` so callers can advance the durable GC floor
+/// to the highest pruned tombstone/eviction watermark.
 fn gc_lww_with_cap(
     index: &HashMap<BlockKey, NvmeIndexEntry>,
     lww: &mut HashMap<BlockKey, LwwState>,
     cap: usize,
-) -> usize {
+) -> (usize, u64) {
     if lww.len() <= cap {
-        return 0;
+        return (0, 0);
     }
     let mut excess = lww.len() - cap;
     let mut candidates: Vec<(u64, u64, u64, BlockKey)> = lww
@@ -428,16 +448,20 @@ fn gc_lww_with_cap(
         .collect();
     candidates.sort_unstable_by_key(|&(hlc, lo, hi, _)| (hlc, lo, hi));
     let mut removed = 0usize;
+    let mut max_pruned_hlc = 0u64;
     for (_, _, _, k) in candidates {
         if excess == 0 {
             break;
         }
-        if lww.remove(&k).is_some() {
+        if let Some(st) = lww.remove(&k) {
             removed += 1;
             excess -= 1;
+            max_pruned_hlc = max_pruned_hlc
+                .max(st.last_hlc)
+                .max(st.tombstone_ts.unwrap_or(0));
         }
     }
-    removed
+    (removed, max_pruned_hlc)
 }
 
 impl NvmeTier {
@@ -451,6 +475,23 @@ impl NvmeTier {
             .to_str()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-utf8 path"))?
             .to_string();
+        // A zero-byte slab with live index sidecars is a truncated slab, not a
+        // fresh tier: fail closed instead of silently reinitializing over the
+        // surviving WAL/snapshot state.
+        if let Ok(meta) = std::fs::metadata(&config.path) {
+            if meta.is_file() && meta.len() == 0 {
+                let sidecar_nonempty =
+                    |p: PathBuf| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0);
+                if sidecar_nonempty(index_log::log_path_for(&config.path))
+                    || sidecar_nonempty(index_log::snapshot_path_for(&config.path))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "existing zero-byte slab has non-empty index sidecars (truncated slab)",
+                    ));
+                }
+            }
+        }
         let (fd, is_direct) = IoUringEngine::open_direct_file(&path_str, geom.prealloc_bytes)?;
         match Self::open_with_fd(config, fd, is_direct, geom) {
             Ok(tier) => Ok(tier),
@@ -471,7 +512,7 @@ impl NvmeTier {
     ) -> io::Result<Self> {
         let slot_bytes = geom.slot_bytes;
         // Replay the crash-safe index log + snapshot before serving reads.
-        let (index_log, replayed) = IndexLog::recover(&config.path, config.snapshot_every)?;
+        let (mut index_log, replayed) = IndexLog::recover(&config.path, config.snapshot_every)?;
         let mut index = HashMap::with_capacity(replayed.snapshot.len() + replayed.ops.len());
         let mut slot_keys = vec![None; config.num_slots];
         let mut lww: HashMap<BlockKey, LwwState> = HashMap::new();
@@ -573,7 +614,11 @@ impl NvmeTier {
             }
         }
         drop(hdr_scratch);
-        gc_lww_with_cap(&index, &mut lww, MAX_LWW_STATES);
+        let (_gc_pruned, gc_pruned_max) = gc_lww_with_cap(&index, &mut lww, MAX_LWW_STATES);
+        let gc_floor = replayed.gc_floor_hlc.max(gc_pruned_max);
+        if gc_floor > index_log.gc_floor_hlc() {
+            index_log.persist_gc_floor(gc_floor)?;
+        }
 
         let mut free_slots: Vec<usize> = (0..config.num_slots)
             .filter(|&slot| slot_keys[slot].is_none())
@@ -616,6 +661,7 @@ impl NvmeTier {
             total_bytes_read: AtomicU64::new(0),
             compact_errors: AtomicU64::new(0),
             slot_evictions: AtomicU64::new(0),
+            gc_floor_hlc: AtomicU64::new(gc_floor),
             io_dead: AtomicBool::new(false),
         })
     }
@@ -646,6 +692,58 @@ impl NvmeTier {
 
     fn io_dead_error() -> io::Error {
         io::Error::other("nvme io tier poisoned after prior io_uring failure")
+    }
+
+    pub fn gc_floor_hlc(&self) -> u64 {
+        self.gc_floor_hlc.load(Ordering::Acquire)
+    }
+
+    /// Advance the in-memory floor and durably persist it through `log` before
+    /// any pruned state is compacted away. A persistence failure poisons the
+    /// log; the older on-disk tombstone/watermark remains intact on restart.
+    fn advance_floor_locked(&self, log: &mut IndexLog, max_hlc: u64) -> io::Result<()> {
+        if max_hlc == 0 {
+            return Ok(());
+        }
+        let prev = self.gc_floor_hlc.fetch_max(max_hlc, Ordering::AcqRel);
+        let new_floor = prev.max(max_hlc);
+        if log.gc_floor_hlc() < new_floor {
+            log.persist_gc_floor(new_floor)?;
+        }
+        Ok(())
+    }
+
+    /// Durably advance the GC HLC floor (used by engine-level key-state GC).
+    pub fn advance_gc_floor_hlc(&self, floor: u64) -> io::Result<()> {
+        if self.io_dead.load(Ordering::Acquire) {
+            return Err(Self::io_dead_error());
+        }
+        let mut log = self.log.lock();
+        if self.io_dead.load(Ordering::Acquire) {
+            return Err(Self::io_dead_error());
+        }
+        if log.is_poisoned() {
+            return Err(io::Error::other(
+                "index log poisoned after prior I/O failure",
+            ));
+        }
+        self.advance_floor_locked(&mut log, floor)
+    }
+
+    fn gc_lww_locked(
+        &self,
+        log: &mut IndexLog,
+        lww: &mut HashMap<BlockKey, LwwState>,
+        cap: usize,
+    ) -> usize {
+        let (removed, max_pruned) = {
+            let idx_map = self.index.read();
+            gc_lww_with_cap(&idx_map, lww, cap)
+        };
+        if removed > 0 && self.advance_floor_locked(log, max_pruned).is_err() {
+            self.compact_errors.fetch_add(1, Ordering::Relaxed);
+        }
+        removed
     }
 
     pub fn stats(&self) -> NvmeStats {
@@ -721,6 +819,9 @@ impl NvmeTier {
             return Err(Self::io_dead_error());
         }
         let mut log = self.log.lock();
+        if self.io_dead.load(Ordering::Acquire) {
+            return Err(Self::io_dead_error());
+        }
         if log.is_poisoned() {
             return Err(io::Error::other(
                 "index log poisoned after prior I/O failure",
@@ -730,6 +831,7 @@ impl NvmeTier {
             return Ok(0);
         }
         let mut lww = self.lww.lock();
+        let floor_hlc = self.gc_floor_hlc.load(Ordering::Acquire);
 
         // Enforce LWW ordering defensively and collapse duplicate keys within
         // the batch to the final accepted item.
@@ -747,7 +849,8 @@ impl NvmeTier {
                 .get(&item.key)
                 .copied()
                 .unwrap_or_else(|| lww.get(&item.key).copied().unwrap_or_default());
-            let stale = state.tombstone_ts.is_some_and(|ts| item.hlc_ts <= ts)
+            let stale = (floor_hlc > 0 && item.hlc_ts <= floor_hlc)
+                || state.tombstone_ts.is_some_and(|ts| item.hlc_ts <= ts)
                 || item.hlc_ts < state.last_hlc;
             if stale {
                 continue;
@@ -774,6 +877,9 @@ impl NvmeTier {
         let mut cursor = 0usize;
         while cursor < accepted.len() {
             let mut guard = self.worker.lock();
+            if self.io_dead.load(Ordering::Acquire) {
+                return Err(Self::io_dead_error());
+            }
             let cap = guard.batch_cap.min(self.config.num_slots);
             let chunk_len = cap.min(accepted.len() - cursor);
             let chunk = &accepted[cursor..cursor + chunk_len];
@@ -1028,13 +1134,9 @@ impl NvmeTier {
             }
             drop(guard);
             cursor += chunk_len;
-
-            {
-                let idx_map = self.index.read();
-                gc_lww_with_cap(&idx_map, &mut lww, MAX_LWW_STATES);
-            }
-            self.compact_if_needed(&mut log, &lww);
         }
+        self.gc_lww_locked(&mut log, &mut lww, MAX_LWW_STATES);
+        self.compact_if_needed(&mut log, &lww);
         Ok(written)
     }
 
@@ -1289,6 +1391,9 @@ impl NvmeTier {
             return Err(Self::io_dead_error());
         }
         let mut log = self.log.lock();
+        if self.io_dead.load(Ordering::Acquire) {
+            return Err(Self::io_dead_error());
+        }
         if log.is_poisoned() {
             return Err(io::Error::other(
                 "index log poisoned after prior I/O failure",
@@ -1296,7 +1401,14 @@ impl NvmeTier {
         }
         // Consistent lock order: log -> worker -> lww -> index -> slot_keys.
         let mut guard = self.worker.lock();
+        if self.io_dead.load(Ordering::Acquire) {
+            return Err(Self::io_dead_error());
+        }
         let mut lww = self.lww.lock();
+        let floor_hlc = self.gc_floor_hlc.load(Ordering::Acquire);
+        if floor_hlc > 0 && hlc_ts <= floor_hlc {
+            return Ok(false);
+        }
         let state = lww.get(&key).copied().unwrap_or_default();
         if hlc_ts < state.last_hlc {
             // Stale delete must not wipe a newer put or newer tombstone.
@@ -1333,10 +1445,7 @@ impl NvmeTier {
         st.last_hlc = st.last_hlc.max(hlc_ts);
         st.tombstone_ts = Some(st.tombstone_ts.map_or(hlc_ts, |t| t.max(hlc_ts)));
         drop(guard);
-        {
-            let idx_map = self.index.read();
-            gc_lww_with_cap(&idx_map, &mut lww, MAX_LWW_STATES);
-        }
+        self.gc_lww_locked(&mut log, &mut lww, MAX_LWW_STATES);
         self.compact_if_needed(&mut log, &lww);
         Ok(had_live)
     }
@@ -1360,6 +1469,7 @@ impl Drop for NvmeTier {
 mod tests {
     use super::*;
     use crate::striped::NvmeStripedTier;
+    use std::time::{Duration, Instant};
 
     static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1418,6 +1528,15 @@ mod tests {
         (0..1024)
             .map(|i| (i as u8).wrapping_mul(7) ^ seed)
             .collect()
+    }
+
+    fn batch_item(key: BlockKey, payload: &[u8], hlc_ts: u64) -> NvmeBatchItem<'_> {
+        NvmeBatchItem {
+            key,
+            payload,
+            payload_crc32c: 0,
+            hlc_ts,
+        }
     }
 
     #[test]
@@ -1869,7 +1988,7 @@ mod tests {
         {
             let mut lww = tier.lww.lock();
             assert_eq!(lww.len(), 11);
-            let removed = gc_lww_with_cap(&tier.index.read(), &mut lww, 3);
+            let (removed, _max_pruned) = gc_lww_with_cap(&tier.index.read(), &mut lww, 3);
             assert!(removed > 0, "over-cap LWW GC must prune absent states");
             assert!(lww.len() <= 3);
             assert!(lww.contains_key(&active), "active index key state kept");
@@ -1962,5 +2081,250 @@ mod tests {
             .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn p1_3_io_dead_rechecked_after_log_and_worker_locks_for_write_batch() {
+        for hold_log in [true, false] {
+            let tag = if hold_log { "wlog" } else { "wworker" };
+            let (dir, _guard) = unique_dir(tag);
+            let path = dir.join("node.slab");
+            let tier = std::sync::Arc::new(NvmeTier::open(small_cfg(path, 2, 0)).unwrap());
+            let k0 = BlockKey::new(1, 1);
+            let p0 = sample_payload(1);
+            tier.write_batch(&[batch_item(k0, &p0, 10)]).unwrap();
+
+            let k1 = BlockKey::new(2, 2);
+            let p1 = sample_payload(2);
+            let runner = tier.clone();
+            if hold_log {
+                let log_guard = tier.log.lock();
+                let handle = std::thread::spawn(move || {
+                    runner.write_batch(&[batch_item(k1, &p1, 20)]).map(|_| ())
+                });
+                std::thread::sleep(Duration::from_millis(50));
+                tier.mark_io_dead();
+                drop(log_guard);
+                let err = handle
+                    .join()
+                    .unwrap()
+                    .expect_err("lock-blocked write_batch must fail closed after mark_io_dead");
+                assert!(
+                    err.to_string().contains("poisoned"),
+                    "unexpected error: {err}"
+                );
+            } else {
+                let worker_guard = tier.worker.lock();
+                let handle = std::thread::spawn(move || {
+                    runner.write_batch(&[batch_item(k1, &p1, 20)]).map(|_| ())
+                });
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    if tier.log.try_lock().is_none() {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "writer never reached log lock");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                tier.mark_io_dead();
+                drop(worker_guard);
+                let err = handle
+                    .join()
+                    .unwrap()
+                    .expect_err("lock-blocked write_batch must fail closed after mark_io_dead");
+                assert!(
+                    err.to_string().contains("poisoned"),
+                    "unexpected error: {err}"
+                );
+            }
+            assert!(tier.contains(k0), "pre-existing key remains");
+            assert!(!tier.contains(k1), "poisoned write must not publish");
+            assert_eq!(tier.stats().slot_evictions, 0);
+        }
+    }
+
+    #[test]
+    fn p1_3_io_dead_rechecked_after_log_and_worker_locks_for_delete() {
+        for hold_log in [true, false] {
+            let tag = if hold_log { "dlog" } else { "dworker" };
+            let (dir, _guard) = unique_dir(tag);
+            let path = dir.join("node.slab");
+            let tier = std::sync::Arc::new(NvmeTier::open(small_cfg(path, 2, 0)).unwrap());
+            let k0 = BlockKey::new(3, 3);
+            let p0 = sample_payload(3);
+            tier.write_batch(&[batch_item(k0, &p0, 10)]).unwrap();
+
+            let runner = tier.clone();
+            if hold_log {
+                let log_guard = tier.log.lock();
+                let handle = std::thread::spawn(move || runner.delete(k0, 20).map(|_| ()));
+                std::thread::sleep(Duration::from_millis(50));
+                tier.mark_io_dead();
+                drop(log_guard);
+                let err = handle
+                    .join()
+                    .unwrap()
+                    .expect_err("lock-blocked delete must fail closed after mark_io_dead");
+                assert!(
+                    err.to_string().contains("poisoned"),
+                    "unexpected error: {err}"
+                );
+            } else {
+                let worker_guard = tier.worker.lock();
+                let handle = std::thread::spawn(move || runner.delete(k0, 20).map(|_| ()));
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    if tier.log.try_lock().is_none() {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "deleter never reached log lock");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                tier.mark_io_dead();
+                drop(worker_guard);
+                let err = handle
+                    .join()
+                    .unwrap()
+                    .expect_err("lock-blocked delete must fail closed after mark_io_dead");
+                assert!(
+                    err.to_string().contains("poisoned"),
+                    "unexpected error: {err}"
+                );
+            }
+            assert!(tier.contains(k0), "poisoned delete must not remove key");
+        }
+    }
+
+    #[test]
+    fn p2_1_gc_floor_blocks_tombstone_resurrection_across_restart() {
+        for snapshot in [false, true] {
+            let tag = if snapshot {
+                "gc-floor-snap"
+            } else {
+                "gc-floor-wal"
+            };
+            let (dir, _guard) = unique_dir(tag);
+            let path = dir.join("node.slab");
+            let cfg = small_cfg(path, 8, if snapshot { 1 } else { 0 });
+            let victim = BlockKey::new(0x51, 1);
+            let active = BlockKey::new(0x51, 2);
+            let payload = sample_payload(4);
+            let floor_hlc = 200u64;
+
+            {
+                let tier = NvmeTier::open(cfg.clone()).unwrap();
+                assert_eq!(
+                    tier.write_batch(&[batch_item(active, &payload, 50)])
+                        .unwrap(),
+                    1
+                );
+                assert_eq!(
+                    tier.write_batch(&[batch_item(victim, &payload, 100)])
+                        .unwrap(),
+                    1
+                );
+                assert!(tier.delete(victim, floor_hlc).unwrap());
+
+                {
+                    let mut log = tier.log.lock();
+                    let mut lww = tier.lww.lock();
+                    let removed = tier.gc_lww_locked(&mut log, &mut lww, 1);
+                    assert_eq!(removed, 1, "tombstone LWW state must be pruned");
+                }
+                assert!(
+                    tier.gc_floor_hlc() >= floor_hlc,
+                    "pruning must advance gc_floor_hlc"
+                );
+                if snapshot {
+                    let mut log = tier.log.lock();
+                    let lww = tier.lww.lock();
+                    tier.compact_if_needed(&mut log, &lww);
+                }
+                assert_eq!(
+                    tier.write_batch(&[batch_item(victim, &payload, floor_hlc)])
+                        .unwrap(),
+                    0,
+                    "stale write at floor must be rejected"
+                );
+                assert_eq!(
+                    tier.write_batch(&[batch_item(victim, &payload, floor_hlc - 1)])
+                        .unwrap(),
+                    0
+                );
+                assert!(
+                    !tier.delete(victim, floor_hlc).unwrap(),
+                    "stale delete at floor must be rejected"
+                );
+                assert!(!tier.contains(victim));
+            }
+
+            let reopened = NvmeTier::open(cfg).unwrap();
+            assert!(
+                reopened.gc_floor_hlc() >= floor_hlc,
+                "durable GC floor must survive restart (snapshot={snapshot})"
+            );
+            assert_eq!(
+                reopened
+                    .write_batch(&[batch_item(victim, &payload, floor_hlc)])
+                    .unwrap(),
+                0,
+                "stale write at floor rejected after restart"
+            );
+            assert_eq!(
+                reopened
+                    .write_batch(&[batch_item(victim, &payload, floor_hlc - 1)])
+                    .unwrap(),
+                0
+            );
+            assert!(!reopened.delete(victim, floor_hlc).unwrap());
+            assert!(!reopened.contains(victim));
+            let mut buf = Vec::new();
+            assert!(reopened.read_one(victim, &mut buf).unwrap().is_none());
+            // Strictly newer mutation is still accepted.
+            assert_eq!(
+                reopened
+                    .write_batch(&[batch_item(victim, &payload, floor_hlc + 1)])
+                    .unwrap(),
+                1
+            );
+            let mut buf2 = Vec::new();
+            reopened
+                .read_one(victim, &mut buf2)
+                .unwrap()
+                .expect("newer value");
+            assert_eq!(buf2, payload);
+        }
+    }
+
+    #[test]
+    fn p2_5_zero_byte_slab_with_live_sidecars_fails_closed() {
+        let (dir, _guard) = unique_dir("truncated-sidecar");
+        let path = dir.join("node.slab");
+        let cfg = small_cfg(path.clone(), 8, 0);
+        let key = BlockKey::new(0x61, 7);
+        let payload = sample_payload(6);
+        {
+            let tier = NvmeTier::open(cfg.clone()).unwrap();
+            tier.write_batch(&[batch_item(key, &payload, 10)]).unwrap();
+        }
+        // Truncate the slab to 0 bytes while the WAL sidecar still holds live state.
+        {
+            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.set_len(0).unwrap();
+            f.sync_all().unwrap();
+        }
+        let err = NvmeTier::open(cfg.clone())
+            .err()
+            .expect("zero-byte slab with live sidecar must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // A 0-byte slab with NO sidecars still initializes cleanly.
+        let (dir2, _guard2) = unique_dir("zero-fresh");
+        let path2 = dir2.join("node.slab");
+        std::fs::File::create(&path2).unwrap();
+        let tier = NvmeTier::open(small_cfg(path2, 4, 0))
+            .expect("fresh zero-byte slab without sidecars works");
+        tier.write_batch(&[batch_item(key, &payload, 10)]).unwrap();
+        assert!(tier.contains(key));
     }
 }

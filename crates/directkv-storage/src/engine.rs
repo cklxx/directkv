@@ -191,10 +191,14 @@ pub struct StorageEngine {
     /// First background spill write failure, surfaced by `flush_spills`.
     spill_error: Arc<Mutex<Option<io::Error>>>,
     /// Eviction handoff fence: a victim cleared from the slab is visible via
-    /// `in_flight_spills` before `eviction_pending` reaches zero and the epoch
-    /// settles, so concurrent `get` retries instead of returning a false miss.
+    /// `in_flight_spills` before `eviction_pending` reaches zero, so concurrent
+    /// `get` retries instead of returning a false miss. Per-key invalidation is
+    /// fenced by `KeyState.gen` (bumped by `enqueue_evicted`), never a global
+    /// eviction epoch, so unrelated evictions cannot cause spurious retries.
     eviction_pending: AtomicU64,
-    eviction_epoch: AtomicU64,
+    /// Durable GC HLC floor: stale mutations with `hlc_ts <= floor` are rejected
+    /// so pruned tombstones/watermarks can never be resurrected.
+    gc_floor_hlc: AtomicU64,
     #[cfg(test)]
     eviction_gap_hook: Mutex<Option<Arc<EvictionGapHook>>>,
     shutdown: Arc<AtomicBool>,
@@ -253,7 +257,9 @@ impl StorageEngine {
         // Reconstruct durable HLC/tombstone state from the NVMe index so a
         // restart never lets stale puts shadow newer L2 values or resurrect
         // deleted keys.
+        let mut initial_gc_floor = 0u64;
         if let Some(backend) = &nvme {
+            initial_gc_floor = backend.gc_floor_hlc();
             for (key, last_hlc, tombstone_ts) in backend.recovered_key_states() {
                 let shard = &key_states[key_shard_idx(key)];
                 let mut states = shard.lock();
@@ -403,7 +409,7 @@ impl StorageEngine {
             commit_gate,
             spill_error,
             eviction_pending: AtomicU64::new(0),
-            eviction_epoch: AtomicU64::new(0),
+            gc_floor_hlc: AtomicU64::new(initial_gc_floor),
             #[cfg(test)]
             eviction_gap_hook: Mutex::new(None),
             shutdown,
@@ -419,14 +425,28 @@ impl StorageEngine {
         self.eviction_pending.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Advance the eviction epoch only when a slab write actually evicted a
-    /// live victim (not on every NVMe-enabled put).
-    fn note_eviction(&self) {
-        self.eviction_epoch.fetch_add(1, Ordering::SeqCst);
-    }
-
     fn end_eviction_handoff(&self) {
         self.eviction_pending.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    pub fn gc_floor_hlc(&self) -> u64 {
+        self.gc_floor_hlc.load(Ordering::Acquire)
+    }
+
+    /// Advance the engine floor and durably persist it through the NVMe
+    /// backend before the caller prunes any key state that relies on it.
+    fn raise_gc_floor(&self, hlc: u64) -> io::Result<()> {
+        if hlc == 0 {
+            return Ok(());
+        }
+        let prev = self.gc_floor_hlc.fetch_max(hlc, Ordering::AcqRel);
+        let new_floor = prev.max(hlc);
+        if let Some(backend) = &self.nvme {
+            if backend.gc_floor_hlc() < new_floor {
+                backend.advance_gc_floor_hlc(new_floor)?;
+            }
+        }
+        Ok(())
     }
 
     fn maybe_gc_key_states(&self) {
@@ -444,6 +464,11 @@ impl StorageEngine {
     /// and in-flight spills once the table exceeds `cap`. Non-tombstone
     /// watermarks are pruned before tombstones; active keys are never dropped.
     fn gc_key_states_with_cap(&self, cap: usize) -> usize {
+        // Never prune while an eviction handoff is in progress: a victim may be
+        // cleared from L1 but not yet published to `in_flight_spills`.
+        if self.eviction_pending.load(Ordering::SeqCst) != 0 {
+            return 0;
+        }
         let total = self.key_state_total();
         if total <= cap {
             return 0;
@@ -469,6 +494,9 @@ impl StorageEngine {
                     if remaining == 0 {
                         break;
                     }
+                    if self.eviction_pending.load(Ordering::SeqCst) != 0 {
+                        return removed;
+                    }
                     if self.slab.lookup_hint(k).is_some() {
                         continue;
                     }
@@ -476,6 +504,14 @@ impl StorageEngine {
                         continue;
                     }
                     if self.nvme.as_ref().is_some_and(|n| n.contains(k)) {
+                        continue;
+                    }
+                    let Some(st) = states.get(&k).copied() else {
+                        continue;
+                    };
+                    let floor_hlc = st.last_hlc.max(st.tombstone_ts.unwrap_or(0));
+                    if self.raise_gc_floor(floor_hlc).is_err() {
+                        // Cannot safely prune without a durable floor.
                         continue;
                     }
                     if states.remove(&k).is_some() {
@@ -495,9 +531,19 @@ impl StorageEngine {
         let mut queued_any = false;
         for ev in evicted {
             let shard = &self.key_states[key_shard_idx(ev.key)];
-            let states = shard.lock();
+            let mut states = shard.lock();
             if is_superseded(states.get(&ev.key), ev.hlc_ts) {
                 continue;
+            }
+            // Per-key generation fence: bumps the evicted victim's generation
+            // under its shard lock so any in-progress L2 promotion captured
+            // before this eviction retries, without disturbing other keys.
+            {
+                let st = states.entry(ev.key).or_default();
+                st.gen = st.gen.wrapping_add(1);
+                if st.gen == 0 {
+                    st.gen = 1;
+                }
             }
             let gen = self
                 .next_spill_gen
@@ -529,6 +575,10 @@ impl StorageEngine {
         let (res, evicted) = {
             let shard = &self.key_states[key_shard_idx(key)];
             let mut states = shard.lock();
+            let floor_hlc = self.gc_floor_hlc.load(Ordering::Acquire);
+            if floor_hlc > 0 && hlc_ts <= floor_hlc {
+                return Ok(ignored_put_result());
+            }
             if let Some(s) = states.get(&key) {
                 let tomb_stale = s.tombstone_ts.is_some_and(|ts| hlc_ts <= ts);
                 if tomb_stale || hlc_ts < s.last_hlc {
@@ -561,9 +611,6 @@ impl StorageEngine {
             let evicted = std::mem::take(&mut res.evicted);
             (res, evicted)
         };
-        if !evicted.is_empty() {
-            self.note_eviction();
-        }
         #[cfg(test)]
         if !evicted.is_empty() {
             let hook = self.eviction_gap_hook.lock().clone();
@@ -628,7 +675,6 @@ impl StorageEngine {
     pub fn get(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<Option<GetResult>> {
         let capture = self.nvme.is_some();
         for _outer in 0..GET_RETRY_ATTEMPTS {
-            let eviction_epoch_before = self.eviction_epoch.load(Ordering::SeqCst);
             match self.read_l1_with_retry(key, out_buf)? {
                 L1Read::Hit(gr) => {
                     self.l1_hits.fetch_add(1, Ordering::Relaxed);
@@ -669,17 +715,15 @@ impl StorageEngine {
                 }
             }
 
-            // Retry across an in-progress eviction handoff, and retry if
-            // any eviction occurred since our L1 miss. This fence applies to
-            // BOTH L2/in-flight hits and misses so a stale L2 copy can never
-            // be returned or promoted during/after an eviction handoff.
+            // Retry across an in-progress eviction handoff. This fence applies
+            // to BOTH L2/in-flight hits and misses so a stale L2 copy can never
+            // be returned or promoted during an eviction handoff. Per-key
+            // invalidation is handled by `KeyState.gen` below, so unrelated
+            // evictions never force a spurious retry.
             if self.eviction_pending.load(Ordering::SeqCst) != 0 {
                 while self.eviction_pending.load(Ordering::SeqCst) != 0 {
                     thread::yield_now();
                 }
-                continue;
-            }
-            if self.eviction_epoch.load(Ordering::SeqCst) != eviction_epoch_before {
                 continue;
             }
 
@@ -728,11 +772,7 @@ impl StorageEngine {
                         }
                     };
                     if let Some((pr, evicted, handoff)) = promoted {
-                        let did_evict = !evicted.is_empty();
                         self.enqueue_evicted(evicted);
-                        if did_evict {
-                            self.note_eviction();
-                        }
                         if handoff {
                             self.end_eviction_handoff();
                         }
@@ -763,9 +803,6 @@ impl StorageEngine {
                         while self.eviction_pending.load(Ordering::SeqCst) != 0 {
                             thread::yield_now();
                         }
-                        continue;
-                    }
-                    if self.eviction_epoch.load(Ordering::SeqCst) != eviction_epoch_before {
                         continue;
                     }
                     self.misses.fetch_add(1, Ordering::Relaxed);
@@ -823,6 +860,10 @@ impl StorageEngine {
         let _gate = self.commit_gate.lock();
         let shard = &self.key_states[key_shard_idx(key)];
         let mut states = shard.lock();
+        let floor_hlc = self.gc_floor_hlc.load(Ordering::Acquire);
+        if floor_hlc > 0 && hlc_ts <= floor_hlc {
+            return Ok(false);
+        }
         if let Some(s) = states.get(&key) {
             if hlc_ts < s.last_hlc {
                 // Older delete must not wipe a newer put or newer tombstone.
@@ -907,6 +948,8 @@ mod tests {
         block_read: Option<BlockKey>,
         read_blocked: bool,
         read_release: bool,
+        gc_floor: u64,
+        read_calls: HashMap<BlockKey, usize>,
     }
 
     struct FakeBackend {
@@ -929,6 +972,8 @@ mod tests {
                     block_read: None,
                     read_blocked: false,
                     read_release: false,
+                    gc_floor: 0,
+                    read_calls: HashMap::new(),
                 }),
                 cv: Condvar::new(),
             })
@@ -1006,6 +1051,16 @@ mod tests {
             st.read_release = true;
             self.cv.notify_all();
         }
+
+        fn read_calls(&self, key: BlockKey) -> usize {
+            self.state
+                .lock()
+                .unwrap()
+                .read_calls
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+        }
     }
 
     impl NvmeBackend for FakeBackend {
@@ -1034,6 +1089,7 @@ mod tests {
 
         fn read_one(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<Option<(u32, u64)>> {
             let mut st = self.state.lock().unwrap();
+            *st.read_calls.entry(key).or_default() += 1;
             let hit = st
                 .store
                 .get(&key)
@@ -1071,6 +1127,18 @@ mod tests {
 
         fn contains(&self, key: BlockKey) -> bool {
             self.state.lock().unwrap().store.contains_key(&key)
+        }
+
+        fn gc_floor_hlc(&self) -> u64 {
+            self.state.lock().unwrap().gc_floor
+        }
+
+        fn advance_gc_floor_hlc(&self, floor: u64) -> io::Result<()> {
+            let mut st = self.state.lock().unwrap();
+            if floor > st.gc_floor {
+                st.gc_floor = floor;
+            }
+            Ok(())
         }
     }
 
@@ -1731,41 +1799,100 @@ mod tests {
     }
 
     #[test]
-    fn p2_1_put_without_eviction_does_not_bump_eviction_epoch() {
+    fn p2_2_unrelated_evictions_do_not_cause_spurious_l2_read_retry() {
         let fake = FakeBackend::new(false, false);
-        let engine = build_test_engine(fake, 4, 4);
-        let epoch0 = engine.eviction_epoch.load(Ordering::SeqCst);
-        for i in 0..3 {
-            engine
-                .put(
-                    test_key(130 + i),
-                    &test_payload(130 + i, 256),
-                    None,
-                    i as u64 + 1,
-                )
-                .unwrap();
-        }
-        assert_eq!(engine.eviction_epoch.load(Ordering::SeqCst), epoch0);
-        // Update in place (no eviction) must also not bump the epoch.
+        let engine = build_test_engine(fake.clone(), 1, 1);
+        let key = test_key(130);
+        let value = test_payload(130, 256);
+        // Seed key, evict it to L2 and flush so only L2 holds it.
+        engine.put(key, &value, None, 100).unwrap();
         engine
-            .put(test_key(130), &test_payload(140, 256), None, 50)
+            .put(test_key(131), &test_payload(131, 256), None, 101)
             .unwrap();
-        assert_eq!(engine.eviction_epoch.load(Ordering::SeqCst), epoch0);
-        // Force a real eviction.
-        for i in 0..8 {
+        engine.flush_spills().unwrap();
+        assert!(engine.slab.lookup_hint(key).is_none());
+        assert!(fake.state.lock().unwrap().store.contains_key(&key));
+
+        fake.block_next_read(key);
+        let engine_get = engine.clone();
+        let getter = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let res = engine_get.get(key, &mut buf);
+            (res, buf)
+        });
+        assert!(fake.wait_read_blocked(Duration::from_secs(2)));
+
+        // While the L2 read is slow, churn unrelated keys through L1 evictions.
+        for i in 0..12usize {
             engine
                 .put(
-                    test_key(150 + i),
-                    &test_payload(150 + i, 256),
+                    test_key(140 + i),
+                    &test_payload(140 + i, 256),
                     None,
-                    100 + i as u64,
+                    200 + i as u64,
                 )
                 .unwrap();
         }
-        assert!(
-            engine.eviction_epoch.load(Ordering::SeqCst) > epoch0,
-            "actual eviction must advance eviction_epoch"
+        fake.release_read();
+        let (res, buf) = getter.join().unwrap();
+        let gr = res
+            .expect("unrelated evictions must not exhaust the L2 get retry budget")
+            .expect("key readable from L2");
+        assert_eq!(buf, value);
+        assert_eq!(gr.hlc_ts, 100);
+        assert_eq!(
+            fake.read_calls(key),
+            1,
+            "unrelated evictions must not force a spurious L2 re-read"
         );
+    }
+
+    #[test]
+    fn p2_1_gc_pruned_tombstone_floor_blocks_stale_resurrection_across_restart() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 4, 4);
+        let key = test_key(160);
+        let payload = test_payload(160, 256);
+        engine.put(key, &payload, None, 100).unwrap();
+        assert!(engine.delete(key, 200).unwrap());
+        assert_eq!(engine.tombstone_ts(key), Some(200));
+
+        // Skipping while an eviction handoff is open must preserve key state.
+        engine.eviction_pending.store(1, Ordering::SeqCst);
+        assert_eq!(engine.gc_key_states_with_cap(0), 0);
+        assert!(engine.key_state_total() >= 1);
+        engine.eviction_pending.store(0, Ordering::SeqCst);
+
+        let removed = engine.gc_key_states_with_cap(0);
+        assert!(removed >= 1, "absent tombstone state must be pruned");
+        assert!(
+            engine.gc_floor_hlc() >= 200,
+            "floor must advance to pruned HLC"
+        );
+        assert_eq!(
+            fake.gc_floor_hlc(),
+            200,
+            "floor must be persisted via backend"
+        );
+
+        // Stale put/delete at or below the floor are rejected in-process.
+        assert!(!engine.put(key, &payload, None, 200).unwrap().applied);
+        assert!(!engine.put(key, &payload, None, 150).unwrap().applied);
+        assert!(!engine.delete(key, 200).unwrap());
+        let mut buf = Vec::new();
+        assert!(engine.get(key, &mut buf).unwrap().is_none());
+
+        // Simulated restart over the same durable backend (no recovered key
+        // state for the pruned key): only the persisted floor blocks stale ops.
+        let restarted = build_test_engine(fake.clone(), 4, 4);
+        assert!(restarted.gc_floor_hlc() >= 200);
+        assert!(!restarted.put(key, &payload, None, 200).unwrap().applied);
+        assert!(!restarted.put(key, &payload, None, 150).unwrap().applied);
+        assert!(!restarted.delete(key, 200).unwrap());
+        let mut buf = Vec::new();
+        assert!(restarted.get(key, &mut buf).unwrap().is_none());
+        // Strictly newer mutation is still accepted.
+        assert!(restarted.put(key, &payload, None, 201).unwrap().applied);
     }
 
     #[test]

@@ -167,10 +167,6 @@ impl Drop for DataServer {
     }
 }
 
-pub fn configure_tcp_socket(stream: &TcpStream) {
-    configure_tcp_socket_with_poll(stream, SOCKET_POLL_TIMEOUT);
-}
-
 fn configure_tcp_socket_with_poll(stream: &TcpStream, poll_timeout: Duration) {
     let _ = stream.set_nonblocking(false);
     tune_tcp_socket(stream, poll_timeout, Duration::from_secs(5));

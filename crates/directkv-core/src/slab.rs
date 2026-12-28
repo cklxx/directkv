@@ -1439,7 +1439,10 @@ impl RemoteSlabReaderView {
                     continue;
                 }
                 if (flags & DIR_FLAG_VALID) != 0 && klo == key.lo && khi == key.hi {
-                    return (Some((sidx, sgen, plen)), raced);
+                    if (sidx as usize) < self.num_slots && (plen as usize) <= self.max_payload_len {
+                        return (Some((sidx, sgen, plen)), raced);
+                    }
+                    break;
                 }
                 break;
             }
@@ -2196,6 +2199,53 @@ mod tests {
             total_evicted += evicted.len();
         }
         assert!(total_evicted > 0);
+    }
+
+    #[test]
+    fn p2_6_lookup_hint_rejects_out_of_bounds_dir_slot_and_payload_len() {
+        let arena = SlabArena::create(test_config(8)).expect("create arena");
+        let key = BlockKey::from_bytes(89, b"oob-hint");
+        let val = payload(1, 256);
+        arena.put(key, &val, None, 1, false).expect("put");
+
+        let bidx = key.bucket_index(arena.num_buckets());
+        let bucket = unsafe { &*arena.bucket_ptr(bidx) };
+        let entry = (0..ASSOC_WAYS)
+            .map(|w| &bucket.ways[w])
+            .find(|e| {
+                (e.flags.load(Ordering::Acquire) & DIR_FLAG_VALID) != 0
+                    && e.key_lo.load(Ordering::Acquire) == key.lo
+                    && e.key_hi.load(Ordering::Acquire) == key.hi
+            })
+            .expect("directory entry for key must exist");
+        let orig_slot = entry.slot_idx.load(Ordering::Relaxed);
+        let orig_len = entry.payload_len.load(Ordering::Relaxed);
+
+        // slot_idx out of range must never be surfaced as a hint.
+        entry
+            .slot_idx
+            .store(arena.num_slots() as u32, Ordering::Release);
+        assert!(
+            arena.lookup_hint(key).is_none(),
+            "out-of-bounds slot_idx must be filtered by lookup_dir_slot_inner"
+        );
+
+        // payload_len above max_payload_len must also be filtered.
+        entry.slot_idx.store(orig_slot, Ordering::Release);
+        entry
+            .payload_len
+            .store(arena.config.max_payload_len as u32 + 1, Ordering::Release);
+        assert!(
+            arena.lookup_hint(key).is_none(),
+            "oversized payload_len must be filtered by lookup_dir_slot_inner"
+        );
+
+        // Restoring valid bounds returns the hint again.
+        entry.payload_len.store(orig_len, Ordering::Release);
+        assert_eq!(
+            arena.lookup_hint(key),
+            Some((orig_slot, entry.slot_gen.load(Ordering::Relaxed), orig_len))
+        );
     }
 
     #[test]

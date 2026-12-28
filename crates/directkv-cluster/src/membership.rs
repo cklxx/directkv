@@ -1,6 +1,6 @@
 //! Decentralized SWIM Membership Table + Incarnation CRDT + Consistent Hash Ring.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -126,6 +126,10 @@ impl MembershipTable {
         if node_id == g.self_id {
             return;
         }
+        // Never create orphan liveness entries for unknown/membership-less IDs.
+        if !g.ring.nodes.contains_key(&node_id) {
+            return;
+        }
         let now = Instant::now();
         g.last_heard.insert(node_id, now);
         let is_suspect = g
@@ -192,10 +196,39 @@ impl MembershipTable {
             }
         }
 
+        // Drop any orphan liveness bookkeeping that no longer maps to a ring
+        // member (e.g. legacy or evicted entries).
+        {
+            let nodes: HashSet<u32> = g.ring.nodes.keys().copied().collect();
+            g.last_heard.retain(|id, _| nodes.contains(id));
+            g.suspect_since.retain(|id, _| nodes.contains(id));
+            g.dead_since.retain(|id, _| nodes.contains(id));
+        }
+
         if changed {
             bump_epoch_locked(&mut g);
         }
         newly_suspected
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_heard_len(&self) -> usize {
+        self.inner.read().last_heard.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_heard_contains(&self, node_id: u32) -> bool {
+        self.inner.read().last_heard.contains_key(&node_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_heard_at(&self, node_id: u32) -> Option<Instant> {
+        self.inner.read().last_heard.get(&node_id).copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_heard(&self, node_id: u32, at: Instant) {
+        self.inner.write().last_heard.insert(node_id, at);
     }
 }
 
@@ -211,48 +244,29 @@ fn remove_member_locked(g: &mut TableInner, id: u32) {
     g.dead_since.remove(&id);
 }
 
-fn try_evict_oldest_dead_locked(g: &mut TableInner) -> bool {
+fn try_evict_oldest_locked(g: &mut TableInner, status: NodeStatus) -> bool {
     let self_id = g.self_id;
     let victim = g
         .ring
         .nodes
         .iter()
-        .filter(|(&id, n)| id != self_id && n.status == NodeStatus::Dead)
+        .filter(|(&id, n)| id != self_id && n.status == status)
         .map(|(&id, _)| {
-            let since = g
-                .dead_since
-                .get(&id)
-                .copied()
-                .or_else(|| g.suspect_since.get(&id).copied())
-                .or_else(|| g.last_heard.get(&id).copied())
-                .unwrap_or_else(Instant::now);
-            (since, id)
-        })
-        .min_by_key(|&(since, id)| (since, id))
-        .map(|(_, id)| id);
-    match victim {
-        Some(id) => {
-            remove_member_locked(g, id);
-            true
-        }
-        None => false,
-    }
-}
-
-fn try_evict_oldest_suspect_locked(g: &mut TableInner) -> bool {
-    let self_id = g.self_id;
-    let victim = g
-        .ring
-        .nodes
-        .iter()
-        .filter(|(&id, n)| id != self_id && n.status == NodeStatus::Suspect)
-        .map(|(&id, _)| {
-            let since = g
-                .suspect_since
-                .get(&id)
-                .copied()
-                .or_else(|| g.last_heard.get(&id).copied())
-                .unwrap_or_else(Instant::now);
+            let since = match status {
+                NodeStatus::Dead => g
+                    .dead_since
+                    .get(&id)
+                    .copied()
+                    .or_else(|| g.suspect_since.get(&id).copied())
+                    .or_else(|| g.last_heard.get(&id).copied()),
+                NodeStatus::Suspect => g
+                    .suspect_since
+                    .get(&id)
+                    .copied()
+                    .or_else(|| g.last_heard.get(&id).copied()),
+                NodeStatus::Alive => g.last_heard.get(&id).copied(),
+            }
+            .unwrap_or_else(Instant::now);
             (since, id)
         })
         .min_by_key(|&(since, id)| (since, id))
@@ -304,12 +318,22 @@ fn merge_one_locked(
     }
 
     let prev = g.ring.nodes.get(&desc.node_id).cloned();
+    if prev.is_none()
+        && g.ring
+            .nodes
+            .values()
+            .any(|m| m.node_id != desc.node_id && m.control_addr == desc.control_addr)
+    {
+        // One control endpoint may only own one node identity, so a single
+        // spoofed source cannot fill the bounded table with fake node_ids.
+        return false;
+    }
     if prev.is_none() && g.ring.nodes.len() >= MAX_MEMBERS {
         // Bounded table: reclaim the oldest Dead entry first. Verified direct
         // contacts may also replace an oldest Suspect; otherwise new
         // descriptors are rejected so the table can never grow unbounded.
-        if !try_evict_oldest_dead_locked(g) && direct_contact {
-            let _ = try_evict_oldest_suspect_locked(g);
+        if !try_evict_oldest_locked(g, NodeStatus::Dead) && direct_contact {
+            let _ = try_evict_oldest_locked(g, NodeStatus::Suspect);
         }
         if g.ring.nodes.len() >= MAX_MEMBERS {
             return false;
@@ -553,6 +577,51 @@ mod tests {
         );
         assert!(snap.get_node(extra_id).is_some());
         assert_eq!(snap.nodes.len(), MAX_MEMBERS);
+    }
+
+    #[test]
+    fn mark_heard_unknown_node_does_not_create_orphan_state() {
+        let t = table();
+        t.mark_heard(4242);
+        assert!(!t.last_heard_contains(4242));
+        assert_eq!(t.last_heard_len(), 1, "only self should be tracked");
+    }
+
+    #[test]
+    fn sweep_prunes_orphan_liveness_maps() {
+        let t = MembershipTable::new(
+            desc(1, 1, NodeStatus::Alive),
+            Duration::from_millis(20),
+            Duration::from_millis(50),
+        );
+        {
+            let mut g = t.inner.write();
+            g.last_heard.insert(77, Instant::now());
+            g.suspect_since.insert(77, Instant::now());
+            g.dead_since.insert(77, Instant::now());
+        }
+        t.sweep_timeouts();
+        let g = t.inner.read();
+        assert!(!g.last_heard.contains_key(&77));
+        assert!(!g.suspect_since.contains_key(&77));
+        assert!(!g.dead_since.contains_key(&77));
+    }
+
+    #[test]
+    fn one_control_addr_cannot_admit_multiple_node_ids() {
+        let t = table();
+        let shared: SocketAddr = "127.0.0.1:23456".parse().unwrap();
+        for id in 2..=50u32 {
+            let mut d = desc(id, 1, NodeStatus::Alive);
+            d.control_addr = shared;
+            t.merge_member(d, false);
+        }
+        let snap = t.ring_snapshot();
+        assert_eq!(snap.nodes.len(), 2, "only self + one identity per addr");
+        assert!(snap.get_node(2).is_some());
+        for id in 3..=50u32 {
+            assert!(snap.get_node(id).is_none());
+        }
     }
 
     #[test]
