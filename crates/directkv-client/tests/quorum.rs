@@ -3,9 +3,10 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use directkv_client::{ClientConfig, DirectKvClient, TransportMode};
+use directkv_client::{ClientConfig, DirectKvClient, ReadPath, TransportMode};
 use directkv_core::BlockKey;
 use directkv_node::{DirectKvNode, NodeConfig};
+use std::sync::atomic::Ordering;
 
 fn start_node(node_id: u32, seeds: Vec<SocketAddr>) -> DirectKvNode {
     let mut cfg = NodeConfig::local_default(node_id, 32, 4096);
@@ -289,5 +290,151 @@ fn stale_put_is_not_counted_as_quorum_ack_or_cached_in_l0() {
         .expect("newer value");
     assert_eq!(out, newer_payload);
     assert_eq!(res.hlc_ts, u64::MAX - 5);
+    client.shutdown();
+}
+
+#[test]
+fn quorum_reads_and_deletes_keep_l0_cache_coherent() {
+    let node = start_node(1, Vec::new());
+    let seed = node.control_addr();
+    let mut cfg = ClientConfig::new(vec![seed]);
+    cfg.replication_factor = 1;
+    cfg.write_quorum = 1;
+    cfg.read_quorum = 1;
+    cfg.transport_mode = TransportMode::TcpOnly;
+    cfg.l0_cache_bytes = 1024 * 1024;
+    let client = DirectKvClient::connect(cfg).expect("connect");
+    assert_eq!(client.alive_nodes(), 1);
+
+    let key = BlockKey::from_bytes(910, b"l0-coherence");
+    let v1 = vec![0x41u8; 512];
+    let v2 = vec![0x42u8; 512];
+    client.put(key, &v1).expect("put v1");
+
+    let mut out = Vec::new();
+    let r1 = client.get(key, &mut out).unwrap().expect("cached v1");
+    assert_eq!(out, v1);
+    assert_eq!(r1.path, ReadPath::L0ClientCache);
+    let hlc1 = r1.hlc_ts;
+    assert_ne!(hlc1, 0, "L0 entry must return its stored hlc_ts");
+
+    // Newer value written directly on the node bypasses the client L0 cache.
+    let hlc2 = hlc1.saturating_add(1_000);
+    assert!(node.storage.put(key, &v2, None, hlc2).unwrap().applied);
+    let mut out = Vec::new();
+    let r2 = client
+        .get_quorum_with_repair(key, &mut out)
+        .unwrap()
+        .expect("quorum value");
+    assert_eq!(out, v2);
+    assert_eq!(r2.hlc_ts, hlc2);
+    let mut out = Vec::new();
+    let r3 = client.get(key, &mut out).unwrap().expect("L0 updated");
+    assert_eq!(out, v2, "quorum read must refresh stale L0 value");
+    assert_eq!(r3.hlc_ts, hlc2);
+    assert_eq!(r3.path, ReadPath::L0ClientCache);
+
+    // Tombstone wins in quorum read and removes the L0 entry so a plain get
+    // cannot resurrect the deleted value from cache.
+    let tomb_ts = u64::MAX - 3;
+    assert!(node.storage.delete(key, tomb_ts).unwrap());
+    let mut out = vec![0xAAu8; 8];
+    assert!(client
+        .get_quorum_with_repair(key, &mut out)
+        .unwrap()
+        .is_none());
+    assert!(out.is_empty());
+    let mut out = Vec::new();
+    assert!(
+        client.get(key, &mut out).unwrap().is_none(),
+        "deleted key must not be served from stale L0 cache"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn l0_cache_ttl_config_expires_stale_client_entries() {
+    let node = start_node(1, Vec::new());
+    let seed = node.control_addr();
+    let mut cfg = ClientConfig::new(vec![seed]);
+    cfg.replication_factor = 1;
+    cfg.write_quorum = 1;
+    cfg.read_quorum = 1;
+    cfg.transport_mode = TransportMode::TcpOnly;
+    cfg.l0_cache_bytes = 1024 * 1024;
+    cfg.l0_cache_ttl = Duration::from_millis(50);
+    let client = DirectKvClient::connect(cfg).expect("connect");
+    assert_eq!(client.alive_nodes(), 1);
+
+    let key = BlockKey::from_bytes(911, b"l0-ttl");
+    let v1 = vec![0x51u8; 512];
+    let v2 = vec![0x52u8; 512];
+    client.put(key, &v1).expect("put v1");
+    let mut out = Vec::new();
+    let cached = client.get(key, &mut out).unwrap().expect("cached v1");
+    assert_eq!(out, v1);
+    assert_eq!(cached.path, ReadPath::L0ClientCache);
+    let hlc1 = cached.hlc_ts;
+
+    assert!(
+        node.storage
+            .put(key, &v2, None, hlc1.saturating_add(1_000))
+            .unwrap()
+            .applied
+    );
+    // Before TTL expiry the cache still serves v1 (proves L0 is in use).
+    let mut out = Vec::new();
+    let before = client.get(key, &mut out).unwrap().unwrap();
+    assert_eq!(out, v1);
+    assert_eq!(before.path, ReadPath::L0ClientCache);
+
+    std::thread::sleep(Duration::from_millis(80));
+    let mut out = Vec::new();
+    let fresh = client.get(key, &mut out).unwrap().unwrap();
+    assert_eq!(out, v2, "expired L0 entry must be refetched from replica");
+    assert_eq!(fresh.hlc_ts, hlc1.saturating_add(1_000));
+    client.shutdown();
+}
+
+#[test]
+fn single_read_surfaces_storage_error_instead_of_false_not_found() {
+    let node = start_node(1, Vec::new());
+    let seed = node.control_addr();
+    let mut cfg = ClientConfig::new(vec![seed]);
+    cfg.replication_factor = 1;
+    cfg.write_quorum = 1;
+    cfg.read_quorum = 1;
+    cfg.transport_mode = TransportMode::TcpOnly;
+    let client = DirectKvClient::connect(cfg).expect("connect");
+    assert_eq!(client.alive_nodes(), 1);
+
+    let key = BlockKey::from_bytes(912, b"storage-error-get");
+    let data = vec![0x61u8; 256];
+    let pr = node.storage.put(key, &data, None, 7).unwrap();
+    assert!(pr.applied);
+    let slot_ptr = unsafe {
+        node.storage.slab.base_mut_ptr().add(
+            node.storage.slab.superblock().data_offset as usize
+                + pr.slot_idx as usize * node.storage.slab.slot_stride(),
+        ) as *const directkv_core::SlotHeader
+    };
+    let header = unsafe { &*slot_ptr };
+    let prev = header.ver_begin.load(Ordering::Relaxed);
+    header.ver_begin.store(prev | 1, Ordering::SeqCst);
+
+    let mut out = Vec::new();
+    let err = client
+        .get(key, &mut out)
+        .expect_err("all-replica StorageErr must surface Err, not Ok(None)");
+    assert!(
+        err.kind() == std::io::ErrorKind::InvalidData || err.kind() == std::io::ErrorKind::Other,
+        "unexpected error kind: {err:?}"
+    );
+
+    header.ver_begin.store(prev, Ordering::SeqCst);
+    let mut out = Vec::new();
+    let ok = client.get(key, &mut out).unwrap().expect("readable again");
+    assert_eq!(out, data);
+    assert_eq!(ok.hlc_ts, 7);
     client.shutdown();
 }

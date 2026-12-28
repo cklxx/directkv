@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use directkv_core::BlockKey;
 use parking_lot::RwLock;
@@ -10,52 +11,86 @@ const NUM_SHARDS: usize = 64;
 /// Minimum per-entry accounting overhead (key + map/LRU metadata) so zero-byte
 /// values cannot grow the cache map without bound.
 const ENTRY_OVERHEAD: usize = 64;
+/// Default freshness TTL for cached L0 entries.
+pub const DEFAULT_L0_TTL: Duration = Duration::from_secs(30);
 
 #[inline]
 fn entry_cost(len: usize) -> usize {
     len.saturating_add(ENTRY_OVERHEAD)
 }
 
+struct CacheEntry {
+    data: Arc<Vec<u8>>,
+    crc: u32,
+    hlc_ts: u64,
+    inserted: Instant,
+}
+
 struct Shard {
-    map: HashMap<BlockKey, (Arc<Vec<u8>>, u32)>,
+    map: HashMap<BlockKey, CacheEntry>,
     order: VecDeque<BlockKey>,
     bytes: usize,
     max_bytes: usize,
+    ttl: Duration,
 }
 
 impl Shard {
-    fn new(max_bytes: usize) -> Self {
+    fn new(max_bytes: usize, ttl: Duration) -> Self {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
             bytes: 0,
             max_bytes,
+            ttl,
         }
     }
 
-    fn insert(&mut self, key: BlockKey, data: Vec<u8>, crc: u32) {
+    #[inline]
+    fn is_expired(&self, entry: &CacheEntry, now: Instant) -> bool {
+        now.saturating_duration_since(entry.inserted) >= self.ttl
+    }
+
+    fn insert(&mut self, key: BlockKey, data: Vec<u8>, crc: u32, hlc_ts: u64) {
         let cost = entry_cost(data.len());
         if self.max_bytes == 0 || cost > self.max_bytes {
             return;
         }
-        if let Some((old, _)) = self.map.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(entry_cost(old.len()));
+        if let Some(old) = self.map.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(entry_cost(old.data.len()));
             // Refresh must move the key to MRU instead of leaving a stale
             // entry in `order` that would push out live MRU keys later.
             self.order.retain(|k| *k != key);
         }
         while self.bytes.saturating_add(cost) > self.max_bytes {
             if let Some(ev) = self.order.pop_front() {
-                if let Some((v, _)) = self.map.remove(&ev) {
-                    self.bytes = self.bytes.saturating_sub(entry_cost(v.len()));
+                if let Some(old) = self.map.remove(&ev) {
+                    self.bytes = self.bytes.saturating_sub(entry_cost(old.data.len()));
                 }
             } else {
                 break;
             }
         }
         self.bytes = self.bytes.saturating_add(cost);
-        self.map.insert(key, (Arc::new(data), crc));
+        self.map.insert(
+            key,
+            CacheEntry {
+                data: Arc::new(data),
+                crc,
+                hlc_ts,
+                inserted: Instant::now(),
+            },
+        );
         self.order.push_back(key);
+    }
+
+    fn remove(&mut self, key: BlockKey) -> bool {
+        if let Some(old) = self.map.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(entry_cost(old.data.len()));
+            self.order.retain(|k| *k != key);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -65,10 +100,15 @@ pub struct L0ClientCache {
 
 impl L0ClientCache {
     pub fn new(total_capacity_bytes: usize) -> Self {
+        Self::with_ttl(total_capacity_bytes, DEFAULT_L0_TTL)
+    }
+
+    /// Create a cache whose entries expire after `ttl` (zero disables reuse).
+    pub fn with_ttl(total_capacity_bytes: usize, ttl: Duration) -> Self {
         let per_shard = total_capacity_bytes / NUM_SHARDS;
         let mut shards = Vec::with_capacity(NUM_SHARDS);
         for _ in 0..NUM_SHARDS {
-            shards.push(RwLock::new(Shard::new(per_shard)));
+            shards.push(RwLock::new(Shard::new(per_shard, ttl)));
         }
         Self { shards }
     }
@@ -78,29 +118,41 @@ impl L0ClientCache {
         (key.lo as usize) & (NUM_SHARDS - 1)
     }
 
-    pub fn get(&self, key: BlockKey, out: &mut Vec<u8>) -> Option<u32> {
-        let g = self.shards[Self::shard_idx(key)].read();
-        if let Some((buf, crc)) = g.map.get(&key) {
-            out.clear();
-            out.extend_from_slice(buf);
-            Some(*crc)
-        } else {
-            None
+    /// Return `(crc32c, hlc_ts)` and copy the payload if the entry is fresh.
+    pub fn get(&self, key: BlockKey, out: &mut Vec<u8>) -> Option<(u32, u64)> {
+        let idx = Self::shard_idx(key);
+        {
+            let g = self.shards[idx].read();
+            if let Some(entry) = g.map.get(&key) {
+                if !g.is_expired(entry, Instant::now()) {
+                    out.clear();
+                    out.extend_from_slice(&entry.data);
+                    return Some((entry.crc, entry.hlc_ts));
+                }
+            } else {
+                return None;
+            }
         }
+        // Expired entry: proactively reclaim its accounting bytes.
+        let mut g = self.shards[idx].write();
+        let expired = g
+            .map
+            .get(&key)
+            .is_some_and(|e| g.is_expired(e, Instant::now()));
+        if expired {
+            g.remove(key);
+        }
+        None
     }
 
-    pub fn put(&self, key: BlockKey, data: Vec<u8>, crc: u32) {
+    pub fn put(&self, key: BlockKey, data: Vec<u8>, crc: u32, hlc_ts: u64) {
         self.shards[Self::shard_idx(key)]
             .write()
-            .insert(key, data, crc);
+            .insert(key, data, crc, hlc_ts);
     }
 
     pub fn remove(&self, key: BlockKey) {
-        let mut g = self.shards[Self::shard_idx(key)].write();
-        if let Some((old, _)) = g.map.remove(&key) {
-            g.bytes = g.bytes.saturating_sub(entry_cost(old.len()));
-            g.order.retain(|k| *k != key);
-        }
+        self.shards[Self::shard_idx(key)].write().remove(key);
     }
 }
 
@@ -125,18 +177,18 @@ mod tests {
         assert_eq!(L0ClientCache::shard_idx(c), 0);
 
         let payload = |tag: u8| vec![tag; 100];
-        cache.put(a, payload(0xA), 1);
-        cache.put(b, payload(0xB), 2);
+        cache.put(a, payload(0xA), 1, 10);
+        cache.put(b, payload(0xB), 2, 20);
         // Refresh A -> A becomes MRU, B is now LRU.
-        cache.put(a, payload(0xA), 3);
+        cache.put(a, payload(0xA), 3, 30);
         // Inserting C must evict B, not A.
-        cache.put(c, payload(0xC), 4);
+        cache.put(c, payload(0xC), 4, 40);
 
         let mut out = Vec::new();
         assert!(cache.get(b, &mut out).is_none(), "B must be evicted");
-        assert_eq!(cache.get(a, &mut out), Some(3), "A must stay live");
+        assert_eq!(cache.get(a, &mut out), Some((3, 30)), "A must stay live");
         assert_eq!(out, payload(0xA));
-        assert_eq!(cache.get(c, &mut out), Some(4), "C must stay live");
+        assert_eq!(cache.get(c, &mut out), Some((4, 40)), "C must stay live");
         assert_eq!(out, payload(0xC));
 
         // The per-shard LRU queue must have no stale duplicate entries.
@@ -152,11 +204,44 @@ mod tests {
         for i in 0..100u64 {
             let key = BlockKey { lo: 0, hi: i + 1 };
             assert_eq!(L0ClientCache::shard_idx(key), 0);
-            cache.put(key, Vec::new(), i as u32);
+            cache.put(key, Vec::new(), i as u32, 500 + i);
         }
         let shard = cache.shards[0].read();
         assert!(shard.map.len() <= 2, "zero-byte entries must be bounded");
         assert_eq!(shard.order.len(), shard.map.len());
         assert_eq!(shard.bytes, shard.map.len() * ENTRY_OVERHEAD);
+    }
+
+    #[test]
+    fn stores_hlc_and_invalidates_on_remove() {
+        let cache = L0ClientCache::new(64 * 1024);
+        let key = BlockKey { lo: 7, hi: 9 };
+        cache.put(key, vec![1, 2, 3], 0xABCD, 4242);
+        let mut out = Vec::new();
+        assert_eq!(cache.get(key, &mut out), Some((0xABCD, 4242)));
+        assert_eq!(out, vec![1, 2, 3]);
+        cache.remove(key);
+        assert_eq!(cache.get(key, &mut out), None);
+        // Removing a missing key is a no-op.
+        cache.remove(key);
+    }
+
+    #[test]
+    fn ttl_expires_stale_entries_and_reclaims_accounting() {
+        let cache = L0ClientCache::with_ttl(64 * 1024, Duration::from_millis(40));
+        let key = BlockKey { lo: 5, hi: 5 };
+        cache.put(key, vec![9u8; 64], 7, 88);
+        let mut out = Vec::new();
+        assert_eq!(cache.get(key, &mut out), Some((7, 88)));
+        std::thread::sleep(Duration::from_millis(70));
+        assert_eq!(
+            cache.get(key, &mut out),
+            None,
+            "entry older than configured TTL must not be served"
+        );
+        let shard = cache.shards[L0ClientCache::shard_idx(key)].read();
+        assert!(shard.map.is_empty());
+        assert_eq!(shard.bytes, 0);
+        assert!(shard.order.is_empty());
     }
 }

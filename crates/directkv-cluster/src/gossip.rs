@@ -22,6 +22,13 @@ pub const MAX_GOSSIP_PACKET_BYTES: usize = 60_000;
 
 /// Upper bound on direct probes sent in a single gossip tick.
 const MAX_PROBE_FANOUT: usize = 128;
+/// Bound on relayed indirect-probe bookkeeping entries.
+pub const MAX_PENDING_PINGS: usize = 1024;
+/// Per-second cap on SnapshotResp replies (reflection/amplification guard).
+pub const MAX_SNAPSHOT_RESPONSES_PER_SEC: u32 = 32;
+/// Per-second cap on relayed PingReq probes (amplification guard).
+pub const MAX_PINGREQ_PER_SEC: u32 = 32;
+const RATE_WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct GossipConfig {
@@ -30,6 +37,52 @@ pub struct GossipConfig {
     pub gossip_interval: Duration,
     pub suspect_timeout: Duration,
     pub dead_timeout: Duration,
+}
+
+struct RateWindow {
+    window_start: Instant,
+    count: u32,
+    limit: u32,
+}
+
+impl RateWindow {
+    fn new(limit: u32) -> Self {
+        Self {
+            window_start: Instant::now(),
+            count: 0,
+            limit,
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.window_start) >= RATE_WINDOW {
+            self.window_start = now;
+            self.count = 0;
+        }
+        if self.count < self.limit {
+            self.count += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct GossipState {
+    /// Indirect probes this node is relaying: (target addr, seq) -> (requester addr, sent_at).
+    pending_pings: HashMap<(SocketAddr, u64), (SocketAddr, Instant)>,
+    snapshot_rate: RateWindow,
+    pingreq_rate: RateWindow,
+}
+
+impl GossipState {
+    fn new() -> Self {
+        Self {
+            pending_pings: HashMap::new(),
+            snapshot_rate: RateWindow::new(MAX_SNAPSHOT_RESPONSES_PER_SEC),
+            pingreq_rate: RateWindow::new(MAX_PINGREQ_PER_SEC),
+        }
+    }
 }
 
 pub struct GossipAgent {
@@ -69,9 +122,7 @@ impl GossipAgent {
                 let mut last_tick = Instant::now() - interval;
                 let mut rr_idx: usize = 0;
                 let mut seed_rr: usize = 0;
-                // Indirect probes this node is relaying: (target addr, seq) -> (requester addr, sent_at).
-                let mut pending_pings: HashMap<(SocketAddr, u64), (SocketAddr, Instant)> =
-                    HashMap::new();
+                let mut state = GossipState::new();
 
                 while !stop.load(Ordering::Relaxed) {
                     // 1. Drain inbound UDP control packets
@@ -79,7 +130,7 @@ impl GossipAgent {
                         Ok((n, src)) => {
                             if n <= MAX_GOSSIP_PACKET_BYTES {
                                 if let Ok(msg) = ControlMsg::decode(&rx_buf[..n]) {
-                                    handle_control_msg(&sock, &m_arc, src, msg, &mut pending_pings);
+                                    handle_control_msg(&sock, &m_arc, src, msg, &mut state);
                                 }
                             }
                         }
@@ -161,7 +212,9 @@ impl GossipAgent {
                         let expire = suspect_timeout
                             .saturating_mul(2)
                             .max(Duration::from_secs(2));
-                        pending_pings.retain(|_, (_, at)| at.elapsed() < expire);
+                        state
+                            .pending_pings
+                            .retain(|_, (_, at)| at.elapsed() < expire);
                     }
                 }
             })?;
@@ -225,7 +278,7 @@ fn handle_control_msg(
     membership: &MembershipTable,
     src: SocketAddr,
     msg: ControlMsg,
-    pending_pings: &mut HashMap<(SocketAddr, u64), (SocketAddr, Instant)>,
+    state: &mut GossipState,
 ) {
     match msg {
         ControlMsg::Ping {
@@ -234,8 +287,14 @@ fn handle_control_msg(
             sender_desc,
             ..
         } => {
-            // Reject poisoned/spliced descriptors claiming another sender's identity.
+            // Reject poisoned/spliced descriptors claiming another sender's
+            // identity, and require the claimed control endpoint to match the
+            // actual UDP source (with a concrete non-zero port) before direct
+            // membership admission.
             if sender_desc.node_id != from_id {
+                return;
+            }
+            if sender_desc.control_addr.port() == 0 || sender_desc.control_addr != src {
                 return;
             }
             membership.merge_member(sender_desc, true);
@@ -259,7 +318,7 @@ fn handle_control_msg(
             membership.mark_heard(from_id);
             membership.merge_members(members, Some(from_id));
             // Relay liveness to the requester if this Ack answers an indirect PingReq.
-            if let Some((requester, _)) = pending_pings.remove(&(src, seq)) {
+            if let Some((requester, _)) = state.pending_pings.remove(&(src, seq)) {
                 let relay = ControlMsg::Ack {
                     from_id,
                     seq,
@@ -284,6 +343,16 @@ fn handle_control_msg(
             if target.node_id == me.node_id || target_ctrl_addr == src {
                 return;
             }
+            let now = Instant::now();
+            if !state.pingreq_rate.allow(now) {
+                return;
+            }
+            let pending_key = (target_ctrl_addr, seq);
+            if !state.pending_pings.contains_key(&pending_key)
+                && state.pending_pings.len() >= MAX_PENDING_PINGS
+            {
+                return;
+            }
             let ping = ControlMsg::Ping {
                 from_id: me.node_id,
                 seq,
@@ -291,10 +360,13 @@ fn handle_control_msg(
                 sender_desc: me,
             }
             .encode();
-            pending_pings.insert((target_ctrl_addr, seq), (src, Instant::now()));
+            state.pending_pings.insert(pending_key, (src, now));
             send_ctrl_bytes(sock, &ping, target_ctrl_addr);
         }
         ControlMsg::SnapshotReq { seq } => {
+            if !state.snapshot_rate.allow(Instant::now()) {
+                return;
+            }
             let resp = ControlMsg::SnapshotResp {
                 seq,
                 epoch: membership.epoch(),
@@ -303,8 +375,9 @@ fn handle_control_msg(
             .encode();
             send_ctrl_bytes(sock, &resp, src);
         }
-        ControlMsg::SnapshotResp { members, .. } => {
-            membership.merge_members(members, None);
+        ControlMsg::SnapshotResp { .. } => {
+            // Node gossip never solicits SnapshotResp; ignore unsolicited
+            // datagrams so they cannot poison membership or reflect traffic.
         }
     }
 }
@@ -422,8 +495,8 @@ mod tests {
             epoch: 0,
             sender_desc: spoofed,
         };
-        let mut pending = HashMap::new();
-        handle_control_msg(&sock, &table, src, msg, &mut pending);
+        let mut state = GossipState::new();
+        handle_control_msg(&sock, &table, src, msg, &mut state);
         assert!(
             table.ring_snapshot().get_node(2).is_none(),
             "Ping with mismatched sender identity must be ignored"
@@ -449,13 +522,13 @@ mod tests {
             seq: 1,
             target_ctrl_addr: unknown,
         };
-        let mut pending = HashMap::new();
+        let mut state = GossipState::new();
         handle_control_msg(
             &helper,
             &table,
             "127.0.0.1:50000".parse().unwrap(),
             msg,
-            &mut pending,
+            &mut state,
         );
         let mut buf = [0u8; 1024];
         let err = listener.recv_from(&mut buf).unwrap_err();
@@ -466,7 +539,7 @@ mod tests {
             ),
             "unknown PingReq target must not be probed"
         );
-        assert!(pending.is_empty());
+        assert!(state.pending_pings.is_empty());
     }
 
     #[test]
@@ -492,7 +565,7 @@ mod tests {
         let target_desc = desc(2, target_sock.local_addr().unwrap());
         helper_table.merge_member(target_desc.clone(), false);
 
-        let mut pending = HashMap::new();
+        let mut state = GossipState::new();
         let pr = ControlMsg::PingReq {
             from_id: 3,
             seq: 42,
@@ -503,7 +576,7 @@ mod tests {
             &helper_table,
             requester.local_addr().unwrap(),
             pr,
-            &mut pending,
+            &mut state,
         );
 
         // Target receives the helper's Ping and replies with an Ack to the helper.
@@ -542,7 +615,7 @@ mod tests {
         let (n, from) = helper_sock.recv_from(&mut hbuf).unwrap();
         assert_eq!(from, target_sock.local_addr().unwrap());
         let ack = ControlMsg::decode(&hbuf[..n]).unwrap();
-        handle_control_msg(&helper_sock, &helper_table, from, ack, &mut pending);
+        handle_control_msg(&helper_sock, &helper_table, from, ack, &mut state);
 
         // Requester receives the relayed Ack.
         let mut rbuf = [0u8; 2048];
@@ -555,7 +628,7 @@ mod tests {
             }
             _ => panic!("expected relayed Ack"),
         }
-        assert!(pending.is_empty());
+        assert!(state.pending_pings.is_empty());
     }
 
     #[test]
@@ -629,5 +702,146 @@ mod tests {
         node2.shutdown();
         live.shutdown();
         drop(dead_seed);
+    }
+
+    #[test]
+    fn unsolicited_snapshot_resp_is_ignored_by_node_gossip() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let src = "127.0.0.1:34567".parse().unwrap();
+        let attacker = desc(9, src);
+        let msg = ControlMsg::SnapshotResp {
+            seq: 1,
+            epoch: 99,
+            members: vec![attacker],
+        };
+        let mut state = GossipState::new();
+        handle_control_msg(&sock, &table, src, msg, &mut state);
+        assert!(
+            table.ring_snapshot().get_node(9).is_none(),
+            "unsolicited SnapshotResp must not admit members on node gossip"
+        );
+    }
+
+    #[test]
+    fn spoofed_source_addr_ping_is_rejected() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let claimed: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+        let actual: SocketAddr = "127.0.0.1:40002".parse().unwrap();
+        assert_ne!(claimed, actual);
+        let msg = ControlMsg::Ping {
+            from_id: 2,
+            seq: 1,
+            epoch: 0,
+            sender_desc: desc(2, claimed),
+        };
+        let mut state = GossipState::new();
+        handle_control_msg(&sock, &table, actual, msg, &mut state);
+        assert!(table.ring_snapshot().get_node(2).is_none());
+
+        // Zero-port descriptors are never admitted either.
+        let msg = ControlMsg::Ping {
+            from_id: 3,
+            seq: 1,
+            epoch: 0,
+            sender_desc: desc(3, "127.0.0.1:0".parse().unwrap()),
+        };
+        handle_control_msg(&sock, &table, actual, msg, &mut state);
+        assert!(table.ring_snapshot().get_node(3).is_none());
+
+        // Matching source address + non-zero port is admitted.
+        let msg = ControlMsg::Ping {
+            from_id: 4,
+            seq: 1,
+            epoch: 0,
+            sender_desc: desc(4, actual),
+        };
+        handle_control_msg(&sock, &table, actual, msg, &mut state);
+        assert!(table.ring_snapshot().get_node(4).is_some());
+    }
+
+    #[test]
+    fn snapshot_req_responses_are_rate_limited() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .unwrap();
+        let table = MembershipTable::new(
+            desc(1, server.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let mut state = GossipState::new();
+        let msg = ControlMsg::SnapshotReq { seq: 7 };
+        for _ in 0..200 {
+            handle_control_msg(
+                &server,
+                &table,
+                receiver.local_addr().unwrap(),
+                msg.clone(),
+                &mut state,
+            );
+        }
+        let mut buf = [0u8; 2048];
+        let mut replies = 0usize;
+        while receiver.recv_from(&mut buf).is_ok() {
+            replies += 1;
+        }
+        assert!(replies > 0, "rate-limited snapshot should still reply");
+        assert!(
+            replies <= MAX_SNAPSHOT_RESPONSES_PER_SEC as usize,
+            "snapshot amplification not rate-limited: {replies} replies"
+        );
+    }
+
+    #[test]
+    fn pingreq_pending_pings_is_bounded() {
+        let helper = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = UdpSocket::bind("127.0.0.1:0").unwrap();
+        target
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let table = MembershipTable::new(
+            desc(1, helper.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let target_desc = desc(2, target.local_addr().unwrap());
+        table.merge_member(target_desc.clone(), false);
+        let mut state = GossipState::new();
+        let dummy: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        for i in 0..MAX_PENDING_PINGS {
+            state
+                .pending_pings
+                .insert((dummy, i as u64), (dummy, Instant::now()));
+        }
+        let msg = ControlMsg::PingReq {
+            from_id: 3,
+            seq: 1,
+            target_ctrl_addr: target.local_addr().unwrap(),
+        };
+        handle_control_msg(
+            &helper,
+            &table,
+            "127.0.0.1:50001".parse().unwrap(),
+            msg,
+            &mut state,
+        );
+        assert_eq!(state.pending_pings.len(), MAX_PENDING_PINGS);
+        let mut buf = [0u8; 1024];
+        assert!(
+            target.recv_from(&mut buf).is_err(),
+            "PingReq at pending cap must not send a probe"
+        );
     }
 }

@@ -27,6 +27,7 @@ impl NvmeStripedTier {
     /// resolving to the same directory as the primary (or each other) are
     /// deduplicated so one slab file is never striped onto itself.
     pub fn open(config: NvmeConfig) -> io::Result<Self> {
+        crate::nvme_tier::validate_nvme_config(&config)?;
         let file_name = config
             .path
             .file_name()

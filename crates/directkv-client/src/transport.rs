@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use directkv_core::protocol::{
     tune_tcp_socket, write_vectored_all, DATA_HEADER_LEN, MAX_DP_PAYLOAD, MAX_PREFIX_RESOLVE_BYTES,
@@ -122,20 +122,36 @@ impl Default for ShmRdmaFabric {
     }
 }
 
+/// Default cap on idle pooled connections kept per remote node.
+pub const MAX_IDLE_PER_NODE: usize = 16;
+/// Idle pooled sockets older than this are discarded instead of reused.
+pub const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct PooledConn {
+    stream: TcpStream,
+    idle_since: Instant,
+}
+
 pub struct TcpPool {
-    pools: RwLock<HashMap<SocketAddr, Arc<Mutex<Vec<TcpStream>>>>>,
+    pools: RwLock<HashMap<SocketAddr, Arc<Mutex<Vec<PooledConn>>>>>,
     max_idle_per_node: usize,
+    idle_timeout: Duration,
 }
 
 impl TcpPool {
     pub fn new(max_idle_per_node: usize) -> Self {
+        Self::with_idle_timeout(max_idle_per_node, DEFAULT_POOL_IDLE_TIMEOUT)
+    }
+
+    pub fn with_idle_timeout(max_idle_per_node: usize, idle_timeout: Duration) -> Self {
         Self {
             pools: RwLock::new(HashMap::new()),
             max_idle_per_node,
+            idle_timeout,
         }
     }
 
-    fn get_bucket(&self, addr: SocketAddr) -> Arc<Mutex<Vec<TcpStream>>> {
+    fn get_bucket(&self, addr: SocketAddr) -> Arc<Mutex<Vec<PooledConn>>> {
         if let Some(b) = self.pools.read().get(&addr) {
             return b.clone();
         }
@@ -147,8 +163,17 @@ impl TcpPool {
 
     pub fn checkout(&self, addr: SocketAddr) -> io::Result<TcpStream> {
         let bucket = self.get_bucket(addr);
-        if let Some(s) = bucket.lock().pop() {
-            return Ok(s);
+        loop {
+            let popped = bucket.lock().pop();
+            match popped {
+                Some(conn) => {
+                    if conn.idle_since.elapsed() < self.idle_timeout {
+                        return Ok(conn.stream);
+                    }
+                    // Expired idle socket: drop it and try the next/new one.
+                }
+                None => break,
+            }
         }
         let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
         tune_tcp_socket(&stream, Duration::from_secs(3), Duration::from_secs(3));
@@ -162,8 +187,12 @@ impl TcpPool {
             return;
         };
         let mut g = bucket.lock();
+        g.retain(|c| c.idle_since.elapsed() < self.idle_timeout);
         if g.len() < self.max_idle_per_node {
-            g.push(stream);
+            g.push(PooledConn {
+                stream,
+                idle_since: Instant::now(),
+            });
         }
     }
 
@@ -634,5 +663,57 @@ mod tests {
             pool.pools.read().get(&addr).is_none(),
             "checkin after evict_node must not recreate a pool bucket"
         );
+    }
+
+    #[test]
+    fn expired_idle_pooled_connection_is_not_reused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut c1, _) = listener.accept().unwrap();
+            let _ = c1.set_read_timeout(Some(Duration::from_secs(2)));
+            // Wait until the client drops the expired pooled stream, then
+            // accept the fresh replacement connection and send a marker.
+            let mut byte = [0u8; 1];
+            let _ = c1.read(&mut byte);
+            let (mut c2, _) = listener.accept().unwrap();
+            c2.write_all(b"new").unwrap();
+        });
+        let pool = TcpPool::with_idle_timeout(1, Duration::from_millis(50));
+        let s1 = pool.checkout(addr).expect("first connect");
+        pool.checkin(addr, s1);
+        assert_eq!(pool.get_bucket(addr).lock().len(), 1);
+        std::thread::sleep(Duration::from_millis(90));
+        let mut s2 = pool.checkout(addr).expect("second connect");
+        s2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 3];
+        s2.read_exact(&mut buf)
+            .expect("replacement connection used");
+        assert_eq!(&buf, b"new");
+        assert!(pool.get_bucket(addr).lock().is_empty());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn checkin_bounds_idle_connections_per_node() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut accepted = Vec::new();
+            for _ in 0..5 {
+                accepted.push(listener.accept().unwrap().0);
+            }
+            accepted
+        });
+        let pool = TcpPool::new(2);
+        let mut streams = Vec::new();
+        for _ in 0..5 {
+            streams.push(pool.checkout(addr).expect("connect"));
+        }
+        let _server_streams = server.join().unwrap();
+        for s in streams {
+            pool.checkin(addr, s);
+        }
+        assert_eq!(pool.get_bucket(addr).lock().len(), 2);
     }
 }

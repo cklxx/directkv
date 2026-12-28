@@ -802,4 +802,65 @@ mod tests {
         }
         let _ = std::fs::remove_file(&test_file);
     }
+
+    #[test]
+    fn crc32c_combine_handles_length_bits_at_and_above_48() {
+        let a = 0x1234_5678u32;
+        let b = 0x9ABC_DEF0u32;
+        let bit47 = 1usize << 47;
+
+        // M^(2^48) is M^(2^47) applied twice; old code silently skipped bit 48.
+        let mut shifted48 = a;
+        for _ in 0..2 {
+            shifted48 = crc32c_combine(shifted48, 0, bit47);
+        }
+        assert_eq!(crc32c_combine(a, b, 1usize << 48), shifted48 ^ b);
+        assert_ne!(
+            crc32c_combine(a, 0, 1usize << 48),
+            a,
+            "bit 48 shift must not be silently skipped"
+        );
+
+        // Also exercise higher on-demand matrix-squaring bits.
+        for bit in [49usize, 50usize] {
+            let mut expected_shift = a;
+            for _ in 0..(1usize << (bit - 47)) {
+                expected_shift = crc32c_combine(expected_shift, 0, bit47);
+            }
+            assert_eq!(
+                crc32c_combine(a, b, 1usize << bit),
+                expected_shift ^ b,
+                "combine mismatch at bit {bit}"
+            );
+        }
+
+        // Linearity / identity sanity checks.
+        assert_eq!(crc32c_combine(a, b, 0), a);
+        assert_eq!(crc32c_combine(a, b, 1), crc32c_combine(a, 0, 1) ^ b);
+    }
+
+    #[test]
+    fn open_direct_file_reinitializes_zero_byte_slab_and_rejects_truncated_one() {
+        let base_dir = if std::path::Path::new("/data00").is_dir() {
+            std::path::PathBuf::from("/data00")
+        } else {
+            std::env::temp_dir()
+        };
+        let zero = base_dir.join(format!("dkv_zero_slab_{}.bin", std::process::id()));
+        std::fs::write(&zero, b"").unwrap();
+        let zero_str = zero.to_string_lossy().into_owned();
+        let (fd, _is_direct) = IoUringEngine::open_direct_file(&zero_str, 64 * 1024)
+            .expect("existing 0-byte slab must be re-initialized");
+        assert!(std::fs::metadata(&zero).unwrap().len() >= 64 * 1024);
+        unsafe { libc::close(fd) };
+        let _ = std::fs::remove_file(&zero);
+
+        let trunc = base_dir.join(format!("dkv_trunc_slab_{}.bin", std::process::id()));
+        std::fs::write(&trunc, vec![0xABu8; 4096]).unwrap();
+        let trunc_str = trunc.to_string_lossy().into_owned();
+        let err = IoUringEngine::open_direct_file(&trunc_str, 64 * 1024)
+            .expect_err("existing non-empty truncated slab must still fail closed");
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+        let _ = std::fs::remove_file(&trunc);
+    }
 }

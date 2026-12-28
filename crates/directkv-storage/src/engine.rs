@@ -22,6 +22,10 @@ use crate::striped::NvmeStripedTier;
 const KEY_SHARD_COUNT: usize = 64;
 const L1_RETRY_ATTEMPTS: usize = 8;
 const GET_RETRY_ATTEMPTS: usize = 8;
+/// Generous bound on retained per-key LWW/tombstone state before GC prunes
+/// entries that are absent from L1, L2, and in-flight spills.
+const MAX_KEY_STATES: usize = 1 << 20;
+const KEY_STATE_GC_INTERVAL: u64 = 4096;
 
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
@@ -172,6 +176,8 @@ pub struct StorageEngine {
     /// deletes, and stale-eviction filtering.
     key_states: KeyStateShards,
     next_spill_gen: AtomicU64,
+    /// Mutation counter driving periodic key-state GC checks.
+    key_state_ops: AtomicU64,
     /// Serializes the spiller's NVMe commit against `delete`'s NVMe tombstone
     /// so a late upsert can never land after a delete.
     ///
@@ -393,6 +399,7 @@ impl StorageEngine {
             in_flight_spills,
             key_states,
             next_spill_gen: AtomicU64::new(0),
+            key_state_ops: AtomicU64::new(0),
             commit_gate,
             spill_error,
             eviction_pending: AtomicU64::new(0),
@@ -410,12 +417,75 @@ impl StorageEngine {
 
     fn begin_eviction_handoff(&self) {
         self.eviction_pending.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Advance the eviction epoch only when a slab write actually evicted a
+    /// live victim (not on every NVMe-enabled put).
+    fn note_eviction(&self) {
         self.eviction_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     fn end_eviction_handoff(&self) {
-        self.eviction_epoch.fetch_add(1, Ordering::SeqCst);
         self.eviction_pending.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn maybe_gc_key_states(&self) {
+        let ops = self.key_state_ops.fetch_add(1, Ordering::Relaxed);
+        if ops.is_multiple_of(KEY_STATE_GC_INTERVAL) {
+            let _ = self.gc_key_states_with_cap(MAX_KEY_STATES);
+        }
+    }
+
+    fn key_state_total(&self) -> usize {
+        self.key_states.iter().map(|s| s.lock().len()).sum()
+    }
+
+    /// Bound retained per-key state by evicting entries absent from L1, L2,
+    /// and in-flight spills once the table exceeds `cap`. Non-tombstone
+    /// watermarks are pruned before tombstones; active keys are never dropped.
+    fn gc_key_states_with_cap(&self, cap: usize) -> usize {
+        let total = self.key_state_total();
+        if total <= cap {
+            return 0;
+        }
+        let mut remaining = total - cap;
+        let mut removed = 0usize;
+        for tombstone_phase in [false, true] {
+            if remaining == 0 {
+                break;
+            }
+            for shard in self.key_states.iter() {
+                if remaining == 0 {
+                    break;
+                }
+                let mut states = shard.lock();
+                let mut candidates: Vec<(u64, BlockKey)> = states
+                    .iter()
+                    .filter(|(_, st)| st.tombstone_ts.is_some() == tombstone_phase)
+                    .map(|(k, st)| (st.last_hlc, *k))
+                    .collect();
+                candidates.sort_unstable_by_key(|&(hlc, k)| (hlc, k.lo, k.hi));
+                for (_, k) in candidates {
+                    if remaining == 0 {
+                        break;
+                    }
+                    if self.slab.lookup_hint(k).is_some() {
+                        continue;
+                    }
+                    if self.in_flight_spills.read().contains_key(&k) {
+                        continue;
+                    }
+                    if self.nvme.as_ref().is_some_and(|n| n.contains(k)) {
+                        continue;
+                    }
+                    if states.remove(&k).is_some() {
+                        removed += 1;
+                        remaining -= 1;
+                    }
+                }
+            }
+        }
+        removed
     }
 
     fn enqueue_evicted(&self, evicted: Vec<EvictedBlock>) {
@@ -491,6 +561,9 @@ impl StorageEngine {
             let evicted = std::mem::take(&mut res.evicted);
             (res, evicted)
         };
+        if !evicted.is_empty() {
+            self.note_eviction();
+        }
         #[cfg(test)]
         if !evicted.is_empty() {
             let hook = self.eviction_gap_hook.lock().clone();
@@ -502,6 +575,7 @@ impl StorageEngine {
         if capture {
             self.end_eviction_handoff();
         }
+        self.maybe_gc_key_states();
         Ok(res)
     }
 
@@ -595,16 +669,34 @@ impl StorageEngine {
                 }
             }
 
+            // Retry across an in-progress eviction handoff, and retry if
+            // any eviction occurred since our L1 miss. This fence applies to
+            // BOTH L2/in-flight hits and misses so a stale L2 copy can never
+            // be returned or promoted during/after an eviction handoff.
+            if self.eviction_pending.load(Ordering::SeqCst) != 0 {
+                while self.eviction_pending.load(Ordering::SeqCst) != 0 {
+                    thread::yield_now();
+                }
+                continue;
+            }
+            if self.eviction_epoch.load(Ordering::SeqCst) != eviction_epoch_before {
+                continue;
+            }
+
             match source {
                 Some((crc, hlc_ts)) => {
                     let promoted = {
                         let shard = &self.key_states[key_shard_idx(key)];
                         let mut states = shard.lock();
-                        let (cur_gen, cur_tomb) = match states.get(&key) {
-                            Some(s) => (s.gen, s.tombstone_ts.is_some()),
-                            None => (0u64, false),
+                        let (cur_gen, cur_tomb_ts, cur_last_hlc) = match states.get(&key) {
+                            Some(s) => (s.gen, s.tombstone_ts, s.last_hlc),
+                            None => (0u64, None, 0u64),
                         };
-                        if cur_gen != miss_gen || cur_tomb {
+                        let stale = cur_gen != miss_gen
+                            || cur_tomb_ts.is_some()
+                            || hlc_ts < cur_last_hlc
+                            || cur_tomb_ts.is_some_and(|ts| ts >= hlc_ts);
+                        if stale {
                             None // Stale source: discard promotion and retry L1.
                         } else {
                             if capture {
@@ -636,7 +728,11 @@ impl StorageEngine {
                         }
                     };
                     if let Some((pr, evicted, handoff)) = promoted {
+                        let did_evict = !evicted.is_empty();
                         self.enqueue_evicted(evicted);
+                        if did_evict {
+                            self.note_eviction();
+                        }
                         if handoff {
                             self.end_eviction_handoff();
                         }
@@ -653,19 +749,16 @@ impl StorageEngine {
                     continue;
                 }
                 None => {
-                    let (cur_gen, cur_tomb) = {
+                    let (cur_gen, cur_tomb_ts) = {
                         let shard = self.key_states[key_shard_idx(key)].lock();
                         match shard.get(&key) {
-                            Some(s) => (s.gen, s.tombstone_ts.is_some()),
-                            None => (0u64, false),
+                            Some(s) => (s.gen, s.tombstone_ts),
+                            None => (0u64, None),
                         }
                     };
-                    if cur_gen != miss_gen || cur_tomb {
+                    if cur_gen != miss_gen || cur_tomb_ts.is_some() {
                         continue;
                     }
-                    // Retry across an in-progress eviction handoff instead of
-                    // returning a false miss for a victim not yet published to
-                    // `in_flight_spills`.
                     if self.eviction_pending.load(Ordering::SeqCst) != 0 {
                         while self.eviction_pending.load(Ordering::SeqCst) != 0 {
                             thread::yield_now();
@@ -758,6 +851,7 @@ impl StorageEngine {
         let d1 = self.slab.delete(key, hlc_ts);
         let d_inf = self.in_flight_spills.write().remove(&key).is_some();
         drop(states);
+        self.maybe_gc_key_states();
         Ok(had_value || d1 || d_inf || d2)
     }
 
@@ -1376,9 +1470,9 @@ mod tests {
             engine.slab.base_mut_ptr().add(
                 engine.slab.superblock().data_offset as usize
                     + pr.slot_idx as usize * engine.slab.slot_stride(),
-            ) as *mut directkv_core::SlotHeader
+            ) as *const directkv_core::SlotHeader
         };
-        let header = unsafe { &mut *hdr_ptr };
+        let header = unsafe { &*hdr_ptr };
         let prev = header.ver_begin.load(Ordering::Relaxed);
         header.ver_begin.store(prev | 1, Ordering::SeqCst);
         let err = engine
@@ -1535,5 +1629,180 @@ mod tests {
         .err()
         .expect("nvme max_payload_len < slab max_payload_len must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn p0_1_stale_l2_copy_cannot_defeat_eviction_handoff() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 1, 1);
+        let key = test_key(120);
+        let old_payload = test_payload(120, 256);
+        let new_payload = test_payload(121, 256);
+        // Put old version, evict it to L2, and flush so L2 holds old payload.
+        engine.put(key, &old_payload, None, 100).unwrap();
+        engine
+            .put(test_key(121), &test_payload(122, 256), None, 101)
+            .unwrap();
+        engine.flush_spills().unwrap();
+        {
+            let st = fake.state.lock().unwrap();
+            let stored = st.store.get(&key).expect("old value on L2");
+            assert_eq!(stored.0, old_payload);
+            assert_eq!(stored.2, 100);
+        }
+        assert!(engine.slab.lookup_hint(key).is_none());
+
+        // Newer version lives in L1 while L2 still holds the stale old copy.
+        engine.put(key, &new_payload, None, 200).unwrap();
+        assert!(engine.slab.lookup_hint(key).is_some());
+
+        // Evict the newer L1 copy and pause inside the eviction handoff gap.
+        let hook = EvictionGapHook::new();
+        *engine.eviction_gap_hook.lock() = Some(hook.clone());
+        let other = test_key(122);
+        let other_payload = test_payload(123, 256);
+        let writer_engine = engine.clone();
+        let writer = thread::spawn(move || writer_engine.put(other, &other_payload, None, 300));
+        assert!(
+            hook.wait_until_reached(Duration::from_secs(2)),
+            "writer must reach the eviction handoff gap"
+        );
+
+        // During the gap K is cleared from L1, not yet published to
+        // in_flight_spills, and L2 still returns the stale old copy.
+        let reader_engine = engine.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let res = reader_engine.get(key, &mut buf);
+            let _ = tx.send((res, buf));
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "get returned stale L2 copy during eviction handoff"
+        );
+
+        hook.release();
+        writer.join().unwrap().expect("writer put");
+        let (res, buf) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("get completes after handoff closes");
+        let gr = res.expect("get ok").expect("key visible");
+        assert_eq!(buf, new_payload, "must return newer value, not stale L2");
+        assert_eq!(gr.hlc_ts, 200);
+
+        let mut again = Vec::new();
+        let gr2 = engine.get(key, &mut again).unwrap().unwrap();
+        assert_eq!(again, new_payload, "L1 must not be poisoned by stale L2");
+        assert_eq!(gr2.hlc_ts, 200);
+        assert!(!gr2.promoted_from_nvme);
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn p0_1_stale_l2_lower_hlc_is_never_promoted_over_key_state() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 1, 1);
+        let key = test_key(125);
+        let old_payload = test_payload(125, 256);
+        let new_payload = test_payload(126, 256);
+        engine.put(key, &old_payload, None, 100).unwrap();
+        engine
+            .put(test_key(126), &test_payload(127, 256), None, 101)
+            .unwrap();
+        engine.flush_spills().unwrap();
+        engine.put(key, &new_payload, None, 200).unwrap();
+        assert!(engine.slab.lookup_hint(key).is_some());
+        // Force an L1 miss without touching engine key state: key_state
+        // still records last_hlc=200 while L2 only holds the stale hlc=100.
+        assert!(engine.slab.delete(key, u64::MAX));
+
+        let mut buf = Vec::new();
+        let res = engine.get(key, &mut buf);
+        assert!(
+            res.is_err(),
+            "stale L2 copy with hlc < last_hlc must never be returned: {:?}",
+            res.map(|o| o.map(|g| g.hlc_ts))
+        );
+        assert!(
+            engine.slab.lookup_hint(key).is_none(),
+            "stale L2 copy must never be promoted into L1"
+        );
+    }
+
+    #[test]
+    fn p2_1_put_without_eviction_does_not_bump_eviction_epoch() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake, 4, 4);
+        let epoch0 = engine.eviction_epoch.load(Ordering::SeqCst);
+        for i in 0..3 {
+            engine
+                .put(
+                    test_key(130 + i),
+                    &test_payload(130 + i, 256),
+                    None,
+                    i as u64 + 1,
+                )
+                .unwrap();
+        }
+        assert_eq!(engine.eviction_epoch.load(Ordering::SeqCst), epoch0);
+        // Update in place (no eviction) must also not bump the epoch.
+        engine
+            .put(test_key(130), &test_payload(140, 256), None, 50)
+            .unwrap();
+        assert_eq!(engine.eviction_epoch.load(Ordering::SeqCst), epoch0);
+        // Force a real eviction.
+        for i in 0..8 {
+            engine
+                .put(
+                    test_key(150 + i),
+                    &test_payload(150 + i, 256),
+                    None,
+                    100 + i as u64,
+                )
+                .unwrap();
+        }
+        assert!(
+            engine.eviction_epoch.load(Ordering::SeqCst) > epoch0,
+            "actual eviction must advance eviction_epoch"
+        );
+    }
+
+    #[test]
+    fn p2_4_key_state_gc_bounds_absent_entries_and_preserves_active_lww() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake, 16, 4);
+        let active = test_key(170);
+        let active_val = test_payload(170, 256);
+        engine.put(active, &active_val, None, 500).unwrap();
+        for i in 0..40 {
+            let k = test_key(200 + i);
+            engine
+                .put(k, &test_payload(200 + i, 256), None, 100 + i as u64)
+                .unwrap();
+            engine.delete(k, 200 + i as u64).unwrap();
+        }
+        let before = engine.key_state_total();
+        assert!(before >= 41, "expected retained states, got {before}");
+        let removed = engine.gc_key_states_with_cap(4);
+        assert!(removed > 0, "over-cap GC must remove absent states");
+        assert!(
+            engine.key_state_total() <= 4,
+            "GC must bring table under cap"
+        );
+        // Active key's LWW state must survive and still reject stale puts.
+        let mut buf = Vec::new();
+        let gr = engine.get(active, &mut buf).unwrap().expect("active key");
+        assert_eq!(buf, active_val);
+        assert_eq!(gr.hlc_ts, 500);
+        assert!(
+            !engine
+                .put(active, &test_payload(171, 256), None, 400)
+                .unwrap()
+                .applied
+        );
+        let gr = engine.get(active, &mut buf).unwrap().expect("active key");
+        assert_eq!(gr.hlc_ts, 500);
+        assert_eq!(buf, active_val);
     }
 }

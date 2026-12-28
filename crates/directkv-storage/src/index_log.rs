@@ -73,10 +73,6 @@ impl IndexRecord {
         }
     }
 
-    pub fn delete(seq: u64, key: BlockKey) -> Self {
-        Self::delete_hlc(seq, key, 0)
-    }
-
     pub fn delete_hlc(seq: u64, key: BlockKey, hlc_ts: u64) -> Self {
         Self {
             seq,
@@ -197,14 +193,19 @@ fn tmp_path_for(slab: &Path) -> PathBuf {
     slab.with_file_name(format!("{}.idx.snap.tmp", name))
 }
 
-fn record_flags(rec: &IndexRecord) -> u32 {
-    if rec.delete {
+#[inline]
+fn encode_flags(delete: bool, evict: bool) -> u32 {
+    if delete {
         FLAG_DELETE
-    } else if rec.evict {
+    } else if evict {
         FLAG_EVICT
     } else {
         FLAG_UPSERT
     }
+}
+
+fn record_flags(rec: &IndexRecord) -> u32 {
+    encode_flags(rec.delete, rec.evict)
 }
 
 pub fn encode_record(rec: &IndexRecord) -> [u8; RECORD_LEN] {
@@ -558,13 +559,7 @@ impl IndexLog {
         body.extend_from_slice(&self.last_seq.to_le_bytes());
         body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
         for e in entries {
-            let flags = if e.delete {
-                FLAG_DELETE
-            } else if e.evict {
-                FLAG_EVICT
-            } else {
-                FLAG_UPSERT
-            };
+            let flags = encode_flags(e.delete, e.evict);
             body.extend_from_slice(&e.key.lo.to_le_bytes());
             body.extend_from_slice(&e.key.hi.to_le_bytes());
             body.extend_from_slice(&e.disk_slot.to_le_bytes());

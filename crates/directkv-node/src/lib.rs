@@ -33,6 +33,8 @@ pub struct NodeConfig {
     pub nvme_dirs: Vec<PathBuf>,
     pub nvme_slots: usize,
     pub remove_nvme_on_drop: bool,
+    /// Idle data-plane connections are closed after this duration.
+    pub data_idle_timeout: Duration,
 }
 
 impl NodeConfig {
@@ -52,6 +54,7 @@ impl NodeConfig {
             nvme_dirs: Vec::new(),
             nvme_slots: num_slots * 2,
             remove_nvme_on_drop: true,
+            data_idle_timeout: crate::data_server::DEFAULT_IDLE_TIMEOUT,
         }
     }
 }
@@ -112,7 +115,12 @@ impl DirectKvNode {
         };
         let rkey = ib_mr.as_ref().map(|m| m.rkey).unwrap_or(storage.slab.rkey);
 
-        let data_server = DataServer::start(cfg.data_addr, storage.clone(), cfg.node_id)?;
+        let data_server = DataServer::start_with_idle_timeout(
+            cfg.data_addr,
+            storage.clone(),
+            cfg.node_id,
+            cfg.data_idle_timeout,
+        )?;
 
         let descriptor = NodeDescriptor {
             node_id: cfg.node_id,

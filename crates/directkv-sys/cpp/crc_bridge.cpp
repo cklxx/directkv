@@ -35,8 +35,9 @@ constexpr int kMaxPow2Bits = 48;
 
 struct PrecomputedCrcTables {
     uint32_t pow2_nibble[kMaxPow2Bits][8][16];
-    uint32_t stripe_1x_nibble[8][16]; // M^{4096}
-    uint32_t stripe_2x_nibble[8][16]; // M^{8192}
+    // Raw row-matrix for M^{2^(kMaxPow2Bits-1)} so shifts beyond the table
+    // range can be derived on demand via GF(2) matrix squaring.
+    uint32_t top_matrix[32];
 
     static void fill_nibble_table(uint32_t out[8][16], const uint32_t mat[32]) {
         for (int nib = 0; nib < 8; ++nib) {
@@ -72,13 +73,12 @@ struct PrecomputedCrcTables {
         std::memcpy(cur, even, sizeof(cur));
         for (int k = 0; k < kMaxPow2Bits; ++k) {
             fill_nibble_table(pow2_nibble[k], cur);
+            if (k == kMaxPow2Bits - 1) {
+                std::memcpy(top_matrix, cur, sizeof(top_matrix));
+            }
             gf2_matrix_square(next, cur);
             std::memcpy(cur, next, sizeof(cur));
         }
-
-        // kStripeBytes = 4096 = 2^12, 2*kStripeBytes = 8192 = 2^13
-        std::memcpy(stripe_1x_nibble, pow2_nibble[12], sizeof(stripe_1x_nibble));
-        std::memcpy(stripe_2x_nibble, pow2_nibble[13], sizeof(stripe_2x_nibble));
     }
 };
 
@@ -198,8 +198,9 @@ uint32_t dkv_crc32c_hw(uint32_t init_crc, const uint8_t* data, size_t len) {
                 s0 = _mm_crc32_u64(s0, a7);       s1 = _mm_crc32_u64(s1, b7);       s2 = _mm_crc32_u64(s2, c7);
             }
 
-            raw = apply_nibble_table(tbls.stripe_2x_nibble, static_cast<uint32_t>(s0))
-                ^ apply_nibble_table(tbls.stripe_1x_nibble, static_cast<uint32_t>(s1))
+            // kStripeBytes = 4096 = 2^12, 2*kStripeBytes = 8192 = 2^13.
+            raw = apply_nibble_table(tbls.pow2_nibble[13], static_cast<uint32_t>(s0))
+                ^ apply_nibble_table(tbls.pow2_nibble[12], static_cast<uint32_t>(s1))
                 ^ static_cast<uint32_t>(s2);
 
             p += kStripeBytes * 3;
@@ -267,8 +268,9 @@ uint32_t dkv_memcpy_crc32c(uint8_t* dst, const uint8_t* src, size_t len, int non
                 }
             }
 
-            raw = apply_nibble_table(tbls.stripe_2x_nibble, static_cast<uint32_t>(s0))
-                ^ apply_nibble_table(tbls.stripe_1x_nibble, static_cast<uint32_t>(s1))
+            // kStripeBytes = 4096 = 2^12, 2*kStripeBytes = 8192 = 2^13.
+            raw = apply_nibble_table(tbls.pow2_nibble[13], static_cast<uint32_t>(s0))
+                ^ apply_nibble_table(tbls.pow2_nibble[12], static_cast<uint32_t>(s1))
                 ^ static_cast<uint32_t>(s2);
 
             s += kStripeBytes * 3;
@@ -299,6 +301,18 @@ uint32_t dkv_crc32c_combine(uint32_t crc_a, uint32_t crc_b, size_t len_b) {
         int bit = __builtin_ctzll(rem);
         if (bit < kMaxPow2Bits) {
             acc = apply_nibble_table(tbls.pow2_nibble[bit], acc);
+        } else {
+            // Derive M^{2^bit} on demand by repeated GF(2) squaring from the
+            // highest precomputed matrix (no silent skip for huge lengths).
+            uint32_t mat[32];
+            uint32_t next[32];
+            std::memcpy(mat, tbls.top_matrix, sizeof(mat));
+            int steps = bit - (kMaxPow2Bits - 1);
+            for (int s = 0; s < steps; ++s) {
+                gf2_matrix_square(next, mat);
+                std::memcpy(mat, next, sizeof(mat));
+            }
+            acc = gf2_matrix_times(mat, acc);
         }
         rem &= (rem - 1);
     }

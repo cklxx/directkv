@@ -13,16 +13,19 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use directkv_core::slab::align_up;
-use directkv_core::{BlockKey, CrcBridgeManifest};
+use directkv_core::slab::{align_up, checked_align_up};
+use directkv_core::BlockKey;
 use directkv_sys::{memcpy_crc32c_raw, DkvIoCqe, DkvIoReq, IoUringEngine, OwnedMemRegion};
 use parking_lot::{Mutex, RwLock};
 
 use crate::index_log::{self, IndexLog, IndexRecord, SnapshotEntry};
 
 const NVME_SLOT_MAGIC: u32 = 0x4E56_4D45; // "NVME"
+/// Generous bound on retained LWW watermarks/tombstones before pruning
+/// entries that no longer back a live NVMe index slot.
+const MAX_LWW_STATES: usize = 1 << 20;
 
 /// Payload offset inside each page-aligned slot (header occupies the first 4 KiB).
 pub const PAYLOAD_OFFSET: usize = DISK_HEADER_OFFSET;
@@ -155,6 +158,8 @@ pub struct NvmeTier {
     total_bytes_read: AtomicU64,
     compact_errors: AtomicU64,
     slot_evictions: AtomicU64,
+    /// Set after a fatal io_uring submit failure; mutations fail closed.
+    io_dead: AtomicBool,
 }
 
 unsafe impl Send for NvmeTier {}
@@ -307,24 +312,164 @@ fn clear_slot_for_key(slot_keys: &mut [Option<BlockKey>], entry: NvmeIndexEntry,
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct NvmeGeometry {
+    slot_bytes: usize,
+    prealloc_bytes: u64,
+    batch_cap: usize,
+    dma_bytes: usize,
+}
+
+fn compute_geometry(config: &NvmeConfig) -> io::Result<NvmeGeometry> {
+    let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg.to_string());
+    if config.max_payload_len == 0
+        || config.max_payload_len > (u32::MAX as usize) - DISK_HEADER_OFFSET
+    {
+        return Err(invalid("nvme max_payload_len out of range"));
+    }
+    if config.num_slots == 0 || config.num_slots > u32::MAX as usize {
+        return Err(invalid("nvme num_slots out of range"));
+    }
+    let raw_slot = DISK_HEADER_OFFSET
+        .checked_add(config.max_payload_len)
+        .ok_or_else(|| invalid("nvme slot size overflow"))?;
+    let slot_bytes =
+        checked_align_up(raw_slot, 4096).ok_or_else(|| invalid("nvme slot alignment overflow"))?;
+    if slot_bytes == 0 || slot_bytes > u32::MAX as usize {
+        return Err(invalid("nvme slot_bytes out of range"));
+    }
+    let prealloc_bytes = (slot_bytes as u64)
+        .checked_mul(config.num_slots as u64)
+        .ok_or_else(|| invalid("nvme slab prealloc overflow"))?;
+    if prealloc_bytes > i64::MAX as u64 {
+        return Err(invalid("nvme slab prealloc exceeds off_t"));
+    }
+    let qd = config.queue_depth.clamp(8, 256);
+    let batch_cap = (qd as usize).min(64);
+    let dma_bytes = slot_bytes
+        .checked_mul(batch_cap)
+        .ok_or_else(|| invalid("nvme dma pool size overflow"))?;
+    Ok(NvmeGeometry {
+        slot_bytes,
+        prealloc_bytes,
+        batch_cap,
+        dma_bytes,
+    })
+}
+
+/// Validate all NVMe config geometry with checked arithmetic before touching
+/// the filesystem or allocating any buffers.
+pub(crate) fn validate_nvme_config(config: &NvmeConfig) -> io::Result<()> {
+    compute_geometry(config).map(|_| ())
+}
+
+fn read_disk_slot_hlc(
+    fd: i32,
+    slot_bytes: usize,
+    slot: u32,
+    key: BlockKey,
+    max_payload_len: usize,
+    scratch: &OwnedMemRegion,
+) -> Option<u64> {
+    if slot_bytes == 0 {
+        return None;
+    }
+    let offset = (slot as u64).checked_mul(slot_bytes as u64)?;
+    let len = 4096usize;
+    if scratch.len() < len {
+        return None;
+    }
+    let buf = scratch.as_ptr() as *mut libc::c_void;
+    let mut done = 0usize;
+    while done < len {
+        let rc = unsafe {
+            libc::pread(
+                fd,
+                (buf as *mut u8).add(done) as *mut libc::c_void,
+                len - done,
+                offset.checked_add(done as u64)? as libc::off_t,
+            )
+        };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if rc == 0 {
+            return None;
+        }
+        done += rc as usize;
+    }
+    let hdr = unsafe { *(scratch.as_ptr() as *const DiskSlotHeader) };
+    if hdr.magic != NVME_SLOT_MAGIC
+        || hdr.key_lo != key.lo
+        || hdr.key_hi != key.hi
+        || hdr.payload_len as usize > max_payload_len
+    {
+        return None;
+    }
+    Some(hdr.hlc_ts)
+}
+
+fn gc_lww_with_cap(
+    index: &HashMap<BlockKey, NvmeIndexEntry>,
+    lww: &mut HashMap<BlockKey, LwwState>,
+    cap: usize,
+) -> usize {
+    if lww.len() <= cap {
+        return 0;
+    }
+    let mut excess = lww.len() - cap;
+    let mut candidates: Vec<(u64, u64, u64, BlockKey)> = lww
+        .iter()
+        .filter(|(k, _)| !index.contains_key(k))
+        .map(|(k, st)| (st.last_hlc, k.lo, k.hi, *k))
+        .collect();
+    candidates.sort_unstable_by_key(|&(hlc, lo, hi, _)| (hlc, lo, hi));
+    let mut removed = 0usize;
+    for (_, _, _, k) in candidates {
+        if excess == 0 {
+            break;
+        }
+        if lww.remove(&k).is_some() {
+            removed += 1;
+            excess -= 1;
+        }
+    }
+    removed
+}
+
 impl NvmeTier {
     pub fn open(config: NvmeConfig) -> io::Result<Self> {
-        if config.num_slots == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "empty NVMe ring",
-            ));
-        }
+        let geom = compute_geometry(&config)?;
         if let Some(parent) = config.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let slot_bytes = align_up(DISK_HEADER_OFFSET + config.max_payload_len, 4096);
-        let prealloc_bytes = (slot_bytes as u64) * (config.num_slots as u64);
         let path_str = config
             .path
             .to_str()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-utf8 path"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-utf8 path"))?
+            .to_string();
+        let (fd, is_direct) = IoUringEngine::open_direct_file(&path_str, geom.prealloc_bytes)?;
+        match Self::open_with_fd(config, fd, is_direct, geom) {
+            Ok(tier) => Ok(tier),
+            Err(e) => {
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                }
+                Err(e)
+            }
+        }
+    }
 
+    fn open_with_fd(
+        config: NvmeConfig,
+        fd: i32,
+        is_direct: bool,
+        geom: NvmeGeometry,
+    ) -> io::Result<Self> {
+        let slot_bytes = geom.slot_bytes;
         // Replay the crash-safe index log + snapshot before serving reads.
         let (index_log, replayed) = IndexLog::recover(&config.path, config.snapshot_every)?;
         let mut index = HashMap::with_capacity(replayed.snapshot.len() + replayed.ops.len());
@@ -338,6 +483,34 @@ impl NvmeTier {
                 ));
             }
             Ok(())
+        };
+        // Legacy V1 snapshot/log records carry no HLC. Seed it from the
+        // on-disk DiskSlotHeader when available so stale puts/deletes are
+        // still ordered correctly after upgrade.
+        let needs_disk_hlc = replayed
+            .snapshot
+            .iter()
+            .any(|e| !e.delete && !e.evict && e.hlc_ts == 0)
+            || replayed
+                .ops
+                .iter()
+                .any(|e| !e.delete && !e.evict && e.hlc_ts == 0);
+        let hdr_scratch = if needs_disk_hlc {
+            OwnedMemRegion::alloc_ddr(4096, config.numa_node, false).ok()
+        } else {
+            None
+        };
+        let resolve_hlc = |hlc: u64, slot: u32, key: BlockKey| -> u64 {
+            if hlc != 0 {
+                return hlc;
+            }
+            match hdr_scratch.as_ref() {
+                Some(scratch) => {
+                    read_disk_slot_hlc(fd, slot_bytes, slot, key, config.max_payload_len, scratch)
+                        .unwrap_or(0)
+                }
+                None => 0,
+            }
         };
         for e in &replayed.snapshot {
             if e.delete {
@@ -355,16 +528,17 @@ impl NvmeTier {
                 st.last_hlc = st.last_hlc.max(e.hlc_ts);
             } else {
                 validate(e.disk_slot, e.payload_len)?;
+                let hlc_ts = resolve_hlc(e.hlc_ts, e.disk_slot, e.key);
                 let _ = apply_upsert(
                     &mut index,
                     &mut slot_keys,
                     e.key,
                     e.disk_slot,
                     e.payload_len,
-                    e.hlc_ts,
+                    hlc_ts,
                 );
                 let st = lww.entry(e.key).or_default();
-                st.last_hlc = st.last_hlc.max(e.hlc_ts);
+                st.last_hlc = st.last_hlc.max(hlc_ts);
                 st.tombstone_ts = None;
             }
         }
@@ -384,19 +558,22 @@ impl NvmeTier {
                 st.last_hlc = st.last_hlc.max(op.hlc_ts);
             } else {
                 validate(op.disk_slot, op.payload_len)?;
+                let hlc_ts = resolve_hlc(op.hlc_ts, op.disk_slot, op.key);
                 let _ = apply_upsert(
                     &mut index,
                     &mut slot_keys,
                     op.key,
                     op.disk_slot,
                     op.payload_len,
-                    op.hlc_ts,
+                    hlc_ts,
                 );
                 let st = lww.entry(op.key).or_default();
-                st.last_hlc = st.last_hlc.max(op.hlc_ts);
+                st.last_hlc = st.last_hlc.max(hlc_ts);
                 st.tombstone_ts = None;
             }
         }
+        drop(hdr_scratch);
+        gc_lww_with_cap(&index, &mut lww, MAX_LWW_STATES);
 
         let mut free_slots: Vec<usize> = (0..config.num_slots)
             .filter(|&slot| slot_keys[slot].is_none())
@@ -412,11 +589,9 @@ impl NvmeTier {
             }
         }
 
-        let (fd, is_direct) = IoUringEngine::open_direct_file(path_str, prealloc_bytes)?;
         let qd = config.queue_depth.clamp(8, 256);
-        let batch_cap = (qd as usize).min(64);
         let ring = IoUringEngine::new(qd)?;
-        let dma_pool = OwnedMemRegion::alloc_ddr(slot_bytes * batch_cap, config.numa_node, false)?;
+        let dma_pool = OwnedMemRegion::alloc_ddr(geom.dma_bytes, config.numa_node, false)?;
 
         Ok(Self {
             log: Mutex::new(index_log),
@@ -429,7 +604,7 @@ impl NvmeTier {
             worker: Mutex::new(RingWorker {
                 ring,
                 dma_pool,
-                batch_cap,
+                batch_cap: geom.batch_cap,
                 free_slots,
                 slot_age,
                 age_clock,
@@ -441,6 +616,7 @@ impl NvmeTier {
             total_bytes_read: AtomicU64::new(0),
             compact_errors: AtomicU64::new(0),
             slot_evictions: AtomicU64::new(0),
+            io_dead: AtomicBool::new(false),
         })
     }
 
@@ -458,9 +634,18 @@ impl NvmeTier {
         self.slot_bytes
     }
 
-    /// True if the underlying index log was poisoned by a prior I/O failure.
+    /// True if the underlying index log or io_uring tier was poisoned by a
+    /// prior I/O failure.
     pub fn is_poisoned(&self) -> bool {
-        self.log.lock().is_poisoned()
+        self.io_dead.load(Ordering::Acquire) || self.log.lock().is_poisoned()
+    }
+
+    fn mark_io_dead(&self) {
+        self.io_dead.store(true, Ordering::SeqCst);
+    }
+
+    fn io_dead_error() -> io::Error {
+        io::Error::other("nvme io tier poisoned after prior io_uring failure")
     }
 
     pub fn stats(&self) -> NvmeStats {
@@ -532,6 +717,9 @@ impl NvmeTier {
 
     /// Write a batch of KV blocks to NVMe in a single `io_uring_enter` syscall with `O_DIRECT`.
     pub fn write_batch(&self, items: &[NvmeBatchItem<'_>]) -> io::Result<usize> {
+        if self.io_dead.load(Ordering::Acquire) {
+            return Err(Self::io_dead_error());
+        }
         let mut log = self.log.lock();
         if log.is_poisoned() {
             return Err(io::Error::other(
@@ -610,17 +798,16 @@ impl NvmeTier {
                         "nvme ingress CRC mismatch",
                     ));
                 }
-                let manifest = CrcBridgeManifest::from_contiguous(item.payload, 65536);
-                debug_assert_eq!(manifest.whole_crc32c, crc);
+                let subchunk_count = item.payload.len().div_ceil(65536) as u32;
                 let hdr = DiskSlotHeader {
                     magic: NVME_SLOT_MAGIC,
                     payload_len: item.payload.len() as u32,
                     key_lo: item.key.lo,
                     key_hi: item.key.hi,
                     payload_crc32c: crc,
-                    subchunk_count: manifest.sub_crcs.len() as u32,
+                    subchunk_count,
                     hlc_ts: item.hlc_ts,
-                    bridge_whole_crc: manifest.whole_crc32c,
+                    bridge_whole_crc: crc,
                     pad: 0,
                 };
                 unsafe {
@@ -747,10 +934,12 @@ impl NvmeTier {
                 Ok(d) if d == reqs.len() => d,
                 Ok(_) => {
                     rollback_slots(&mut guard);
+                    self.mark_io_dead();
                     return Err(io::Error::other("short io_uring write completion"));
                 }
                 Err(e) => {
                     rollback_slots(&mut guard);
+                    self.mark_io_dead();
                     return Err(e);
                 }
             };
@@ -775,6 +964,7 @@ impl NvmeTier {
             })();
             if let Err(e) = cqe_check {
                 rollback_slots(&mut guard);
+                self.mark_io_dead();
                 return Err(e);
             }
 
@@ -839,6 +1029,10 @@ impl NvmeTier {
             drop(guard);
             cursor += chunk_len;
 
+            {
+                let idx_map = self.index.read();
+                gc_lww_with_cap(&idx_map, &mut lww, MAX_LWW_STATES);
+            }
             self.compact_if_needed(&mut log, &lww);
         }
         Ok(written)
@@ -846,6 +1040,9 @@ impl NvmeTier {
 
     /// Read a single KV block from NVMe via `io_uring` `O_DIRECT` and verify end-to-end CRC32C.
     pub fn read_one(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<Option<(u32, u64)>> {
+        if self.io_dead.load(Ordering::Acquire) {
+            return Err(Self::io_dead_error());
+        }
         let mut guard = self.worker.lock();
         let entry = match self.index.read().get(&key).copied() {
             Some(e) => e,
@@ -863,9 +1060,12 @@ impl NvmeTier {
             pad: [0; 7],
         }];
         let mut cqe = [DkvIoCqe::default(); 1];
-        submit_batch(&mut guard, &req, &mut cqe, |_, _| {
+        if let Err(e) = submit_batch(&mut guard, &req, &mut cqe, |_, _| {
             io::Error::from_raw_os_error(libc::EIO)
-        })?;
+        }) {
+            self.mark_io_dead();
+            return Err(e);
+        }
         validate_cqe_user_data(&cqe[0], req.len())?;
         if cqe[0].res < 0 {
             return Err(io::Error::from_raw_os_error(-cqe[0].res));
@@ -903,6 +1103,9 @@ impl NvmeTier {
         keys: &[BlockKey],
         scratch: &mut Vec<u8>,
     ) -> io::Result<(usize, u64)> {
+        if self.io_dead.load(Ordering::Acquire) {
+            return Err(Self::io_dead_error());
+        }
         let mut guard = self.worker.lock();
         let locs: Vec<Option<NvmeIndexEntry>> = {
             let idx = self.index.read();
@@ -941,12 +1144,18 @@ impl NvmeTier {
                 break;
             }
             let mut cqes = vec![DkvIoCqe::default(); reqs.len()];
-            let done = submit_batch(&mut guard, &reqs, &mut cqes, |expected, got| {
+            let done = match submit_batch(&mut guard, &reqs, &mut cqes, |expected, got| {
                 io::Error::other(format!(
                     "short io_uring read completion: expected {}, got {}",
                     expected, got
                 ))
-            })?;
+            }) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.mark_io_dead();
+                    return Err(e);
+                }
+            };
             for cqe in &cqes[..done] {
                 if cqe.res < 0 {
                     return Err(io::Error::from_raw_os_error(-cqe.res));
@@ -985,6 +1194,9 @@ impl NvmeTier {
     /// High-throughput batched NVMe `io_uring` read (saturates NVMe queue depth!).
     #[allow(clippy::type_complexity)]
     pub fn read_batch(&self, keys: &[BlockKey]) -> io::Result<Vec<Option<(Vec<u8>, u32)>>> {
+        if self.io_dead.load(Ordering::Acquire) {
+            return Err(Self::io_dead_error());
+        }
         let mut results = vec![None; keys.len()];
         let mut guard = self.worker.lock();
         let locs: Vec<Option<NvmeIndexEntry>> = {
@@ -1022,12 +1234,18 @@ impl NvmeTier {
                 break;
             }
             let mut cqes = vec![DkvIoCqe::default(); reqs.len()];
-            let done = submit_batch(&mut guard, &reqs, &mut cqes, |expected, got| {
+            let done = match submit_batch(&mut guard, &reqs, &mut cqes, |expected, got| {
                 io::Error::other(format!(
                     "short io_uring batch read: expected {}, got {}",
                     expected, got
                 ))
-            })?;
+            }) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.mark_io_dead();
+                    return Err(e);
+                }
+            };
             for cqe in &cqes[..done] {
                 if cqe.res < 0 {
                     return Err(io::Error::from_raw_os_error(-cqe.res));
@@ -1067,6 +1285,9 @@ impl NvmeTier {
     /// the in-memory maps, so a restart cannot resurrect the block or accept a
     /// stale put older than the tombstone.
     pub fn delete(&self, key: BlockKey, hlc_ts: u64) -> io::Result<bool> {
+        if self.io_dead.load(Ordering::Acquire) {
+            return Err(Self::io_dead_error());
+        }
         let mut log = self.log.lock();
         if log.is_poisoned() {
             return Err(io::Error::other(
@@ -1112,6 +1333,10 @@ impl NvmeTier {
         st.last_hlc = st.last_hlc.max(hlc_ts);
         st.tombstone_ts = Some(st.tombstone_ts.map_or(hlc_ts, |t| t.max(hlc_ts)));
         drop(guard);
+        {
+            let idx_map = self.index.read();
+            gc_lww_with_cap(&idx_map, &mut lww, MAX_LWW_STATES);
+        }
         self.compact_if_needed(&mut log, &lww);
         Ok(had_live)
     }
@@ -1529,5 +1754,213 @@ mod tests {
         let mut buf = Vec::new();
         tier.read_one(key, &mut buf).unwrap().unwrap();
         assert_eq!(buf, new_payload);
+    }
+
+    #[test]
+    fn p1_3_nvme_config_geometry_checked_arithmetic_rejects_overflow() {
+        let (dir, _guard) = unique_dir("geom-overflow");
+        let bad: Vec<(usize, usize)> = vec![
+            (4, usize::MAX),
+            (4, 0),
+            (4, u32::MAX as usize - DISK_HEADER_OFFSET + 1),
+            (usize::MAX, 4096),
+            (0, 4096),
+        ];
+        for (i, (num_slots, max_payload_len)) in bad.into_iter().enumerate() {
+            let path = dir.join(format!("bad-{i}.slab"));
+            let mut cfg = make_cfg(path.clone(), Vec::new());
+            cfg.num_slots = num_slots;
+            cfg.max_payload_len = max_payload_len;
+            let err = NvmeTier::open(cfg)
+                .err()
+                .unwrap_or_else(|| panic!("geometry {num_slots}/{max_payload_len} must fail"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                !path.exists(),
+                "invalid geometry must be rejected before creating the slab file"
+            );
+        }
+        // Striped open validates before creating any directories/files.
+        let striped_path = dir.join("never-created/primary.slab");
+        let extra = dir.join("never-created/extra");
+        let mut cfg = make_cfg(striped_path.clone(), vec![extra.clone()]);
+        cfg.max_payload_len = usize::MAX;
+        let err = NvmeStripedTier::open(cfg)
+            .err()
+            .expect("striped invalid geometry must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!extra.exists());
+    }
+
+    #[test]
+    fn p2_3_io_dead_short_circuits_mutations_before_evicting_victims() {
+        let (dir, _guard) = unique_dir("io-dead");
+        let path = dir.join("node.slab");
+        let cfg = small_cfg(path.clone(), 1, 0);
+        let k0 = BlockKey::new(1, 1);
+        let k1 = BlockKey::new(2, 2);
+        let p0 = sample_payload(1);
+        let p1 = sample_payload(2);
+        {
+            let tier = NvmeTier::open(cfg.clone()).unwrap();
+            tier.write_batch(&[NvmeBatchItem {
+                key: k0,
+                payload: &p0,
+                payload_crc32c: 0,
+                hlc_ts: 10,
+            }])
+            .unwrap();
+            assert!(tier.contains(k0));
+            tier.mark_io_dead();
+            assert!(tier.is_poisoned());
+            let err = tier
+                .write_batch(&[NvmeBatchItem {
+                    key: k1,
+                    payload: &p1,
+                    payload_crc32c: 0,
+                    hlc_ts: 20,
+                }])
+                .expect_err("io-dead tier must reject write_batch before eviction");
+            assert!(err.to_string().contains("poisoned"));
+            let err = tier
+                .delete(k0, 30)
+                .expect_err("io-dead tier must reject delete");
+            assert!(err.to_string().contains("poisoned"));
+            assert!(tier.contains(k0), "live victim must remain indexed");
+            assert_eq!(tier.stats().slot_evictions, 0);
+            let mut buf = Vec::new();
+            assert!(tier.read_one(k0, &mut buf).is_err());
+        }
+        // Reopen recovers the untouched durable state cleanly.
+        let reopened = NvmeTier::open(cfg).unwrap();
+        assert!(!reopened.is_poisoned());
+        assert!(reopened.contains(k0));
+        let mut buf = Vec::new();
+        reopened.read_one(k0, &mut buf).unwrap().unwrap();
+        assert_eq!(buf, p0);
+    }
+
+    #[test]
+    fn p2_4_lww_gc_bounds_tombstones_and_preserves_active_keys() {
+        let (dir, _guard) = unique_dir("lww-gc");
+        let cfg = small_cfg(dir.join("node.slab"), 32, 0);
+        let tier = NvmeTier::open(cfg).unwrap();
+        let active = BlockKey::new(11, 11);
+        let active_payload = sample_payload(11);
+        tier.write_batch(&[NvmeBatchItem {
+            key: active,
+            payload: &active_payload,
+            payload_crc32c: 0,
+            hlc_ts: 1_000,
+        }])
+        .unwrap();
+        for i in 0..10u64 {
+            let k = BlockKey::new(100 + i, 200);
+            let p = sample_payload(i as u8);
+            tier.write_batch(&[NvmeBatchItem {
+                key: k,
+                payload: &p,
+                payload_crc32c: 0,
+                hlc_ts: 100 + i,
+            }])
+            .unwrap();
+            tier.delete(k, 500 + i).unwrap();
+        }
+        {
+            let mut lww = tier.lww.lock();
+            assert_eq!(lww.len(), 11);
+            let removed = gc_lww_with_cap(&tier.index.read(), &mut lww, 3);
+            assert!(removed > 0, "over-cap LWW GC must prune absent states");
+            assert!(lww.len() <= 3);
+            assert!(lww.contains_key(&active), "active index key state kept");
+            assert_eq!(lww[&active].last_hlc, 1_000);
+        }
+        // Active key's LWW semantics survive GC.
+        assert_eq!(
+            tier.write_batch(&[NvmeBatchItem {
+                key: active,
+                payload: &active_payload,
+                payload_crc32c: 0,
+                hlc_ts: 5,
+            }])
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            tier.write_batch(&[NvmeBatchItem {
+                key: active,
+                payload: &active_payload,
+                payload_crc32c: 0,
+                hlc_ts: 2_000,
+            }])
+            .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn p2_5_v1_snapshot_upsert_seeds_hlc_from_disk_header() {
+        let (dir, _guard) = unique_dir("v1-hlc-seed");
+        let path = dir.join("node.slab");
+        let cfg = small_cfg(path.clone(), 4, 0);
+        let key = BlockKey::new(0x77, 0x88);
+        let payload = sample_payload(5);
+        {
+            let tier = NvmeTier::open(cfg.clone()).unwrap();
+            tier.write_batch(&[NvmeBatchItem {
+                key,
+                payload: &payload,
+                payload_crc32c: 0,
+                hlc_ts: 777,
+            }])
+            .unwrap();
+        }
+        // Replace sidecars with a legacy V1 snapshot (no HLC field) pointing
+        // at slot 0 where the on-disk DiskSlotHeader records hlc_ts=777.
+        let mut snap = Vec::new();
+        snap.extend_from_slice(&0x444B_5653u32.to_le_bytes()); // SNAP_MAGIC
+        snap.extend_from_slice(&1u32.to_le_bytes()); // version V1
+        snap.extend_from_slice(&1u64.to_le_bytes()); // last_seq
+        snap.extend_from_slice(&1u32.to_le_bytes()); // count
+        snap.extend_from_slice(&key.lo.to_le_bytes());
+        snap.extend_from_slice(&key.hi.to_le_bytes());
+        snap.extend_from_slice(&0u32.to_le_bytes()); // disk_slot 0
+        snap.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        let crc = directkv_sys::crc32c_hw(&snap);
+        snap.extend_from_slice(&crc.to_le_bytes());
+        std::fs::write(crate::index_log::snapshot_path_for(&cfg.path), &snap).unwrap();
+        std::fs::write(crate::index_log::log_path_for(&cfg.path), b"").unwrap();
+
+        let tier = NvmeTier::open(cfg).unwrap();
+        let states = tier.recovered_key_states();
+        let (_, last_hlc, tomb) = states
+            .iter()
+            .find(|(k, _, _)| *k == key)
+            .copied()
+            .expect("V1 key recovered");
+        assert_eq!(last_hlc, 777, "V1 upsert must seed HLC from disk header");
+        assert_eq!(tomb, None);
+        // Stale put older than the seeded HLC must be rejected.
+        assert_eq!(
+            tier.write_batch(&[NvmeBatchItem {
+                key,
+                payload: &payload,
+                payload_crc32c: 0,
+                hlc_ts: 500,
+            }])
+            .unwrap(),
+            0
+        );
+        // Strictly newer put is accepted.
+        assert_eq!(
+            tier.write_batch(&[NvmeBatchItem {
+                key,
+                payload: &payload,
+                payload_crc32c: 0,
+                hlc_ts: 800,
+            }])
+            .unwrap(),
+            1
+        );
     }
 }
