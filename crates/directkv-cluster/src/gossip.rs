@@ -14,7 +14,7 @@ use directkv_core::protocol::{MAX_CONTROL_MEMBERS, MAX_SHM_NAME_LEN};
 use directkv_core::{ControlMsg, NodeDescriptor, NodeStatus};
 use parking_lot::Mutex;
 
-use crate::membership::MembershipTable;
+use crate::membership::{MembershipTable, MAX_VALID_INCARNATION};
 
 /// Hard preflight cap for a single UDP control datagram (well under the 64 KiB
 /// UDP/IP maximum, leaving headroom for both IPv4 and IPv6 headers).
@@ -39,7 +39,10 @@ const MAX_PENDING_OUTBOUND_PINGS: usize = 1024;
 /// Bound on requester-side outbound PingReq entries awaiting a relayed Ack.
 const MAX_PENDING_RELAYS: usize = 1024;
 /// Per-second cap on SnapshotResp replies (reflection/amplification guard).
+/// Applied per source bucket first; kept as a global secondary backstop.
 pub const MAX_SNAPSHOT_RESPONSES_PER_SEC: u32 = 32;
+/// Per-source per-second cap on SnapshotResp replies.
+pub const MAX_SNAPSHOT_RESPONSES_PER_SOURCE_PER_SEC: u32 = 8;
 /// Per-second cap on relayed PingReq probes (amplification guard).
 pub const MAX_PINGREQ_PER_SEC: u32 = 32;
 const RATE_WINDOW: Duration = Duration::from_secs(1);
@@ -98,8 +101,11 @@ struct GossipState {
     snapshot_rate: RateWindow,
     pingreq_rate: RateWindow,
     source_ping_rate: HashMap<SocketAddr, SourceRate>,
+    source_snapshot_rate: HashMap<SocketAddr, SourceRate>,
     ack_alive_cursor: usize,
     ack_suspect_cursor: usize,
+    snapshot_alive_cursor: usize,
+    snapshot_suspect_cursor: usize,
 }
 
 impl GossipState {
@@ -111,45 +117,53 @@ impl GossipState {
             snapshot_rate: RateWindow::new(MAX_SNAPSHOT_RESPONSES_PER_SEC),
             pingreq_rate: RateWindow::new(MAX_PINGREQ_PER_SEC),
             source_ping_rate: HashMap::new(),
+            source_snapshot_rate: HashMap::new(),
             ack_alive_cursor: 0,
             ack_suspect_cursor: 0,
+            snapshot_alive_cursor: 0,
+            snapshot_suspect_cursor: 0,
         }
     }
 
-    /// Bounded per-source rate limit for inbound `Ping` handling / `Ack` replies.
-    /// Known member control endpoints are never starved by a flood of
-    /// unauthenticated sources: they may reclaim the oldest non-member bucket.
-    fn allow_ping_from(&mut self, src: SocketAddr, now: Instant, is_known_member: bool) -> bool {
-        if let Some(bucket) = self.source_ping_rate.get_mut(&src) {
+    /// Bounded per-source rate limit. Known member control endpoints are never
+    /// starved by a flood of unauthenticated sources: they may reclaim the
+    /// oldest non-member bucket.
+    fn allow_source(
+        buckets: &mut HashMap<SocketAddr, SourceRate>,
+        src: SocketAddr,
+        now: Instant,
+        is_known_member: bool,
+        limit: u32,
+    ) -> bool {
+        if let Some(bucket) = buckets.get_mut(&src) {
             if is_known_member {
                 bucket.known_member = true;
             }
             return bucket.window.allow(now);
         }
-        if self.source_ping_rate.len() >= MAX_SOURCE_RATE_BUCKETS {
-            self.source_ping_rate
+        if buckets.len() >= MAX_SOURCE_RATE_BUCKETS {
+            buckets
                 .retain(|_, b| now.saturating_duration_since(b.window.window_start) < RATE_WINDOW);
-            if self.source_ping_rate.len() >= MAX_SOURCE_RATE_BUCKETS {
+            if buckets.len() >= MAX_SOURCE_RATE_BUCKETS {
                 if !is_known_member {
                     return false;
                 }
-                let victim = self
-                    .source_ping_rate
+                let victim = buckets
                     .iter()
                     .filter(|(_, b)| !b.known_member)
                     .min_by_key(|(_, b)| b.window.window_start)
                     .map(|(addr, _)| *addr);
                 match victim {
                     Some(addr) => {
-                        self.source_ping_rate.remove(&addr);
+                        buckets.remove(&addr);
                     }
                     None => return false,
                 }
             }
         }
-        let mut window = RateWindow::new(MAX_PINGS_PER_SOURCE_PER_SEC);
+        let mut window = RateWindow::new(limit);
         let allowed = window.allow(now);
-        self.source_ping_rate.insert(
+        buckets.insert(
             src,
             SourceRate {
                 window,
@@ -157,6 +171,33 @@ impl GossipState {
             },
         );
         allowed
+    }
+
+    /// Bounded per-source rate limit for inbound `Ping` handling / `Ack` replies.
+    fn allow_ping_from(&mut self, src: SocketAddr, now: Instant, is_known_member: bool) -> bool {
+        Self::allow_source(
+            &mut self.source_ping_rate,
+            src,
+            now,
+            is_known_member,
+            MAX_PINGS_PER_SOURCE_PER_SEC,
+        )
+    }
+
+    /// Bounded per-source rate limit for inbound `SnapshotReq` replies.
+    fn allow_snapshot_from(
+        &mut self,
+        src: SocketAddr,
+        now: Instant,
+        is_known_member: bool,
+    ) -> bool {
+        Self::allow_source(
+            &mut self.source_snapshot_rate,
+            src,
+            now,
+            is_known_member,
+            MAX_SNAPSHOT_RESPONSES_PER_SOURCE_PER_SEC,
+        )
     }
 
     fn insert_pending_outbound(&mut self, addr: SocketAddr, seq: u64, now: Instant) {
@@ -197,6 +238,17 @@ impl GossipState {
             MAX_ACK_MEMBERS,
             &mut self.ack_alive_cursor,
             &mut self.ack_suspect_cursor,
+        )
+    }
+
+    /// Build a bounded member list with a persistent rotating cursor so large
+    /// clusters advertise every member across successive SnapshotResp replies.
+    fn snapshot_members(&mut self, membership: &MembershipTable) -> Vec<NodeDescriptor> {
+        bounded_members_capped(
+            membership,
+            MAX_CONTROL_MEMBERS,
+            &mut self.snapshot_alive_cursor,
+            &mut self.snapshot_suspect_cursor,
         )
     }
 }
@@ -390,6 +442,7 @@ fn send_ctrl_bytes(sock: &UdpSocket, bytes: &[u8], addr: SocketAddr) {
 /// Build a bounded member list that fits in a single control datagram.
 /// Suspect/Dead entries get a bounded priority quota and Alive entries rotate
 /// through a per-state cursor so every member disseminates in O(N/64) Acks.
+#[cfg(test)]
 fn bounded_members(membership: &MembershipTable) -> Vec<NodeDescriptor> {
     let mut alive_cursor = 0usize;
     let mut suspect_cursor = 0usize;
@@ -516,7 +569,8 @@ fn handle_control_msg(
             if sender_desc.control_addr.port() == 0 || sender_desc.control_addr != src {
                 return;
             }
-            if sender_desc.incarnation == u64::MAX || sender_desc.shm_name.len() > MAX_SHM_NAME_LEN
+            if sender_desc.incarnation > MAX_VALID_INCARNATION
+                || sender_desc.shm_name.len() > MAX_SHM_NAME_LEN
             {
                 return;
             }
@@ -531,13 +585,11 @@ fn handle_control_msg(
                 return;
             }
             // Never let an unrelated control endpoint hijack an existing
-            // Alive/Suspect node's identity. A truly restarted node first
-            // transitions through Dead (or reuses its same control_addr).
+            // node's identity, including a Dead node: even a Dead entry may
+            // only rejoin through the same control_addr (a restarted node
+            // reuses its configured endpoint).
             let allow_merge = match membership.member_by_node_id(from_id) {
-                Some(existing) => {
-                    existing.control_addr == sender_desc.control_addr
-                        || existing.status == NodeStatus::Dead
-                }
+                Some(existing) => existing.control_addr == sender_desc.control_addr,
                 None => true,
             };
             let accepted = allow_merge && membership.merge_member(sender_desc, true);
@@ -651,13 +703,20 @@ fn handle_control_msg(
             send_ctrl_bytes(sock, &ping, target_ctrl_addr);
         }
         ControlMsg::SnapshotReq { seq } => {
-            if !state.snapshot_rate.allow(Instant::now()) {
+            let now = Instant::now();
+            let is_known_member = membership.member_by_control_addr(src).is_some();
+            if !state.allow_snapshot_from(src, now, is_known_member) {
+                return;
+            }
+            // Global cap remains as a secondary safety backstop after the
+            // bounded per-source bucket.
+            if !state.snapshot_rate.allow(now) {
                 return;
             }
             let resp = ControlMsg::SnapshotResp {
                 seq,
                 epoch: membership.epoch(),
-                members: bounded_members(membership),
+                members: state.snapshot_members(membership),
             }
             .encode();
             send_ctrl_bytes(sock, &resp, src);
@@ -1199,9 +1258,226 @@ mod tests {
         }
         assert!(replies > 0, "rate-limited snapshot should still reply");
         assert!(
-            replies <= MAX_SNAPSHOT_RESPONSES_PER_SEC as usize,
-            "snapshot amplification not rate-limited: {replies} replies"
+            replies <= MAX_SNAPSHOT_RESPONSES_PER_SOURCE_PER_SEC as usize,
+            "per-source snapshot amplification not rate-limited: {replies} replies"
         );
+        assert!(replies <= MAX_SNAPSHOT_RESPONSES_PER_SEC as usize);
+    }
+
+    #[test]
+    fn snapshot_req_rate_limit_is_per_source_with_global_backstop() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, server.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let mut state = GossipState::new();
+        let msg = ControlMsg::SnapshotReq { seq: 11 };
+
+        // Flood from source A exhausts only A's per-source bucket.
+        let recv_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        recv_a
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .unwrap();
+        let src_a = recv_a.local_addr().unwrap();
+        for _ in 0..200 {
+            handle_control_msg(&server, &table, src_a, msg.clone(), &mut state);
+        }
+        let mut buf = [0u8; 2048];
+        let mut replies_a = 0usize;
+        while recv_a.recv_from(&mut buf).is_ok() {
+            replies_a += 1;
+        }
+        assert!(replies_a > 0);
+        assert!(replies_a <= MAX_SNAPSHOT_RESPONSES_PER_SOURCE_PER_SEC as usize);
+
+        // A second source is still served despite A's flood.
+        let recv_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        recv_b
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let src_b = recv_b.local_addr().unwrap();
+        handle_control_msg(&server, &table, src_b, msg.clone(), &mut state);
+        let (n, _) = recv_b
+            .recv_from(&mut buf)
+            .expect("second source must not be starved by first source flood");
+        assert!(matches!(
+            ControlMsg::decode(&buf[..n]).unwrap(),
+            ControlMsg::SnapshotResp { seq: 11, .. }
+        ));
+
+        // Global backstop still caps aggregate replies across many sources.
+        let mut total = replies_a + 1;
+        let mut receivers = Vec::new();
+        for i in 0..8u16 {
+            let r = UdpSocket::bind("127.0.0.1:0").unwrap();
+            r.set_read_timeout(Some(Duration::from_millis(60))).unwrap();
+            let src = r.local_addr().unwrap();
+            for _ in 0..5 {
+                handle_control_msg(
+                    &server,
+                    &table,
+                    src,
+                    ControlMsg::SnapshotReq {
+                        seq: 100 + i as u64,
+                    },
+                    &mut state,
+                );
+            }
+            receivers.push(r);
+        }
+        for r in receivers {
+            while r.recv_from(&mut buf).is_ok() {
+                total += 1;
+            }
+        }
+        assert!(
+            total <= MAX_SNAPSHOT_RESPONSES_PER_SEC as usize,
+            "global snapshot backstop exceeded: {total} replies"
+        );
+    }
+
+    #[test]
+    fn snapshot_resp_rotates_cursor_across_large_cluster() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, server.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let members: Vec<NodeDescriptor> = (2..=600u32)
+            .map(|id| desc(id, format!("127.0.0.1:{}", 17000 + id).parse().unwrap()))
+            .collect();
+        table.merge_members(members, None);
+
+        let mut state = GossipState::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut previous: Vec<u32> = Vec::new();
+        for round in 0..3 {
+            let members = state.snapshot_members(&table);
+            assert!(
+                members.len() <= MAX_CONTROL_MEMBERS,
+                "SnapshotResp fanout {} exceeds cap {}",
+                members.len(),
+                MAX_CONTROL_MEMBERS
+            );
+            assert!(
+                members.iter().any(|m| m.node_id == 1),
+                "self must always be advertised"
+            );
+            let ids: Vec<u32> = members.iter().map(|m| m.node_id).collect();
+            if round == 0 {
+                previous = ids.clone();
+            } else {
+                assert_ne!(
+                    ids, previous,
+                    "rotating SnapshotResp cursor must advance across rounds"
+                );
+            }
+            for id in ids {
+                seen.insert(id);
+            }
+        }
+        for id in 1..=600u32 {
+            assert!(
+                seen.contains(&id),
+                "node {id} was never advertised across rotated SnapshotResp rounds"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_socket_cannot_claim_dead_node_with_new_control_addr() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let victim_addr: SocketAddr = "127.0.0.1:46101".parse().unwrap();
+        let mut victim = desc(2, victim_addr);
+        assert!(table.merge_member(victim.clone(), false));
+        victim.status = NodeStatus::Dead;
+        assert!(table.merge_member(victim.clone(), false));
+        let stale = Instant::now() - Duration::from_secs(30);
+        table.set_last_heard(2, stale);
+
+        let attacker = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let attacker_addr = attacker.local_addr().unwrap();
+        let mut state = GossipState::new();
+        let mut forged = victim.clone();
+        forged.status = NodeStatus::Alive;
+        forged.incarnation = 9;
+        forged.control_addr = attacker_addr;
+        forged.data_addr = "127.0.0.1:46102".parse().unwrap();
+        let msg = ControlMsg::Ping {
+            from_id: 2,
+            seq: 1,
+            epoch: 0,
+            sender_desc: forged,
+        };
+        handle_control_msg(&sock, &table, attacker_addr, msg, &mut state);
+
+        let snap = table.ring_snapshot();
+        let kept = snap.get_node(2).expect("dead victim entry must remain");
+        assert_eq!(kept.control_addr, victim_addr);
+        assert_eq!(kept.data_addr, victim.data_addr);
+        assert_eq!(kept.status, NodeStatus::Dead);
+        assert_eq!(kept.incarnation, 1);
+        assert_eq!(
+            table.last_heard_at(2),
+            Some(stale),
+            "rejected Dead takeover must not refresh liveness"
+        );
+    }
+
+    #[test]
+    fn authenticated_ack_two_descriptor_hijack_cannot_take_over_dead_victim() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let helper_addr: SocketAddr = "127.0.0.1:46201".parse().unwrap();
+        let helper = desc(3, helper_addr);
+        assert!(table.merge_member(helper, false));
+        let victim_addr: SocketAddr = "127.0.0.1:46202".parse().unwrap();
+        let victim = desc(2, victim_addr);
+        assert!(table.merge_member(victim.clone(), false));
+        let stale = Instant::now() - Duration::from_secs(30);
+        table.set_last_heard(2, stale);
+
+        let attacker_addr: SocketAddr = "127.0.0.1:46203".parse().unwrap();
+        let mut victim_dead = victim.clone();
+        victim_dead.status = NodeStatus::Dead;
+        let mut victim_alive_attacker = victim.clone();
+        victim_alive_attacker.status = NodeStatus::Alive;
+        victim_alive_attacker.incarnation = 2;
+        victim_alive_attacker.control_addr = attacker_addr;
+        victim_alive_attacker.data_addr = "127.0.0.1:46204".parse().unwrap();
+        victim_alive_attacker.shm_name = "/hijacked".into();
+        victim_alive_attacker.rkey = 0xBAD;
+        let ack = ControlMsg::Ack {
+            from_id: 3,
+            seq: 5,
+            epoch: 1,
+            members: vec![victim_dead, victim_alive_attacker],
+        };
+        let mut state = GossipState::new();
+        // Authenticated sender endpoint/from_id, but the member descriptors
+        // for victim are still indirect and must not rewrite its endpoint.
+        handle_control_msg(&sock, &table, helper_addr, ack, &mut state);
+
+        let snap = table.ring_snapshot();
+        let kept = snap.get_node(2).expect("victim must remain");
+        assert_eq!(kept.control_addr, victim_addr);
+        assert_eq!(kept.data_addr, victim.data_addr);
+        assert_eq!(kept.shm_name, victim.shm_name);
+        assert_eq!(kept.rkey, victim.rkey);
+        assert_eq!(kept.status, NodeStatus::Dead);
+        assert_eq!(kept.incarnation, 1);
     }
 
     #[test]
@@ -1710,6 +1986,7 @@ mod tests {
         let second =
             GossipAgent::start(config(desc(2, "127.0.0.1:0".parse().unwrap()), vec![seed]))
                 .expect("start node 2");
+        let second_addr = second.local_addr;
 
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -1744,10 +2021,10 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
 
-        // Fresh restart at incarnation 1 with a new ephemeral control socket.
+        // Fresh restart at incarnation 1; the node reuses its configured
+        // control endpoint so peers can authenticate its rejoin.
         let restarted =
-            GossipAgent::start(config(desc(2, "127.0.0.1:0".parse().unwrap()), vec![seed]))
-                .expect("restart node 2");
+            GossipAgent::start(config(desc(2, second_addr), vec![seed])).expect("restart node 2");
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let n1 = first.membership.ring_snapshot().get_node(2).cloned();

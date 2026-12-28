@@ -238,20 +238,27 @@ int dkv_open_direct_file(const char* path, uint64_t prealloc_bytes, int* out_is_
     }
     if (out_is_direct) *out_is_direct = is_direct;
 
+    // If this call created the slab file and preallocation fails below, unlink
+    // it so a retry creates a fresh file and replays the parent-dir fsync path.
+    auto fail_cleanup = [&](int err) -> int {
+        close(fd);
+        if (!existed) {
+            unlink(path);
+        }
+        return -err;
+    };
+
     if (prealloc_bytes > 0) {
         struct stat st;
         if (fstat(fd, &st) != 0) {
-            int e = errno;
-            close(fd);
-            return -e;
+            return fail_cleanup(errno);
         }
         uint64_t size = (st.st_size > 0) ? static_cast<uint64_t>(st.st_size) : 0u;
         if (existed && size > 0 && size < prealloc_bytes) {
             // An existing non-empty slab file smaller than the required
             // geometry was truncated/corrupted; fail closed instead of
             // silently extending it.
-            close(fd);
-            return -EINVAL;
+            return fail_cleanup(EINVAL);
         }
         // A leftover 0-byte slab file (e.g. from an interrupted create) is
         // re-initialized in place by the preallocation below.
@@ -259,9 +266,7 @@ int dkv_open_direct_file(const char* path, uint64_t prealloc_bytes, int* out_is_
             if (fallocate(fd, 0, 0, static_cast<off_t>(prealloc_bytes)) != 0) {
                 // Fallback to ftruncate if fallocate unsupported
                 if (ftruncate(fd, static_cast<off_t>(prealloc_bytes)) != 0) {
-                    int e = errno;
-                    close(fd);
-                    return -e;
+                    return fail_cleanup(errno);
                 }
             }
         }
@@ -281,8 +286,10 @@ int dkv_uring_submit_and_wait(
     if (r->poisoned) return -EIO;
     if (num_reqs > r->sq_entries) return -E2BIG;
     if (num_reqs > max_cqes) return -EINVAL;
-    if (min_complete > num_reqs) return -EINVAL;
-    if (max_cqes < min_complete) return -EINVAL;
+    // Never return while any submitted request is still in flight in the
+    // kernel: DMA must not reference caller buffers after this call returns.
+    if (min_complete != num_reqs) return -EINVAL;
+    if (max_cqes < num_reqs) return -EINVAL;
     if (num_reqs > 0 && !reqs) return -EINVAL;
     if (max_cqes > 0 && !out_cqes) return -EINVAL;
     for (uint32_t i = 0; i < num_reqs; ++i) {
@@ -326,7 +333,7 @@ int dkv_uring_submit_and_wait(
     __atomic_store_n(r->sq_tail, tail, __ATOMIC_RELEASE);
     r->pending_cqes += num_reqs;
 
-    uint32_t flags = (min_complete > 0) ? IORING_ENTER_GETEVENTS : 0;
+    uint32_t flags = (num_reqs > 0) ? IORING_ENTER_GETEVENTS : 0;
     // Track actual kernel consumption of SQEs via the kernel-updated sq_head;
     // an EINTR/partial return may have already consumed entries even when
     // `io_uring_enter` returns 0, so counting `ret` alone could spin or poison.
@@ -336,7 +343,7 @@ int dkv_uring_submit_and_wait(
         uint32_t remaining = tail - sq_head_now;
         if (remaining == 0) break;
         if (remaining > r->sq_entries) remaining = r->sq_entries;
-        int ret = sys_io_uring_enter(r->ring_fd, remaining, min_complete, flags);
+        int ret = sys_io_uring_enter(r->ring_fd, remaining, num_reqs, flags);
         if (ret < 0) {
             if (errno == EINTR) {
                 uint32_t after = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
@@ -363,7 +370,7 @@ int dkv_uring_submit_and_wait(
     uint32_t ctail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
 
     uint32_t reaped = 0;
-    while (chead != ctail && reaped < max_cqes) {
+    while (chead != ctail && reaped < num_reqs) {
         const struct io_uring_cqe* cqe = &r->cqes[chead & cmask];
         if (!valid_cqe(cqe, num_reqs)) {
             __atomic_store_n(r->cq_head, chead, __ATOMIC_RELEASE);
@@ -377,11 +384,12 @@ int dkv_uring_submit_and_wait(
         if (r->pending_cqes > 0) --r->pending_cqes;
     }
 
-    // If min_complete > reaped (e.g., partial wake), wait for remainder
+    // Wait for every submitted request to complete; no CQE may remain
+    // outstanding when this function returns.
     int wait_retries = 0;
-    while (reaped < min_complete && reaped < max_cqes) {
+    while (reaped < num_reqs) {
         __atomic_store_n(r->cq_head, chead, __ATOMIC_RELEASE);
-        int ret = sys_io_uring_enter(r->ring_fd, 0, min_complete - reaped, IORING_ENTER_GETEVENTS);
+        int ret = sys_io_uring_enter(r->ring_fd, 0, num_reqs - reaped, IORING_ENTER_GETEVENTS);
         if (ret < 0) {
             if (errno == EINTR) {
                 if (++wait_retries >= kMaxEnterRetries) return poison_ring(r, -EIO);
@@ -391,7 +399,7 @@ int dkv_uring_submit_and_wait(
         }
         bool progressed = false;
         ctail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
-        while (chead != ctail && reaped < max_cqes) {
+        while (chead != ctail && reaped < num_reqs) {
             const struct io_uring_cqe* cqe = &r->cqes[chead & cmask];
             if (!valid_cqe(cqe, num_reqs)) {
                 __atomic_store_n(r->cq_head, chead, __ATOMIC_RELEASE);

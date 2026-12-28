@@ -32,10 +32,6 @@ pub const MAX_CONTROL_MEMBERS: usize = 512;
 /// single oversized entry can never consume a control datagram's member budget.
 pub const MAX_SHM_NAME_LEN: usize = 255;
 
-/// Maximum wire size of an encoded `NodeDescriptor` (IPv6 addresses, max shm_name).
-pub const MAX_DESCRIPTOR_LEN: usize =
-    4 + 8 + 8 + 1 + 19 + 19 + 4 + 4 + 8 + 4 + 4 + 2 + MAX_SHM_NAME_LEN;
-
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeStatus {

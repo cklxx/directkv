@@ -198,6 +198,25 @@ pub struct NvmeTier {
     gc_floor_hlc: AtomicU64,
     /// Set after a fatal io_uring submit failure; mutations fail closed.
     io_dead: AtomicBool,
+    /// Test-only fault injection for the slab `fdatasync` durability step.
+    #[cfg(test)]
+    fail_slab_fdatasync: AtomicBool,
+}
+
+/// Sync data (and file size metadata) of a slab fd durably to storage,
+/// retrying on EINTR.
+fn fdatasync_fd(fd: i32) -> io::Result<()> {
+    loop {
+        let rc = unsafe { libc::fdatasync(fd) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
 }
 
 unsafe impl Send for NvmeTier {}
@@ -450,19 +469,19 @@ fn read_disk_slot_hlc(
     Some(hdr.hlc_ts)
 }
 
-/// Prune LWW states absent from the live index once over `cap`. Returns
-/// `(removed_count, max_pruned_hlc)` so callers can advance the durable GC floor
-/// to the highest pruned tombstone/eviction watermark.
-fn gc_lww_with_cap(
+/// Plan which LWW states absent from the live index to prune once over `cap`
+/// without mutating `lww`. Returns `(keys_to_prune, max_pruned_hlc)` so the
+/// durable GC floor can be persisted BEFORE any tombstone/watermark is dropped.
+fn plan_lww_gc(
     index: &HashMap<BlockKey, NvmeIndexEntry>,
-    lww: &mut HashMap<BlockKey, LwwState>,
+    lww: &HashMap<BlockKey, LwwState>,
     cap: usize,
-) -> (usize, u64) {
+) -> (Vec<BlockKey>, u64) {
     if lww.len() <= cap {
-        return (0, 0);
+        return (Vec::new(), 0);
     }
     let mut excess = lww.len() - cap;
-    let mut removed = 0usize;
+    let mut keys_to_prune = Vec::with_capacity(excess);
     let mut max_pruned_hlc = 0u64;
     // Prune eviction-only watermarks first; only drop active tombstones once
     // no non-tombstone candidates remain.
@@ -482,15 +501,41 @@ fn gc_lww_with_cap(
             if excess == 0 {
                 break;
             }
-            if let Some(st) = lww.remove(&k) {
-                removed += 1;
-                excess -= 1;
+            keys_to_prune.push(k);
+            excess -= 1;
+            if let Some(st) = lww.get(&k) {
                 max_pruned_hlc = max_pruned_hlc
                     .max(st.last_hlc)
                     .max(st.tombstone_ts.unwrap_or(0));
             }
         }
     }
+    (keys_to_prune, max_pruned_hlc)
+}
+
+/// Apply a previously planned LWW GC list, returning how many entries were
+/// actually removed.
+fn apply_lww_gc(lww: &mut HashMap<BlockKey, LwwState>, keys: &[BlockKey]) -> usize {
+    let mut removed = 0usize;
+    for k in keys {
+        if lww.remove(k).is_some() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Prune LWW states absent from the live index once over `cap`. Returns
+/// `(removed_count, max_pruned_hlc)` so callers can advance the durable GC floor
+/// to the highest pruned tombstone/eviction watermark.
+#[cfg(test)]
+fn gc_lww_with_cap(
+    index: &HashMap<BlockKey, NvmeIndexEntry>,
+    lww: &mut HashMap<BlockKey, LwwState>,
+    cap: usize,
+) -> (usize, u64) {
+    let (keys, max_pruned_hlc) = plan_lww_gc(index, lww, cap);
+    let removed = apply_lww_gc(lww, &keys);
     (removed, max_pruned_hlc)
 }
 
@@ -500,6 +545,14 @@ impl NvmeTier {
     }
 
     fn open_inner(config: NvmeConfig, fail_new_slab_dir_sync: bool) -> io::Result<Self> {
+        Self::open_inner_with_faults(config, fail_new_slab_dir_sync, false)
+    }
+
+    fn open_inner_with_faults(
+        config: NvmeConfig,
+        fail_new_slab_dir_sync: bool,
+        fail_new_slab_fdatasync: bool,
+    ) -> io::Result<Self> {
         let geom = compute_geometry(&config)?;
         if let Some(parent) = config.path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -516,7 +569,7 @@ impl NvmeTier {
             |p: PathBuf| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0);
         let has_live_sidecars = sidecar_nonempty(index_log::log_path_for(&config.path))
             || sidecar_nonempty(index_log::snapshot_path_for(&config.path));
-        let slab_existed = match std::fs::metadata(&config.path) {
+        let (slab_existed, slab_was_empty) = match std::fs::metadata(&config.path) {
             Ok(meta) => {
                 if meta.is_file() && meta.len() == 0 && has_live_sidecars {
                     return Err(io::Error::new(
@@ -524,7 +577,7 @@ impl NvmeTier {
                         "existing zero-byte slab has non-empty index sidecars (truncated slab)",
                     ));
                 }
-                true
+                (true, meta.is_file() && meta.len() == 0)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if has_live_sidecars {
@@ -533,11 +586,29 @@ impl NvmeTier {
                         "missing slab file has non-empty index sidecars",
                     ));
                 }
-                false
+                (false, true)
             }
             Err(e) => return Err(e),
         };
         let (fd, is_direct) = IoUringEngine::open_direct_file(&path_str, geom.prealloc_bytes)?;
+        if !slab_existed || slab_was_empty {
+            // Flush the freshly created/preallocated slab data + size metadata
+            // before syncing the parent directory entry.
+            let data_sync_res = if fail_new_slab_fdatasync {
+                Err(io::Error::other("injected new slab fdatasync failure"))
+            } else {
+                fdatasync_fd(fd)
+            };
+            if let Err(e) = data_sync_res {
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                }
+                if !slab_existed {
+                    let _ = std::fs::remove_file(&config.path);
+                }
+                return Err(e);
+            }
+        }
         if !slab_existed {
             let sync_res = if fail_new_slab_dir_sync {
                 Err(io::Error::other(
@@ -556,11 +627,17 @@ impl NvmeTier {
                 return Err(e);
             }
         }
-        match Self::open_with_fd(config, fd, is_direct, geom) {
+        match Self::open_with_fd(config.clone(), fd, is_direct, geom) {
             Ok(tier) => Ok(tier),
             Err(e) => {
                 if fd >= 0 {
                     unsafe { libc::close(fd) };
+                }
+                if !slab_existed {
+                    // Fresh open failed after creating the slab/log: remove
+                    // both so a retry recreates and syncs the parent dir.
+                    let _ = std::fs::remove_file(&config.path);
+                    index_log::remove_sidecars(&config.path);
                 }
                 Err(e)
             }
@@ -677,7 +754,7 @@ impl NvmeTier {
             }
         }
         drop(hdr_scratch);
-        let (_gc_pruned, gc_pruned_max) = gc_lww_with_cap(&index, &mut lww, MAX_LWW_STATES);
+        let (gc_keys_to_prune, gc_pruned_max) = plan_lww_gc(&index, &lww, MAX_LWW_STATES);
         let gc_floor = replayed.gc_floor_hlc.max(gc_pruned_max);
         if gc_floor == u64::MAX {
             return Err(io::Error::new(
@@ -685,9 +762,11 @@ impl NvmeTier {
                 "persisted gc_floor_hlc must be strictly below u64::MAX",
             ));
         }
+        // Persist the floor BEFORE pruning any tombstones/watermarks in memory.
         if gc_floor > index_log.gc_floor_hlc() {
             index_log.persist_gc_floor(gc_floor)?;
         }
+        let _gc_pruned = apply_lww_gc(&mut lww, &gc_keys_to_prune);
 
         let mut free_slots: Vec<usize> = (0..config.num_slots)
             .filter(|&slot| slot_keys[slot].is_none())
@@ -732,7 +811,17 @@ impl NvmeTier {
             slot_evictions: AtomicU64::new(0),
             gc_floor_hlc: AtomicU64::new(gc_floor),
             io_dead: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_slab_fdatasync: AtomicBool::new(false),
         })
+    }
+
+    fn sync_slab_data(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_slab_fdatasync.load(Ordering::Relaxed) {
+            return Err(io::Error::other("injected slab fdatasync failure"));
+        }
+        fdatasync_fd(self.fd)
     }
 
     /// On-disk slab path (and its `.idx.log` / `.idx.snap` sidecars).
@@ -767,9 +856,9 @@ impl NvmeTier {
         self.gc_floor_hlc.load(Ordering::Acquire)
     }
 
-    /// Advance the in-memory floor and durably persist it through `log` before
-    /// any pruned state is compacted away. A persistence failure poisons the
-    /// log; the older on-disk tombstone/watermark remains intact on restart.
+    /// Durably persist the floor through `log` BEFORE advancing the in-memory
+    /// floor. A persistence failure leaves both the in-memory floor and all
+    /// tombstones intact (and poisons the log via `append_batch`).
     fn advance_floor_locked(&self, log: &mut IndexLog, max_hlc: u64) -> io::Result<()> {
         if max_hlc == 0 {
             return Ok(());
@@ -780,11 +869,12 @@ impl NvmeTier {
                 "gc floor must be strictly below u64::MAX",
             ));
         }
-        let prev = self.gc_floor_hlc.fetch_max(max_hlc, Ordering::AcqRel);
-        let new_floor = prev.max(max_hlc);
+        let cur = self.gc_floor_hlc.load(Ordering::Acquire);
+        let new_floor = cur.max(max_hlc);
         if log.gc_floor_hlc() < new_floor {
             log.persist_gc_floor(new_floor)?;
         }
+        self.gc_floor_hlc.fetch_max(new_floor, Ordering::AcqRel);
         Ok(())
     }
 
@@ -810,15 +900,21 @@ impl NvmeTier {
         log: &mut IndexLog,
         lww: &mut HashMap<BlockKey, LwwState>,
         cap: usize,
-    ) -> usize {
-        let (removed, max_pruned) = {
+    ) -> io::Result<usize> {
+        let (keys_to_prune, max_pruned) = {
             let idx_map = self.index.read();
-            gc_lww_with_cap(&idx_map, lww, cap)
+            plan_lww_gc(&idx_map, lww, cap)
         };
-        if removed > 0 && self.advance_floor_locked(log, max_pruned).is_err() {
-            self.compact_errors.fetch_add(1, Ordering::Relaxed);
+        if keys_to_prune.is_empty() {
+            return Ok(0);
         }
-        removed
+        // Persist the floor first; on failure keep all tombstones/watermarks
+        // and the in-memory floor untouched so a retry can still persist them.
+        if let Err(e) = self.advance_floor_locked(log, max_pruned) {
+            self.compact_errors.fetch_add(1, Ordering::Relaxed);
+            return Err(e);
+        }
+        Ok(apply_lww_gc(lww, &keys_to_prune))
     }
 
     pub fn stats(&self) -> NvmeStats {
@@ -1210,6 +1306,15 @@ impl NvmeTier {
                 return Err(e);
             }
 
+            // 3b. Flush the completed slot writes to stable storage BEFORE the
+            //     WAL upsert records commit, so an acknowledged write can never
+            //     reference slab bytes that are lost on power failure.
+            if let Err(e) = self.sync_slab_data() {
+                rollback_slots(&mut guard);
+                self.mark_io_dead();
+                return Err(e);
+            }
+
             // 4. Persist upsert records with hlc_ts BEFORE publishing in memory.
             let mut records: Vec<IndexRecord> = chunk
                 .iter()
@@ -1272,7 +1377,7 @@ impl NvmeTier {
             drop(guard);
             cursor += chunk_len;
         }
-        self.gc_lww_locked(&mut log, &mut lww, MAX_LWW_STATES);
+        self.gc_lww_locked(&mut log, &mut lww, MAX_LWW_STATES)?;
         self.compact_if_needed(&mut log, &lww);
         Ok(())
     }
@@ -1599,7 +1704,7 @@ impl NvmeTier {
         st.last_hlc = st.last_hlc.max(hlc_ts);
         st.tombstone_ts = Some(st.tombstone_ts.map_or(hlc_ts, |t| t.max(hlc_ts)));
         drop(guard);
-        self.gc_lww_locked(&mut log, &mut lww, MAX_LWW_STATES);
+        self.gc_lww_locked(&mut log, &mut lww, MAX_LWW_STATES)?;
         self.compact_if_needed(&mut log, &lww);
         Ok(had_live)
     }
@@ -2382,7 +2487,9 @@ mod tests {
                 {
                     let mut log = tier.log.lock();
                     let mut lww = tier.lww.lock();
-                    let removed = tier.gc_lww_locked(&mut log, &mut lww, 1);
+                    let removed = tier
+                        .gc_lww_locked(&mut log, &mut lww, 1)
+                        .expect("gc_lww_locked");
                     assert_eq!(removed, 1, "tombstone LWW state must be pruned");
                 }
                 assert!(
@@ -2823,5 +2930,121 @@ mod tests {
             0
         );
         assert!(!tier.delete(absent, 150).unwrap());
+    }
+
+    #[test]
+    fn p1_2_slab_fdatasync_precedes_wal_commit_and_failure_fails_closed() {
+        let (dir, _guard) = unique_dir("fdatasync-fail");
+        let path = dir.join("node.slab");
+        let cfg = small_cfg(path.clone(), 4, 0);
+        let k0 = BlockKey::new(0x90, 1);
+        let k1 = BlockKey::new(0x90, 2);
+        let p0 = sample_payload(1);
+        let p1 = sample_payload(2);
+        let log_path = crate::index_log::log_path_for(&path);
+        let log_len_before;
+        {
+            let tier = NvmeTier::open(cfg.clone()).unwrap();
+            assert_eq!(tier.write_batch(&[batch_item(k0, &p0, 10)]).unwrap(), 1);
+            log_len_before = std::fs::metadata(&log_path).unwrap().len();
+            assert!(log_len_before > 0);
+
+            tier.fail_slab_fdatasync.store(true, Ordering::Relaxed);
+            let err = tier
+                .write_batch(&[batch_item(k1, &p1, 20)])
+                .expect_err("slab fdatasync failure must fail write_batch");
+            assert!(
+                err.to_string().contains("injected slab fdatasync"),
+                "unexpected error: {err}"
+            );
+            assert!(tier.is_poisoned(), "fdatasync failure must fail closed");
+            assert_eq!(
+                std::fs::metadata(&log_path).unwrap().len(),
+                log_len_before,
+                "WAL must not commit when slab fdatasync fails"
+            );
+            assert!(tier.contains(k0));
+            assert!(!tier.contains(k1));
+        }
+        // Reopen recovers only the durably committed key.
+        let reopened = NvmeTier::open(cfg).unwrap();
+        assert!(reopened.contains(k0));
+        assert!(!reopened.contains(k1));
+        let mut buf = Vec::new();
+        reopened
+            .read_one(k0, &mut buf)
+            .unwrap()
+            .expect("k0 readable");
+        assert_eq!(buf, p0);
+        assert!(fdatasync_fd(-1).is_err());
+    }
+
+    #[test]
+    fn p2_3_new_slab_fdatasync_failure_unlinks_file_and_is_retryable() {
+        let (dir, _guard) = unique_dir("slab-fdatasync-open");
+        let path = dir.join("node.slab");
+        let cfg = small_cfg(path.clone(), 4, 0);
+        let err = NvmeTier::open_inner_with_faults(cfg.clone(), false, true)
+            .err()
+            .expect("injected new-slab fdatasync failure must propagate");
+        assert!(err.to_string().contains("injected new slab fdatasync"));
+        assert!(
+            !path.exists(),
+            "failed new-slab fdatasync must unlink the newly created slab"
+        );
+        // Retry recreates the slab cleanly.
+        let tier = NvmeTier::open_inner_with_faults(cfg, false, false).expect("retry succeeds");
+        assert!(!tier.is_poisoned());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn p1_4_gc_floor_persist_failure_keeps_tombstones_and_in_memory_floor() {
+        let (dir, _guard) = unique_dir("gc-floor-persist-fail");
+        let cfg = small_cfg(dir.join("node.slab"), 8, 0);
+        let tier = NvmeTier::open(cfg).unwrap();
+        let active = BlockKey::new(0xA0, 1);
+        let victim = BlockKey::new(0xA0, 2);
+        let payload = sample_payload(3);
+        assert_eq!(
+            tier.write_batch(&[batch_item(active, &payload, 50)])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            tier.write_batch(&[batch_item(victim, &payload, 100)])
+                .unwrap(),
+            1
+        );
+        assert!(tier.delete(victim, 200).unwrap());
+
+        // Inject WAL append sync failure so persist_gc_floor fails.
+        tier.log.lock().faults.fail_append_sync = true;
+        {
+            let mut log = tier.log.lock();
+            let mut lww = tier.lww.lock();
+            let err = tier
+                .gc_lww_locked(&mut log, &mut lww, 1)
+                .expect_err("gc floor persist failure must propagate");
+            assert!(!err.to_string().is_empty());
+            assert_eq!(
+                tier.gc_floor_hlc(),
+                0,
+                "in-memory floor must not advance before durable persist"
+            );
+            assert_eq!(
+                log.gc_floor_hlc(),
+                0,
+                "log floor must not advance on failed persist"
+            );
+            assert_eq!(
+                lww.len(),
+                2,
+                "tombstones/watermarks must not be pruned when floor persist fails"
+            );
+            assert!(lww.contains_key(&victim));
+            assert_eq!(lww.get(&victim).unwrap().tombstone_ts, Some(200));
+        }
+        assert!(tier.is_poisoned());
     }
 }
