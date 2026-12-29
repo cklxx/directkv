@@ -54,10 +54,14 @@ impl CrcBridgeManifest {
         let mut sub_lens = Vec::with_capacity(slices.len());
         let mut off = 0usize;
         for s in slices {
-            let crc = memcpy_crc32c(&mut dst[off..off + s.len()], s, non_temporal);
+            let end = off
+                .checked_add(s.len())
+                .expect("CRC bridge slice length overflow");
+            assert!(end <= dst.len(), "CRC bridge destination buffer too small");
+            let crc = memcpy_crc32c(&mut dst[off..end], s, non_temporal);
             sub_crcs.push(crc);
             sub_lens.push(s.len());
-            off += s.len();
+            off = end;
         }
         let whole_crc32c = crc32c_bridge_chunks(&sub_crcs, &sub_lens);
         Self {

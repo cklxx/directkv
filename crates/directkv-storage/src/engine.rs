@@ -32,6 +32,12 @@ const GET_RETRY_ATTEMPTS: usize = 64;
 const MAX_KEY_STATES: usize = 1 << 20;
 const MAX_PRUNED_TOMBSTONES_PER_SHARD: usize = MAX_KEY_STATES / KEY_SHARD_COUNT;
 const KEY_STATE_GC_INTERVAL: u64 = 4096;
+/// Pending spill budget relative to slab slots: bounds in-flight spill memory
+/// when NVMe is stalled or poisoned, while leaving headroom for normal bursts.
+const MAX_SPILLS_PER_SLOT: usize = 4;
+const MIN_MAX_IN_FLIGHT_SPILLS: usize = 16;
+/// Worst-case slab victims captured by one evicting put.
+const MAX_EVICTIONS_PER_PUT: usize = 2;
 
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
@@ -62,8 +68,28 @@ pub struct StorageMetrics {
 }
 
 struct SpillQueue {
-    buf: Mutex<VecDeque<BlockKey>>,
+    state: Mutex<SpillQueueState>,
     cv: Condvar,
+}
+
+#[derive(Default)]
+struct SpillQueueState {
+    buf: VecDeque<BlockKey>,
+    queued: HashSet<BlockKey>,
+}
+
+impl SpillQueueState {
+    fn push(&mut self, key: BlockKey) {
+        if self.queued.insert(key) {
+            self.buf.push_back(key);
+        }
+    }
+
+    fn pop(&mut self) -> Option<BlockKey> {
+        let key = self.buf.pop_front()?;
+        self.queued.remove(&key);
+        Some(key)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -216,6 +242,10 @@ pub struct StorageEngine {
     spill_q: Arc<SpillQueue>,
     /// Guarantees ZERO visibility gap between L1 DDR eviction and L2 NVMe `io_uring` commit!
     in_flight_spills: Arc<RwLock<HashMap<BlockKey, InFlightSpill>>>,
+    /// Serializes eviction-capacity check + slab eviction + spill enqueue.
+    spill_capacity_gate: Mutex<()>,
+    max_in_flight_spills: usize,
+    max_in_flight_spill_bytes: usize,
     /// Sharded per-key generation/tombstone/HLC state (and preserved pruned
     /// tombstone HLCs) guarding promotions, deletes, and stale-eviction
     /// filtering.
@@ -290,9 +320,20 @@ impl StorageEngine {
         spill_batch_size: usize,
     ) -> io::Result<Self> {
         let spill_q = Arc::new(SpillQueue {
-            buf: Mutex::new(VecDeque::with_capacity(256)),
+            state: Mutex::new(SpillQueueState {
+                buf: VecDeque::with_capacity(256),
+                queued: HashSet::new(),
+            }),
             cv: Condvar::new(),
         });
+        let max_in_flight_spills = slab
+            .config
+            .num_slots
+            .max(1)
+            .saturating_mul(MAX_SPILLS_PER_SLOT)
+            .max(MIN_MAX_IN_FLIGHT_SPILLS);
+        let max_in_flight_spill_bytes =
+            max_in_flight_spills.saturating_mul(slab.config.max_payload_len.max(1));
         let in_flight_spills: Arc<RwLock<HashMap<BlockKey, InFlightSpill>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let key_states: KeyStateShards = Arc::new(
@@ -346,12 +387,12 @@ impl StorageEngine {
                     let mut keys = Vec::with_capacity(batch_max);
                     loop {
                         {
-                            let mut guard = q.buf.lock();
-                            if guard.is_empty() && !stop.load(Ordering::Relaxed) {
+                            let mut guard = q.state.lock();
+                            if guard.buf.is_empty() && !stop.load(Ordering::Relaxed) {
                                 q.cv.wait_for(&mut guard, Duration::from_millis(10));
                             }
                             while keys.len() < batch_max {
-                                if let Some(k) = guard.pop_front() {
+                                if let Some(k) = guard.pop() {
                                     keys.push(k);
                                 } else {
                                     break;
@@ -475,6 +516,9 @@ impl StorageEngine {
             nvme,
             spill_q,
             in_flight_spills,
+            spill_capacity_gate: Mutex::new(()),
+            max_in_flight_spills,
+            max_in_flight_spill_bytes,
             key_states,
             next_spill_gen: AtomicU64::new(0),
             key_state_ops: AtomicU64::new(0),
@@ -732,6 +776,20 @@ impl StorageEngine {
         removed
     }
 
+    /// True when the in-flight spill buffer has room for the worst-case slab
+    /// eviction of one put (bounded count and payload bytes). Callers hold
+    /// `spill_capacity_gate` across the check and the evicting slab write.
+    fn spill_has_capacity(&self) -> bool {
+        let map = self.in_flight_spills.read();
+        let reserve_count = MAX_EVICTIONS_PER_PUT.min(self.max_in_flight_spills);
+        if map.len().saturating_add(reserve_count) > self.max_in_flight_spills {
+            return false;
+        }
+        let bytes: usize = map.values().map(|sp| sp.ev.payload.len()).sum();
+        let reserve_bytes = reserve_count.saturating_mul(self.slab.config.max_payload_len);
+        bytes.saturating_add(reserve_bytes) <= self.max_in_flight_spill_bytes
+    }
+
     fn enqueue_evicted(&self, evicted: Vec<EvictedBlock>) {
         if self.nvme.is_none() || evicted.is_empty() {
             return;
@@ -764,9 +822,9 @@ impl StorageEngine {
                 .wrapping_add(1);
             let key = ev.key;
             let mut map = self.in_flight_spills.write();
-            let mut q = self.spill_q.buf.lock();
+            let mut q = self.spill_q.state.lock();
             map.insert(key, InFlightSpill { ev, gen });
-            q.push_back(key);
+            q.push(key);
             drop(q);
             drop(map);
             drop(shard);
@@ -901,6 +959,15 @@ impl StorageEngine {
             // so lock order matches GC (fence -> shard).
         }
 
+        // Fail closed with backpressure before evicting victims into a full
+        // in-flight spill buffer (e.g. slow/poisoned NVMe).
+        let _spill_gate = capture.then(|| self.spill_capacity_gate.lock());
+        if capture && !self.spill_has_capacity() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "NVMe spill buffer at capacity; applying backpressure",
+            ));
+        }
         // Acquire the handoff fence before the key-state shard lock so the
         // lock order matches GC (fence -> shard).
         let handoff_fence = self.eviction_fence.read();
@@ -1102,6 +1169,14 @@ impl StorageEngine {
                 continue 'outer;
             }
 
+            // Fail closed before evicting victims into a full spill buffer.
+            let _spill_gate = capture.then(|| self.spill_capacity_gate.lock());
+            if capture && !self.spill_has_capacity() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "NVMe spill buffer at capacity; applying backpressure",
+                ));
+            }
             // Hold the handoff read fence across slab.put + enqueue_evicted.
             let handoff_fence = self.eviction_fence.read();
             let promoted = {
@@ -1179,7 +1254,7 @@ impl StorageEngine {
                     format!("NVMe spill write failed: {e}"),
                 ));
             }
-            if self.spill_q.buf.lock().is_empty() && self.in_flight_spills.read().is_empty() {
+            if self.spill_q.state.lock().buf.is_empty() && self.in_flight_spills.read().is_empty() {
                 return Ok(());
             }
             if std::time::Instant::now() >= deadline {
@@ -2018,9 +2093,9 @@ mod tests {
             .wrapping_add(1);
         {
             let mut map = engine.in_flight_spills.write();
-            let mut q = engine.spill_q.buf.lock();
+            let mut q = engine.spill_q.state.lock();
             map.insert(key2, InFlightSpill { ev: stale, gen });
-            q.push_back(key2);
+            q.push(key2);
         }
         engine.spill_q.cv.notify_one();
         engine.flush_spills().unwrap();
@@ -2675,7 +2750,7 @@ mod tests {
             .wrapping_add(1);
         {
             let mut map = engine.in_flight_spills.write();
-            let mut q = engine.spill_q.buf.lock();
+            let mut q = engine.spill_q.state.lock();
             map.insert(
                 good,
                 InFlightSpill {
@@ -2702,8 +2777,8 @@ mod tests {
                     gen: gen2,
                 },
             );
-            q.push_back(good);
-            q.push_back(bad);
+            q.push(good);
+            q.push(bad);
         }
         fake.fail_spill_key(bad);
         engine.spill_q.cv.notify_one();
@@ -3330,7 +3405,7 @@ mod tests {
             .wrapping_add(1);
         {
             let mut map = engine.in_flight_spills.write();
-            let mut q = engine.spill_q.buf.lock();
+            let mut q = engine.spill_q.state.lock();
             map.insert(
                 key2,
                 InFlightSpill {
@@ -3344,7 +3419,7 @@ mod tests {
                     gen,
                 },
             );
-            q.push_back(key2);
+            q.push(key2);
         }
         engine.spill_q.cv.notify_one();
         engine.flush_spills().unwrap();
@@ -3419,5 +3494,58 @@ mod tests {
         let got = engine.get(key, &mut out).unwrap().expect("live value");
         assert_eq!(out, payload);
         assert_eq!(got.hlc_ts, 100);
+    }
+
+    #[test]
+    fn p1_3_stalled_nvme_spill_buffer_and_queue_stay_bounded() {
+        let fake = FakeBackend::new(false, true);
+        let engine = build_test_engine(fake.clone(), 2, 1);
+        let _release = ReleaseGuard(fake.clone());
+        let mut backpressure = 0usize;
+        for i in 0..64usize {
+            let key = test_key(i);
+            match engine.put(key, &test_payload(i, 512), None, i as u64 + 1) {
+                Ok(_) => {}
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+                    backpressure += 1;
+                }
+            }
+        }
+        assert!(backpressure > 0, "stalled NVMe must apply backpressure");
+        let map = engine.in_flight_spills.read();
+        assert!(map.len() <= engine.max_in_flight_spills);
+        let bytes: usize = map.values().map(|sp| sp.ev.payload.len()).sum();
+        assert!(bytes <= engine.max_in_flight_spill_bytes);
+        drop(map);
+        let q = engine.spill_q.state.lock();
+        assert!(q.buf.len() <= engine.max_in_flight_spills);
+        assert!(q.buf.len() <= engine.in_flight_spills.read().len() + 1);
+        drop(q);
+        fake.release();
+    }
+
+    #[test]
+    fn p1_3_repeated_key_evictions_do_not_duplicate_spill_queue() {
+        let fake = FakeBackend::new(false, true);
+        let engine = build_test_engine(fake.clone(), 1, 1);
+        let _release = ReleaseGuard(fake.clone());
+        let ka = test_key(900);
+        let kb = test_key(901);
+        engine.put(ka, &test_payload(1, 256), None, 1).unwrap();
+        engine.put(kb, &test_payload(2, 256), None, 2).unwrap();
+        for i in 0..20u64 {
+            let key = if i % 2 == 0 { ka } else { kb };
+            engine
+                .put(key, &test_payload(3 + i as usize, 256), None, 10 + i)
+                .unwrap();
+        }
+        let q = engine.spill_q.state.lock();
+        assert!(
+            q.buf.len() <= 2,
+            "duplicate key spill_q entries must dedupe"
+        );
+        drop(q);
+        fake.release();
     }
 }

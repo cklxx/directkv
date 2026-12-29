@@ -564,6 +564,7 @@ fn read_disk_slot_hlc(
     slot_bytes: usize,
     slot: u32,
     key: BlockKey,
+    expected_payload_len: u32,
     max_payload_len: usize,
     scratch: &OwnedMemRegion,
 ) -> Option<u64> {
@@ -601,6 +602,7 @@ fn read_disk_slot_hlc(
     if hdr.magic != NVME_SLOT_MAGIC
         || hdr.key_lo != key.lo
         || hdr.key_hi != key.hi
+        || hdr.payload_len != expected_payload_len
         || hdr.payload_len as usize > max_payload_len
     {
         return None;
@@ -841,7 +843,8 @@ impl NvmeTier {
         let slot_bytes = geom.slot_bytes;
         // Replay the crash-safe index log + snapshot before serving reads.
         let (mut index_log, replayed) = IndexLog::recover(&config.path, config.snapshot_every)?;
-        let mut index = HashMap::with_capacity(replayed.snapshot.len() + replayed.ops.len());
+        let mut index: HashMap<BlockKey, NvmeIndexEntry> =
+            HashMap::with_capacity(replayed.snapshot.len() + replayed.ops.len());
         let mut slot_keys = vec![None; config.num_slots];
         let mut lww: HashMap<BlockKey, LwwState> = HashMap::new();
         let validate = |slot: u32, len: u32| {
@@ -873,19 +876,25 @@ impl NvmeTier {
         let needs_disk_hlc = replayed
             .snapshot
             .iter()
-            .any(|e| !e.delete && !e.evict && e.hlc_ts == 0)
+            .any(|e| (!e.evict || e.delete) && e.hlc_ts == 0)
             || replayed
                 .ops
                 .iter()
-                .any(|e| !e.delete && !e.evict && e.hlc_ts == 0);
+                .any(|e| (!e.evict || e.delete) && e.hlc_ts == 0);
         let hdr_scratch = if needs_disk_hlc {
             OwnedMemRegion::alloc_ddr(4096, config.numa_node, false).ok()
         } else {
             None
         };
+        let mut legacy_delete_slots: HashMap<BlockKey, (u32, u32)> = HashMap::new();
         for e in &replayed.snapshot {
             validate_hlc(e.hlc_ts)?;
             if e.delete {
+                if e.hlc_ts == 0 {
+                    if let Some(entry) = index.get(&e.key).copied() {
+                        legacy_delete_slots.insert(e.key, (entry.disk_slot, entry.payload_len));
+                    }
+                }
                 if let Some(entry) = index.remove(&e.key) {
                     clear_slot_for_key(&mut slot_keys, entry, e.key);
                 }
@@ -918,6 +927,11 @@ impl NvmeTier {
         for op in &replayed.ops {
             validate_hlc(op.hlc_ts)?;
             if op.delete {
+                if op.hlc_ts == 0 {
+                    if let Some(entry) = index.get(&op.key).copied() {
+                        legacy_delete_slots.insert(op.key, (entry.disk_slot, entry.payload_len));
+                    }
+                }
                 if let Some(entry) = index.remove(&op.key) {
                     clear_slot_for_key(&mut slot_keys, entry, op.key);
                 }
@@ -947,16 +961,22 @@ impl NvmeTier {
         }
         // Resolve deferred legacy V1 zero-HLC upserts ONLY from the final live
         // index: slots deleted/reused during replay must not brick open().
-        let deferred: Vec<(BlockKey, u32)> = index
+        let deferred: Vec<(BlockKey, u32, u32)> = index
             .iter()
             .filter(|(k, _)| lww.get(*k).is_none_or(|st| st.last_hlc == 0))
-            .map(|(&k, e)| (k, e.disk_slot))
+            .map(|(&k, e)| (k, e.disk_slot, e.payload_len))
             .collect();
-        for (key, slot) in deferred {
+        for (key, slot, payload_len) in deferred {
             let disk_hlc = match hdr_scratch.as_ref() {
-                Some(scratch) => {
-                    read_disk_slot_hlc(fd, slot_bytes, slot, key, config.max_payload_len, scratch)
-                }
+                Some(scratch) => read_disk_slot_hlc(
+                    fd,
+                    slot_bytes,
+                    slot,
+                    key,
+                    payload_len,
+                    config.max_payload_len,
+                    scratch,
+                ),
                 None => None,
             };
             let Some(hlc) = disk_hlc.filter(|&h| crate::valid_mutation_hlc(h)) else {
@@ -970,6 +990,29 @@ impl NvmeTier {
             }
             if let Some(entry) = index.get_mut(&key) {
                 entry.hlc_ts = hlc;
+            }
+        }
+        for (key, (slot, payload_len)) in legacy_delete_slots {
+            if index.contains_key(&key) || lww.get(&key).and_then(|st| st.tombstone_ts) != Some(0) {
+                continue;
+            }
+            let Some(scratch) = hdr_scratch.as_ref() else {
+                continue;
+            };
+            let disk_hlc = read_disk_slot_hlc(
+                fd,
+                slot_bytes,
+                slot,
+                key,
+                payload_len,
+                config.max_payload_len,
+                scratch,
+            );
+            if let Some(hlc) = disk_hlc.filter(|&h| crate::valid_mutation_hlc(h)) {
+                if let Some(st) = lww.get_mut(&key) {
+                    st.last_hlc = st.last_hlc.max(hlc);
+                    st.tombstone_ts = Some(st.tombstone_ts.map_or(hlc, |t| t.max(hlc)));
+                }
             }
         }
         drop(hdr_scratch);
@@ -3956,5 +3999,99 @@ mod tests {
             assert_eq!(buf, sample_payload((i + 2) as u8));
             assert_eq!(hlc, 202 + i as u64);
         }
+    }
+
+    fn write_v1_snapshot(cfg: &NvmeConfig, entries: &[(BlockKey, u32, u32)]) {
+        let mut snap = Vec::new();
+        snap.extend_from_slice(&0x444B_5653u32.to_le_bytes());
+        snap.extend_from_slice(&1u32.to_le_bytes());
+        snap.extend_from_slice(&1u64.to_le_bytes());
+        snap.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for &(key, slot, len) in entries {
+            snap.extend_from_slice(&key.lo.to_le_bytes());
+            snap.extend_from_slice(&key.hi.to_le_bytes());
+            snap.extend_from_slice(&slot.to_le_bytes());
+            snap.extend_from_slice(&len.to_le_bytes());
+        }
+        let crc = directkv_sys::crc32c_hw(&snap);
+        snap.extend_from_slice(&crc.to_le_bytes());
+        std::fs::write(crate::index_log::snapshot_path_for(&cfg.path), &snap).unwrap();
+        std::fs::write(crate::index_log::log_path_for(&cfg.path), b"").unwrap();
+    }
+
+    fn write_v1_delete_log(cfg: &NvmeConfig, key: BlockKey, seq: u64) {
+        let mut rec = Vec::with_capacity(44);
+        rec.extend_from_slice(&0x444B_564Cu32.to_le_bytes());
+        rec.extend_from_slice(&seq.to_le_bytes());
+        rec.extend_from_slice(&key.lo.to_le_bytes());
+        rec.extend_from_slice(&key.hi.to_le_bytes());
+        rec.extend_from_slice(&0u32.to_le_bytes());
+        rec.extend_from_slice(&0u32.to_le_bytes());
+        rec.extend_from_slice(&1u32.to_le_bytes());
+        let crc = directkv_sys::crc32c_hw(&rec);
+        rec.extend_from_slice(&crc.to_le_bytes());
+        std::fs::write(crate::index_log::log_path_for(&cfg.path), &rec).unwrap();
+    }
+
+    #[test]
+    fn p2_7_v1_snapshot_payload_len_mismatch_fails_closed() {
+        let (dir, _guard) = unique_dir("v1-len-mismatch");
+        let cfg = small_cfg(dir.join("node.slab"), 4, 0);
+        let key = BlockKey::new(0x71, 0x82);
+        let payload = sample_payload(6);
+        {
+            let tier = NvmeTier::open(cfg.clone()).unwrap();
+            tier.write_batch(&[NvmeBatchItem {
+                key,
+                payload: &payload,
+                payload_crc32c: directkv_sys::crc32c_hw(&payload),
+                hlc_ts: 777,
+            }])
+            .unwrap();
+        }
+        write_v1_snapshot(&cfg, &[(key, 0, payload.len() as u32 + 1)]);
+        let err = NvmeTier::open(cfg)
+            .err()
+            .expect("V1 payload_len mismatch must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn p2_8_v1_legacy_delete_recovers_prior_slot_hlc() {
+        let (dir, _guard) = unique_dir("v1-delete-hlc");
+        let cfg = small_cfg(dir.join("node.slab"), 4, 0);
+        let key = BlockKey::new(0x55, 0x66);
+        let payload = sample_payload(7);
+        {
+            let tier = NvmeTier::open(cfg.clone()).unwrap();
+            tier.write_batch(&[NvmeBatchItem {
+                key,
+                payload: &payload,
+                payload_crc32c: directkv_sys::crc32c_hw(&payload),
+                hlc_ts: 777,
+            }])
+            .unwrap();
+        }
+        write_v1_snapshot(&cfg, &[(key, 0, payload.len() as u32)]);
+        write_v1_delete_log(&cfg, key, 2);
+        let tier = NvmeTier::open(cfg).unwrap();
+        let (_, last_hlc, tomb) = tier
+            .recovered_key_states()
+            .into_iter()
+            .find(|(k, _, _)| *k == key)
+            .expect("deleted key state recovered");
+        assert_eq!(last_hlc, 777);
+        assert_eq!(tomb, Some(777));
+        assert_eq!(
+            tier.write_batch(&[NvmeBatchItem {
+                key,
+                payload: &payload,
+                payload_crc32c: directkv_sys::crc32c_hw(&payload),
+                hlc_ts: 700,
+            }])
+            .unwrap(),
+            0,
+            "stale put below recovered tombstone HLC must be rejected"
+        );
     }
 }

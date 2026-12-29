@@ -237,13 +237,34 @@ impl MembershipTable {
         if known || member_slots_used(&g) < MAX_MEMBERS {
             return true;
         }
-        let has_status = |status: NodeStatus| {
+        g.ring
+            .nodes
+            .iter()
+            .any(|(&id, n)| id != g.self_id && n.status == NodeStatus::Dead)
+    }
+
+    /// Number of new member slots currently admissible: free capacity plus
+    /// reclaimable entries of the permitted status. Unverified callers pass
+    /// `allow_suspect_evict = false` so only Dead entries are reclaimable.
+    pub fn admission_slot_budget(&self, allow_suspect_evict: bool) -> usize {
+        let g = self.inner.read();
+        let used = member_slots_used(&g);
+        if used < MAX_MEMBERS {
+            return MAX_MEMBERS - used;
+        }
+        let count = |status: NodeStatus| {
             g.ring
                 .nodes
                 .iter()
-                .any(|(&id, n)| id != g.self_id && n.status == status)
+                .filter(|(&id, n)| id != g.self_id && n.status == status)
+                .count()
         };
-        has_status(NodeStatus::Dead) || (direct && has_status(NodeStatus::Suspect))
+        let dead = count(NodeStatus::Dead);
+        if allow_suspect_evict {
+            dead + count(NodeStatus::Suspect)
+        } else {
+            dead
+        }
     }
 
     /// Look up a currently known member by its control-plane UDP endpoint in O(1).
@@ -768,13 +789,9 @@ fn merge_one_locked(
         }
     }
     if prev.is_none() && member_slots_used(g) >= MAX_MEMBERS {
-        // Bounded table: reclaim the oldest Dead entry first. Verified direct
-        // contacts may also replace an oldest Suspect; otherwise new
-        // descriptors are rejected so the table can never grow unbounded.
-        if !try_evict_oldest_locked(g, NodeStatus::Dead) && direct_contact {
-            let _ = try_evict_oldest_locked(g, NodeStatus::Suspect);
-        }
-        if member_slots_used(g) >= MAX_MEMBERS {
+        // Bounded table: only Dead entries are reclaimable here so an
+        // unauthenticated raw Ping can never evict a legitimate Suspect.
+        if !try_evict_oldest_locked(g, NodeStatus::Dead) {
             return MergeOutcome::REJECTED;
         }
     }
@@ -2096,5 +2113,24 @@ mod tests {
                 "rejected revival must not alter {status:?} entry"
             );
         }
+    }
+
+    #[test]
+    fn full_table_never_evicts_suspect_for_new_unverified_peer() {
+        let t = table();
+        let members: Vec<NodeDescriptor> = (2..=MAX_MEMBERS as u32)
+            .map(|id| desc(id, 1, NodeStatus::Alive))
+            .collect();
+        t.merge_members(members, None);
+        t.merge_member(desc(2, 1, NodeStatus::Suspect), false);
+        assert_eq!(t.admission_slot_budget(false), 0);
+        assert_eq!(t.admission_slot_budget(true), 1);
+        let new_id = MAX_MEMBERS as u32 + 1;
+        assert!(!t.precheck_new_member(&desc(new_id, 1, NodeStatus::Alive), true));
+        assert!(!t.merge_member(desc(new_id, 1, NodeStatus::Alive), true));
+        let snap = t.ring_snapshot();
+        assert_eq!(snap.nodes.len(), MAX_MEMBERS);
+        assert_eq!(snap.get_node(2).unwrap().status, NodeStatus::Suspect);
+        assert!(snap.get_node(new_id).is_none());
     }
 }
