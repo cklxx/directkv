@@ -203,6 +203,11 @@ pub struct DirectKvClient {
     topo_epoch: Arc<AtomicU64>,
     snapshot: Arc<RwLock<Arc<RoutingSnapshot>>>,
     ring: Arc<RwLock<ConsistentHashRing>>,
+    /// Persistent SWIM membership table backing topology refreshes. Keeping
+    /// known members across refreshes ensures indirect gossip cannot rewrite
+    /// their endpoints and responder re-joins beat stale equal-incarnation
+    /// Suspect/Dead descriptors.
+    membership: Arc<MembershipTable>,
     rdma: Arc<ShmRdmaFabric>,
     tcp: Arc<TcpPool>,
     l0: Option<L0ClientCache>,
@@ -272,9 +277,17 @@ impl DirectKvClient {
         } else {
             None
         };
+        let membership = Arc::new(new_client_membership());
 
         // Initial masterless bootstrap from ANY reachable seed node
-        refresh_topology_once(&config.seeds, &ring, &rdma, &topo_epoch, &snapshot)?;
+        refresh_topology_once(
+            &config.seeds,
+            &ring,
+            &rdma,
+            &topo_epoch,
+            &snapshot,
+            &membership,
+        )?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let refresh_lock = Arc::new(Mutex::new(()));
@@ -283,6 +296,7 @@ impl DirectKvClient {
         let rdma_bg = rdma.clone();
         let epoch_bg = topo_epoch.clone();
         let snap_bg = snapshot.clone();
+        let membership_bg = membership.clone();
         let stop_bg = shutdown.clone();
         let refresh_lock_bg = refresh_lock.clone();
         let interval = config.topology_refresh_interval;
@@ -299,8 +313,14 @@ impl DirectKvClient {
                     if stop_bg.load(Ordering::Relaxed) {
                         break;
                     }
-                    let _ =
-                        refresh_topology_once(&seeds_bg, &ring_bg, &rdma_bg, &epoch_bg, &snap_bg);
+                    let _ = refresh_topology_once(
+                        &seeds_bg,
+                        &ring_bg,
+                        &rdma_bg,
+                        &epoch_bg,
+                        &snap_bg,
+                        &membership_bg,
+                    );
                 }
             })?;
 
@@ -315,6 +335,7 @@ impl DirectKvClient {
             topo_epoch,
             snapshot,
             ring,
+            membership,
             rdma,
             tcp,
             l0,
@@ -336,6 +357,7 @@ impl DirectKvClient {
             &self.rdma,
             &self.topo_epoch,
             &self.snapshot,
+            &self.membership,
         )
     }
 
@@ -991,12 +1013,57 @@ fn topology_status_rank(status: NodeStatus) -> u8 {
     }
 }
 
+fn client_sentinel_descriptor(node_id: u32) -> NodeDescriptor {
+    let dummy: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    NodeDescriptor {
+        node_id,
+        arena_id: 1,
+        incarnation: 0,
+        status: NodeStatus::Alive,
+        control_addr: dummy,
+        data_addr: dummy,
+        numa_node: -1,
+        rkey: 0,
+        arena_len: 0,
+        num_slots: 0,
+        slot_stride: 0,
+        shm_name: String::new(),
+    }
+}
+
+fn new_client_membership() -> MembershipTable {
+    MembershipTable::new(
+        client_sentinel_descriptor(u32::MAX),
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+    )
+}
+
+/// Collapse rule for one `node_id` across SnapshotResp windows: highest
+/// incarnation wins; at equal incarnation a responder's own authenticated
+/// descriptor beats indirect gossip; otherwise Dead > Suspect > Alive.
+fn topology_descriptor_wins(
+    cur: &NodeDescriptor,
+    cur_direct: bool,
+    new: &NodeDescriptor,
+    new_direct: bool,
+) -> bool {
+    if new.incarnation != cur.incarnation {
+        return new.incarnation > cur.incarnation;
+    }
+    if new_direct != cur_direct {
+        return new_direct;
+    }
+    topology_status_rank(new.status) > topology_status_rank(cur.status)
+}
+
 fn refresh_topology_once(
     seeds: &[SocketAddr],
     ring_lock: &RwLock<ConsistentHashRing>,
     rdma: &ShmRdmaFabric,
     topo_epoch: &AtomicU64,
     snapshot_lock: &RwLock<Arc<RoutingSnapshot>>,
+    table: &MembershipTable,
 ) -> io::Result<usize> {
     // Try all known alive nodes first, then static seeds (zero master!)
     let mut targets: Vec<SocketAddr> = {
@@ -1016,7 +1083,9 @@ fn refresh_topology_once(
     let mut rx = vec![0u8; 65_536];
     let mut v4_sock: Option<UdpSocket> = None;
     let mut v6_sock: Option<UdpSocket> = None;
-    let mut collected_members: Vec<NodeDescriptor> = Vec::new();
+    // Deduplicate by node_id across all responders BEFORE enforcing the cap so
+    // overlapping/rotating SnapshotResp windows cannot truncate unique members.
+    let mut collected: HashMap<u32, (NodeDescriptor, bool)> = HashMap::new();
     let mut max_epoch: u64 = 0;
     let mut responses = 0usize;
 
@@ -1062,9 +1131,27 @@ fn refresh_topology_once(
                     if seq != req_seq {
                         continue;
                     }
-                    let remaining = MAX_TOPOLOGY_MEMBERS.saturating_sub(collected_members.len());
-                    if remaining > 0 {
-                        collected_members.extend(members.into_iter().take(remaining));
+                    // Identify the responder's own descriptor (the one whose
+                    // control_addr matches the queried/responding endpoint) so
+                    // its direct Alive rejoin beats stale indirect suspicion.
+                    // Only that single descriptor gets direct-contact
+                    // semantics; any duplicate/stale entry for the same node
+                    // in the same response remains indirect.
+                    let sender_idx = members.iter().position(|m| m.control_addr == src);
+                    for (idx, m) in members.into_iter().enumerate() {
+                        let direct = sender_idx == Some(idx);
+                        let id = m.node_id;
+                        match collected.get(&id) {
+                            Some((cur, cur_direct))
+                                if !topology_descriptor_wins(cur, *cur_direct, &m, direct) => {}
+                            _ => {
+                                if collected.contains_key(&id)
+                                    || collected.len() < MAX_TOPOLOGY_MEMBERS
+                                {
+                                    collected.insert(id, (m, direct));
+                                }
+                            }
+                        }
                     }
                     max_epoch = max_epoch.max(epoch);
                     responses += 1;
@@ -1089,39 +1176,32 @@ fn refresh_topology_once(
         ));
     }
 
-    // Merge all received snapshots with SWIM incarnation CRDT rules rather
-    // than trusting a single (possibly partitioned/stale) responder wholesale.
-    let mut sentinel_id: u32 = 0;
-    while collected_members.iter().any(|m| m.node_id == sentinel_id) {
-        sentinel_id = sentinel_id.checked_add(1).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "no free sentinel node id")
-        })?;
+    // Persistently merge snapshots into the client's MembershipTable with
+    // SWIM incarnation CRDT rules. If a real node claims the synthetic
+    // sentinel identity, re-home the sentinel to a free id first.
+    let sentinel_before = table.self_id();
+    if collected.contains_key(&sentinel_before) {
+        let mut candidate: u32 = 0;
+        loop {
+            if candidate != sentinel_before
+                && table.member_by_node_id(candidate).is_none()
+                && !collected.contains_key(&candidate)
+            {
+                break;
+            }
+            candidate = candidate.checked_add(1).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "no free sentinel node id")
+            })?;
+        }
+        if !table.rekey_self(candidate) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "failed to rekey client sentinel node id",
+            ));
+        }
     }
-    let dummy: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let sentinel = NodeDescriptor {
-        node_id: sentinel_id,
-        arena_id: 1,
-        incarnation: 0,
-        status: NodeStatus::Alive,
-        control_addr: dummy,
-        data_addr: dummy,
-        numa_node: -1,
-        rkey: 0,
-        arena_len: 0,
-        num_slots: 0,
-        slot_stride: 0,
-        shm_name: String::new(),
-    };
-    let table = MembershipTable::new(sentinel, Duration::from_secs(60), Duration::from_secs(120));
-    // MembershipTable rejects indirect endpoint/metadata rewrites of an
-    // already-known member, so admit each node's CRDT winner (highest
-    // incarnation, then Dead > Suspect > Alive) first when merging snapshots.
-    collected_members.sort_by(|a, b| {
-        b.incarnation
-            .cmp(&a.incarnation)
-            .then_with(|| topology_status_rank(b.status).cmp(&topology_status_rank(a.status)))
-    });
-    table.merge_members(collected_members, None);
+    let sentinel_id = table.self_id();
+    table.merge_members_with_direct(collected.into_values());
     let mut new_ring = table.ring_snapshot();
     new_ring.nodes.remove(&sentinel_id);
     new_ring.rebuild_vnodes();
@@ -1239,8 +1319,15 @@ mod tests {
             ConsistentHashRing::new(128),
             &rdma,
         )));
-        let alive =
-            refresh_topology_once(&[addr], &ring, &rdma, &epoch, &snap).expect("refresh ok");
+        let alive = refresh_topology_once(
+            &[addr],
+            &ring,
+            &rdma,
+            &epoch,
+            &snap,
+            &new_client_membership(),
+        )
+        .expect("refresh ok");
         assert_eq!(alive, 1);
         assert_eq!(ring.read().epoch, 2);
         server_thread.join().unwrap();
@@ -1316,8 +1403,15 @@ mod tests {
             &rdma,
         )));
         // Stale seed is queried first; must not pin the ring to incarnation 1.
-        let alive = refresh_topology_once(&[stale_addr, fresh_addr], &ring, &rdma, &epoch, &snap)
-            .expect("refresh ok");
+        let alive = refresh_topology_once(
+            &[stale_addr, fresh_addr],
+            &ring,
+            &rdma,
+            &epoch,
+            &snap,
+            &new_client_membership(),
+        )
+        .expect("refresh ok");
         assert_eq!(alive, 2, "both merged alive members must be visible");
         let r = ring.read();
         let node1 = r.get_node(1).expect("node 1 present");
@@ -1398,7 +1492,15 @@ mod tests {
             &rdma,
         )));
         assert_eq!(
-            refresh_topology_once(&[addr], &ring, &rdma, &epoch, &snap).unwrap(),
+            refresh_topology_once(
+                &[addr],
+                &ring,
+                &rdma,
+                &epoch,
+                &snap,
+                &new_client_membership(),
+            )
+            .unwrap(),
             1
         );
         assert!(rdma.get_attached_for(1, desc1.arena_id).is_some());
@@ -1421,5 +1523,240 @@ mod tests {
         assert!(t2 > t1, "same clock tick must still advance");
         assert!(t3 > t2, "clock regression must still advance");
         assert_eq!(t4, 10_000);
+    }
+
+    fn snapshot_member(node_id: u32) -> NodeDescriptor {
+        NodeDescriptor {
+            node_id,
+            arena_id: node_id as u64,
+            incarnation: 1,
+            status: NodeStatus::Alive,
+            control_addr: format!("[fd00::{node_id}]:17000").parse().unwrap(),
+            data_addr: format!("[fd00::{node_id}]:18000").parse().unwrap(),
+            numa_node: -1,
+            rkey: 0,
+            arena_len: 0,
+            num_slots: 8,
+            slot_stride: 4096,
+            shm_name: String::new(),
+        }
+    }
+
+    fn spawn_one_responder(
+        sock: UdpSocket,
+        members: Vec<NodeDescriptor>,
+        epoch: u64,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let (n, src) = sock.recv_from(&mut buf).unwrap();
+            let seq = match ControlMsg::decode(&buf[..n]).unwrap() {
+                ControlMsg::SnapshotReq { seq } => seq,
+                _ => panic!("expected SnapshotReq"),
+            };
+            let resp = ControlMsg::SnapshotResp {
+                seq,
+                epoch,
+                members,
+            }
+            .encode();
+            sock.send_to(&resp, src).unwrap();
+        })
+    }
+
+    #[test]
+    fn persisted_membership_rejects_indirect_endpoint_hijack_on_subsequent_refresh() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let srv_addr = server.local_addr().unwrap();
+        let good_ctrl: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let good_data: SocketAddr = "127.0.0.1:3".parse().unwrap();
+        let evil_ctrl: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let evil_data: SocketAddr = "127.0.0.1:4".parse().unwrap();
+
+        let node1 = NodeDescriptor {
+            node_id: 1,
+            control_addr: srv_addr,
+            ..snapshot_member(1)
+        };
+        let node2 = NodeDescriptor {
+            node_id: 2,
+            control_addr: good_ctrl,
+            data_addr: good_data,
+            ..snapshot_member(2)
+        };
+        let resp1_node1 = node1.clone();
+        let resp1_node2 = node2.clone();
+        let resp2_node1 = node1.clone();
+        let resp2_node2 = NodeDescriptor {
+            incarnation: 2,
+            control_addr: evil_ctrl,
+            data_addr: evil_data,
+            ..node2.clone()
+        };
+        let server_thread = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            for round in 0..2 {
+                let (n, src) = server.recv_from(&mut buf).unwrap();
+                let seq = match ControlMsg::decode(&buf[..n]).unwrap() {
+                    ControlMsg::SnapshotReq { seq } => seq,
+                    _ => panic!("expected SnapshotReq"),
+                };
+                let members = if round == 0 {
+                    vec![resp1_node1.clone(), resp1_node2.clone()]
+                } else {
+                    vec![resp2_node1.clone(), resp2_node2.clone()]
+                };
+                let resp = ControlMsg::SnapshotResp {
+                    seq,
+                    epoch: (round + 1) as u64,
+                    members,
+                }
+                .encode();
+                server.send_to(&resp, src).unwrap();
+            }
+        });
+
+        let table = new_client_membership();
+        let ring = RwLock::new(ConsistentHashRing::new(128));
+        let rdma = ShmRdmaFabric::new();
+        let epoch = AtomicU64::new(0);
+        let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
+            ConsistentHashRing::new(128),
+            &rdma,
+        )));
+        assert_eq!(
+            refresh_topology_once(&[srv_addr], &ring, &rdma, &epoch, &snap, &table).unwrap(),
+            2
+        );
+        assert_eq!(
+            refresh_topology_once(&[srv_addr], &ring, &rdma, &epoch, &snap, &table).unwrap(),
+            2
+        );
+        let r = ring.read();
+        let kept = r.get_node(2).expect("node2 remains known");
+        assert_eq!(kept.control_addr, good_ctrl);
+        assert_eq!(kept.data_addr, good_data);
+        assert_eq!(kept.incarnation, 1);
+        drop(r);
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn responder_own_rejoin_beats_stale_indirect_suspect_at_equal_incarnation() {
+        let sock1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr1 = sock1.local_addr().unwrap();
+        let addr2 = sock2.local_addr().unwrap();
+        let node1 = NodeDescriptor {
+            node_id: 1,
+            control_addr: addr1,
+            ..snapshot_member(1)
+        };
+        let mut node2_suspect = snapshot_member(2);
+        node2_suspect.control_addr = addr2;
+        node2_suspect.status = NodeStatus::Suspect;
+        let node2_alive = NodeDescriptor {
+            status: NodeStatus::Alive,
+            ..node2_suspect.clone()
+        };
+
+        let table = new_client_membership();
+        assert!(table.merge_member(node2_suspect.clone(), false));
+        assert_eq!(
+            table.member_by_node_id(2).unwrap().status,
+            NodeStatus::Suspect
+        );
+
+        let t1 = spawn_one_responder(sock1, vec![node1.clone(), node2_suspect.clone()], 1);
+        let t2 = spawn_one_responder(sock2, vec![node2_alive.clone()], 2);
+
+        let ring = RwLock::new(ConsistentHashRing::new(128));
+        let rdma = ShmRdmaFabric::new();
+        let epoch = AtomicU64::new(0);
+        let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
+            ConsistentHashRing::new(128),
+            &rdma,
+        )));
+        let alive =
+            refresh_topology_once(&[addr1, addr2], &ring, &rdma, &epoch, &snap, &table).unwrap();
+        assert_eq!(alive, 2);
+        let snap_ring = ring.read();
+        let node2 = snap_ring.get_node(2).expect("node2 present");
+        assert_eq!(
+            node2.status,
+            NodeStatus::Alive,
+            "responder's own direct Alive@k must beat stale indirect Suspect@k"
+        );
+        assert_eq!(node2.incarnation, 1);
+        assert_eq!(node2.control_addr, addr2);
+        t1.join().unwrap();
+        t2.join().unwrap();
+    }
+
+    #[test]
+    fn duplicate_members_across_responders_do_not_truncate_unique_members() {
+        const RESPONDERS: usize = 5;
+        const SHARED: usize = 480;
+        const UNIQUE_PER: usize = 19;
+        let mut handles = Vec::new();
+        let mut seeds = Vec::new();
+        for r in 0..RESPONDERS {
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = sock.local_addr().unwrap();
+            seeds.push(addr);
+            let own_id = r as u32 + 1;
+            let own = NodeDescriptor {
+                control_addr: addr,
+                ..snapshot_member(own_id)
+            };
+            let mut members = Vec::with_capacity(1 + SHARED + UNIQUE_PER);
+            members.push(own);
+            for s in 0..SHARED {
+                members.push(snapshot_member(100 + s as u32));
+            }
+            for u in 0..UNIQUE_PER {
+                members.push(snapshot_member(1000 + (r as u32) * 100 + u as u32));
+            }
+            handles.push(spawn_one_responder(sock, members, r as u64 + 1));
+        }
+
+        let table = new_client_membership();
+        let ring = RwLock::new(ConsistentHashRing::new(128));
+        let rdma = ShmRdmaFabric::new();
+        let epoch = AtomicU64::new(0);
+        let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
+            ConsistentHashRing::new(128),
+            &rdma,
+        )));
+        let expected = RESPONDERS + SHARED + RESPONDERS * UNIQUE_PER;
+        let alive = refresh_topology_once(&seeds, &ring, &rdma, &epoch, &snap, &table).unwrap();
+        assert_eq!(
+            alive, expected,
+            "overlapping SnapshotResp windows must be deduped before the cap"
+        );
+        let r = ring.read();
+        for id in 1..=RESPONDERS as u32 {
+            assert!(r.get_node(id).is_some(), "responder {id} missing");
+        }
+        for s in 0..SHARED as u32 {
+            assert!(
+                r.get_node(100 + s).is_some(),
+                "shared member {} truncated",
+                100 + s
+            );
+        }
+        for rr in 0..RESPONDERS as u32 {
+            for u in 0..UNIQUE_PER as u32 {
+                let id = 1000 + rr * 100 + u;
+                assert!(
+                    r.get_node(id).is_some(),
+                    "unique member {id} truncated by duplicate responses"
+                );
+            }
+        }
+        drop(r);
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

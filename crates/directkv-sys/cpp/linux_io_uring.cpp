@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <linux/io_uring.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -116,6 +117,53 @@ int drain_pending_cqes(DkvUring* r) {
     }
     return 0;
 }
+
+// Reap exactly `expected` completions from the CQ ring, waiting via
+// IORING_ENTER_GETEVENTS as needed. Once SQEs have been submitted to the
+// kernel this function NEVER returns early on a syscall error: returning while
+// DMA is still in flight would let the caller free/Fault buffers the kernel is
+// still reading or writing. Returns 0, or -EIO if an out-of-range CQE was seen
+// (all expected completions are still drained before returning).
+int reap_expected_cqes(
+    DkvUring* r,
+    uint32_t expected,
+    uint32_t valid_bound,
+    DkvIoCqe* out_cqes,
+    uint32_t* out_reaped
+) {
+    const uint32_t cmask = *r->cq_mask;
+    uint32_t chead = __atomic_load_n(r->cq_head, __ATOMIC_RELAXED);
+    uint32_t reaped = 0;
+    int err = 0;
+    while (reaped < expected) {
+        uint32_t ctail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
+        while (chead != ctail && reaped < expected) {
+            const struct io_uring_cqe* cqe = &r->cqes[chead & cmask];
+            if (!valid_cqe(cqe, valid_bound)) {
+                err = -EIO;
+            } else {
+                out_cqes[reaped].user_data = cqe->user_data;
+                out_cqes[reaped].res       = cqe->res;
+                out_cqes[reaped].flags     = cqe->flags;
+            }
+            ++chead;
+            ++reaped;
+            if (r->pending_cqes > 0) --r->pending_cqes;
+        }
+        __atomic_store_n(r->cq_head, chead, __ATOMIC_RELEASE);
+        if (reaped >= expected) break;
+        int ret = sys_io_uring_enter(r->ring_fd, 0, expected - reaped, IORING_ENTER_GETEVENTS);
+        if (ret < 0) {
+            if (errno == EINTR) continue;
+            // Never bail out with live DMA even on unexpected ring errors:
+            // yield and keep draining the shared CQ ring until every submitted
+            // request has completed.
+            sched_yield();
+        }
+    }
+    *out_reaped = reaped;
+    return err;
+}
 } // namespace
 
 extern "C" {
@@ -225,6 +273,9 @@ int dkv_open_direct_file(const char* path, uint64_t prealloc_bytes, int* out_is_
     if (!path) return -EINVAL;
     struct stat pre_st;
     bool existed = (stat(path, &pre_st) == 0);
+    // A pre-existing zero-byte slab is re-initialized in place below and must
+    // be treated as fresh in failure cleanup so a retry starts clean.
+    bool fresh_slab = !existed || (pre_st.st_size == 0);
     int flags = O_RDWR | O_CREAT | O_DIRECT | O_CLOEXEC;
     int fd = open(path, flags, 0644);
     int is_direct = 1;
@@ -238,11 +289,12 @@ int dkv_open_direct_file(const char* path, uint64_t prealloc_bytes, int* out_is_
     }
     if (out_is_direct) *out_is_direct = is_direct;
 
-    // If this call created the slab file and preallocation fails below, unlink
-    // it so a retry creates a fresh file and replays the parent-dir fsync path.
+    // If this call created or re-initialized the slab file and preallocation
+    // fails below, unlink it so a retry creates a fresh file and replays the
+    // parent-dir fsync path.
     auto fail_cleanup = [&](int err) -> int {
         close(fd);
-        if (!existed) {
+        if (fresh_slab) {
             unlink(path);
         }
         return -err;
@@ -333,10 +385,11 @@ int dkv_uring_submit_and_wait(
     __atomic_store_n(r->sq_tail, tail, __ATOMIC_RELEASE);
     r->pending_cqes += num_reqs;
 
-    uint32_t flags = (num_reqs > 0) ? IORING_ENTER_GETEVENTS : 0;
+    const uint32_t flags = (num_reqs > 0) ? IORING_ENTER_GETEVENTS : 0;
     // Track actual kernel consumption of SQEs via the kernel-updated sq_head;
     // an EINTR/partial return may have already consumed entries even when
     // `io_uring_enter` returns 0, so counting `ret` alone could spin or poison.
+    int submit_err = 0;
     int retries = 0;
     for (;;) {
         uint32_t sq_head_now = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
@@ -349,79 +402,51 @@ int dkv_uring_submit_and_wait(
                 uint32_t after = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
                 if (after != sq_head_now) {
                     retries = 0;
-                } else if (++retries >= kMaxEnterRetries) {
-                    return poison_ring(r, -EIO);
+                    continue;
                 }
-                continue;
+                if (++retries < kMaxEnterRetries) continue;
+                submit_err = -EIO;
+                break;
             }
-            return poison_ring(r, -errno);
+            submit_err = -errno;
+            break;
         }
         uint32_t after = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
         if (after != sq_head_now || ret > 0) {
             retries = 0;
         } else if (++retries >= kMaxEnterRetries) {
-            return poison_ring(r, -EIO);
+            submit_err = -EIO;
+            break;
         }
     }
 
-    // Reap available CQEs
-    const uint32_t cmask = *r->cq_mask;
-    uint32_t chead = __atomic_load_n(r->cq_head, __ATOMIC_RELAXED);
-    uint32_t ctail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
+    if (submit_err != 0) {
+        // Some or all SQEs may already have been consumed by the kernel before
+        // the failure. Unconsumed SQEs were never submitted (and the ring is
+        // poisoned/never reused), but every consumed SQE is in flight and MUST
+        // be reaped before returning so caller DMA buffers stay valid.
+        uint32_t sq_head_now = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
+        uint32_t remaining = tail - sq_head_now;
+        if (remaining > num_reqs) remaining = num_reqs;
+        uint32_t consumed = num_reqs - remaining;
+        r->pending_cqes = consumed;
+        if (consumed > 0) {
+            uint32_t drained = 0;
+            (void)reap_expected_cqes(r, consumed, num_reqs, out_cqes, &drained);
+        }
+        r->pending_cqes = 0;
+        r->poisoned = true;
+        return submit_err;
+    }
 
+    // All SQEs were consumed by the kernel. Wait for every submitted request
+    // to complete; no CQE may remain outstanding when this function returns.
     uint32_t reaped = 0;
-    while (chead != ctail && reaped < num_reqs) {
-        const struct io_uring_cqe* cqe = &r->cqes[chead & cmask];
-        if (!valid_cqe(cqe, num_reqs)) {
-            __atomic_store_n(r->cq_head, chead, __ATOMIC_RELEASE);
-            return poison_ring(r, -EIO);
-        }
-        out_cqes[reaped].user_data = cqe->user_data;
-        out_cqes[reaped].res       = cqe->res;
-        out_cqes[reaped].flags     = cqe->flags;
-        ++chead;
-        ++reaped;
-        if (r->pending_cqes > 0) --r->pending_cqes;
+    int reap_err = reap_expected_cqes(r, num_reqs, num_reqs, out_cqes, &reaped);
+    if (reap_err != 0) {
+        r->poisoned = true;
+        return reap_err;
     }
-
-    // Wait for every submitted request to complete; no CQE may remain
-    // outstanding when this function returns.
-    int wait_retries = 0;
-    while (reaped < num_reqs) {
-        __atomic_store_n(r->cq_head, chead, __ATOMIC_RELEASE);
-        int ret = sys_io_uring_enter(r->ring_fd, 0, num_reqs - reaped, IORING_ENTER_GETEVENTS);
-        if (ret < 0) {
-            if (errno == EINTR) {
-                if (++wait_retries >= kMaxEnterRetries) return poison_ring(r, -EIO);
-                continue;
-            }
-            return poison_ring(r, -errno);
-        }
-        bool progressed = false;
-        ctail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
-        while (chead != ctail && reaped < num_reqs) {
-            const struct io_uring_cqe* cqe = &r->cqes[chead & cmask];
-            if (!valid_cqe(cqe, num_reqs)) {
-                __atomic_store_n(r->cq_head, chead, __ATOMIC_RELEASE);
-                return poison_ring(r, -EIO);
-            }
-            out_cqes[reaped].user_data = cqe->user_data;
-            out_cqes[reaped].res       = cqe->res;
-            out_cqes[reaped].flags     = cqe->flags;
-            ++chead;
-            ++reaped;
-            if (r->pending_cqes > 0) --r->pending_cqes;
-            progressed = true;
-        }
-        if (progressed) {
-            wait_retries = 0;
-        } else if (++wait_retries >= kMaxEnterRetries) {
-            return poison_ring(r, -EIO);
-        }
-        (void)ret;
-    }
-
-    __atomic_store_n(r->cq_head, chead, __ATOMIC_RELEASE);
     return static_cast<int>(reaped);
 }
 

@@ -184,6 +184,7 @@ pub(crate) struct IndexLogFaults {
     pub fail_append_sync: bool,
     pub fail_dir_sync: bool,
     pub fail_snapshot_rename: bool,
+    pub fail_gc_floor_persist: bool,
 }
 
 pub struct IndexLog {
@@ -610,6 +611,11 @@ impl IndexLog {
     pub fn persist_gc_floor(&mut self, floor: u64) -> io::Result<()> {
         if floor <= self.gc_floor_hlc {
             return Ok(());
+        }
+        #[cfg(test)]
+        if self.faults.fail_gc_floor_persist {
+            self.poisoned = true;
+            return Err(io::Error::other("injected gc floor persist failure"));
         }
         let mut rec = IndexRecord::gc_floor(0, floor);
         self.append_batch(std::slice::from_mut(&mut rec))?;
