@@ -278,7 +278,6 @@ fn handle_connection(
     const RETAINED_BYTES: usize = 262_144;
     let mut rx_payload = Vec::new();
     let mut tx_payload = Vec::with_capacity(262_144);
-    let mut prefix_scratch = Vec::new();
     let mut last_activity = Instant::now();
     // Bound fresh connections that never deliver a complete header so idle
     // sockets cannot hold a per-IP/global slot for the long idle timeout.
@@ -446,20 +445,20 @@ fn handle_connection(
                 let count = plen / 16;
                 tx_payload.clear();
                 tx_payload.reserve(count * 12);
+                let mut aborted = false;
                 for i in 0..count {
+                    if shutdown.load(Ordering::Relaxed) {
+                        aborted = true;
+                        break;
+                    }
                     let off = i * 16;
                     let k = BlockKey::from_le_bytes(rx_payload[off..off + 16].try_into().unwrap());
-                    let resolved = match storage.slab.lookup_hint(k) {
-                        Some((sidx, _sgen, len)) => Some((sidx, len)),
-                        None => {
-                            prefix_scratch.clear();
-                            storage
-                                .get(k, &mut prefix_scratch)
-                                .ok()
-                                .flatten()
-                                .map(|gr| (gr.slot_idx, gr.len as u32))
-                        }
-                    };
+                    // Resolve hints from the L1 directory only: never promote
+                    // cold L2 NVMe blocks into L1 during hint resolution.
+                    let resolved = storage
+                        .slab
+                        .lookup_hint(k)
+                        .map(|(sidx, _sgen, len)| (sidx, len));
                     if let Some((sidx, len)) = resolved {
                         tx_payload.extend_from_slice(&1u32.to_le_bytes());
                         tx_payload.extend_from_slice(&sidx.to_le_bytes());
@@ -469,6 +468,9 @@ fn handle_connection(
                         tx_payload.extend_from_slice(&u32::MAX.to_le_bytes());
                         tx_payload.extend_from_slice(&0u32.to_le_bytes());
                     }
+                }
+                if aborted {
+                    break;
                 }
                 let mut resp = DataFrameHeader::new(
                     DataOp::PrefixResolve,
@@ -515,9 +517,6 @@ fn handle_connection(
         }
         if tx_payload.capacity() > RETAINED_BYTES {
             tx_payload = Vec::new();
-        }
-        if prefix_scratch.capacity() > RETAINED_BYTES {
-            prefix_scratch = Vec::new();
         }
         last_activity = Instant::now();
     }

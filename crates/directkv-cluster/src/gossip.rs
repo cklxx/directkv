@@ -14,7 +14,7 @@ use directkv_core::protocol::{MAX_CONTROL_MEMBERS, MAX_SHM_NAME_LEN};
 use directkv_core::{ControlMsg, NodeDescriptor, NodeStatus};
 use parking_lot::Mutex;
 
-use crate::membership::{MembershipTable, MAX_VALID_INCARNATION};
+use crate::membership::{normalize_addr, MembershipTable, MAX_VALID_INCARNATION};
 
 /// Hard preflight cap for a single UDP control datagram (well under the 64 KiB
 /// UDP/IP maximum, leaving headroom for both IPv4 and IPv6 headers).
@@ -420,11 +420,12 @@ pub struct GossipAgent {
 
 impl GossipAgent {
     pub fn start(config: GossipConfig) -> io::Result<Self> {
-        let sock = UdpSocket::bind(config.self_desc.control_addr)?;
-        sock.set_read_timeout(Some(Duration::from_millis(30)))?;
-        let local_addr = sock.local_addr()?;
-
         let mut self_desc = config.self_desc;
+        self_desc.control_addr = normalize_addr(self_desc.control_addr);
+        self_desc.data_addr = normalize_addr(self_desc.data_addr);
+        let sock = UdpSocket::bind(self_desc.control_addr)?;
+        sock.set_read_timeout(Some(Duration::from_millis(30)))?;
+        let local_addr = normalize_addr(sock.local_addr()?);
         self_desc.control_addr = local_addr;
 
         let membership = Arc::new(MembershipTable::new(
@@ -436,7 +437,7 @@ impl GossipAgent {
 
         let m_arc = membership.clone();
         let stop = shutdown.clone();
-        let seeds = config.seeds;
+        let seeds: Vec<SocketAddr> = config.seeds.iter().map(|&s| normalize_addr(s)).collect();
         let interval = config.gossip_interval;
         let suspect_timeout = config.suspect_timeout;
         let seq_gen = Arc::new(AtomicU64::new(1));
@@ -630,6 +631,7 @@ fn handle_control_msg(
     msg: ControlMsg,
     state: &mut GossipState,
 ) {
+    let src = normalize_addr(src);
     match msg {
         ControlMsg::Ping {
             from_id,
@@ -637,6 +639,9 @@ fn handle_control_msg(
             sender_desc,
             ..
         } => {
+            let mut sender_desc = sender_desc;
+            sender_desc.control_addr = normalize_addr(sender_desc.control_addr);
+            sender_desc.data_addr = normalize_addr(sender_desc.data_addr);
             // Reject poisoned/spliced descriptors claiming another sender's
             // identity, and require the claimed control endpoint to match the
             // actual UDP source (with a concrete non-zero port) before direct
@@ -744,10 +749,10 @@ fn handle_control_msg(
             if let Some(&(expected_target, _)) = state.pending_relays.get(&(src, seq)) {
                 if from_id == expected_target {
                     state.pending_relays.remove(&(src, seq));
-                    let helper_alive = src_owner
+                    let helper_live = src_owner
                         .as_ref()
-                        .is_some_and(|m| m.status == NodeStatus::Alive);
-                    if helper_alive && membership.member_by_node_id(expected_target).is_some() {
+                        .is_some_and(|m| m.status != NodeStatus::Dead);
+                    if helper_live && membership.member_by_node_id(expected_target).is_some() {
                         membership.mark_heard(from_id);
                         let now = Instant::now();
                         let members = state.filter_ack_members(membership, members, now);
@@ -802,6 +807,7 @@ fn handle_control_msg(
             seq,
             target_ctrl_addr,
         } => {
+            let target_ctrl_addr = normalize_addr(target_ctrl_addr);
             // Require an authenticated known member sender before relaying so
             // PingReq cannot be abused as an unauthenticated UDP reflector.
             let Some(requester) = membership.member_by_control_addr(src) else {
@@ -2879,44 +2885,125 @@ mod tests {
         );
     }
     #[test]
-    fn relayed_ack_from_non_alive_helper_does_not_refresh_or_merge() {
+    fn relayed_ack_accepts_suspect_helper_but_rejects_dead_and_unknown() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        for status in [NodeStatus::Suspect, NodeStatus::Dead] {
+        let helper_addr: SocketAddr = "127.0.0.1:48201".parse().unwrap();
+        let target_addr: SocketAddr = "127.0.0.1:48202".parse().unwrap();
+        let build_table = |status: Option<NodeStatus>, with_helper: bool| {
             let table = MembershipTable::new(
                 desc(1, sock.local_addr().unwrap()),
                 Duration::from_millis(400),
                 Duration::from_millis(900),
             );
-            let helper_addr: SocketAddr = "127.0.0.1:48201".parse().unwrap();
-            let target_addr: SocketAddr = "127.0.0.1:48202".parse().unwrap();
-            let helper = desc(2, helper_addr);
-            assert!(table.merge_member(helper.clone(), false));
-            let mut staged = helper;
-            staged.status = status;
-            assert!(table.merge_member(staged, false));
-            let target = desc(3, target_addr);
-            assert!(table.merge_member(target.clone(), false));
-            let stale = Instant::now() - Duration::from_secs(30);
+            if with_helper {
+                let helper = desc(2, helper_addr);
+                assert!(table.merge_member(helper.clone(), false));
+                if let Some(status) = status {
+                    let mut staged = helper;
+                    staged.status = status;
+                    assert!(table.merge_member(staged, false));
+                }
+            }
+            assert!(table.merge_member(desc(3, target_addr), false));
+            table
+        };
+        let stale = Instant::now() - Duration::from_secs(30);
+        let ack = ControlMsg::Ack {
+            from_id: 3,
+            seq: 77,
+            epoch: 1,
+            members: vec![
+                desc(3, target_addr),
+                desc(4, "127.0.0.1:48204".parse().unwrap()),
+            ],
+        };
+        let run = |status: Option<NodeStatus>, with_helper: bool| {
+            let table = build_table(status, with_helper);
             table.set_last_heard(3, stale);
             let mut state = GossipState::new();
             state.insert_pending_relay(helper_addr, 77, 3, Instant::now());
-            let ack = ControlMsg::Ack {
-                from_id: 3,
-                seq: 77,
-                epoch: 1,
-                members: vec![target, desc(4, "127.0.0.1:48204".parse().unwrap())],
-            };
-            handle_control_msg(&sock, &table, helper_addr, ack, &mut state);
+            handle_control_msg(&sock, &table, helper_addr, ack.clone(), &mut state);
             assert!(state.pending_relays.is_empty());
-            assert_eq!(
+            (
                 table.last_heard_at(3),
+                table.ring_snapshot().get_node(4).is_some(),
+            )
+        };
+        let (heard, merged) = run(Some(NodeStatus::Suspect), true);
+        assert!(
+            heard.is_some_and(|t| t > stale),
+            "Suspect helper relayed Ack must refresh liveness"
+        );
+        assert!(merged, "Suspect helper relayed Ack must merge members");
+        for (label, status, with_helper) in [
+            ("Dead", Some(NodeStatus::Dead), true),
+            ("unknown", None, false),
+        ] {
+            let (heard, merged) = run(status, with_helper);
+            assert_eq!(
+                heard,
                 Some(stale),
-                "relayed Ack from {status:?} helper must not refresh liveness"
+                "{label} helper must not refresh liveness"
             );
-            assert!(
-                table.ring_snapshot().get_node(4).is_none(),
-                "relayed Ack from {status:?} helper must not merge members"
-            );
+            assert!(!merged, "{label} helper must not merge members");
         }
+    }
+
+    #[test]
+    fn ipv4_mapped_source_and_descriptors_are_normalized() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:49001".parse().unwrap();
+        let plain = normalize_addr(mapped);
+        let mut state = GossipState::new();
+        let mut sender = desc(2, mapped);
+        sender.data_addr = "[::ffff:127.0.0.1]:49002".parse().unwrap();
+        let ping = ControlMsg::Ping {
+            from_id: 2,
+            seq: 1,
+            epoch: 0,
+            sender_desc: sender,
+        };
+        handle_control_msg(&sock, &table, mapped, ping, &mut state);
+        let node = table
+            .member_by_node_id(2)
+            .expect("mapped Ping must be admitted");
+        assert_eq!(node.control_addr, plain);
+        assert_eq!(
+            node.data_addr,
+            "127.0.0.1:49002".parse::<SocketAddr>().unwrap()
+        );
+        assert!(state.source_ping_rate.contains_key(&plain));
+        assert!(!state.source_ping_rate.contains_key(&mapped));
+
+        state.insert_pending_outbound(plain, 7, Instant::now());
+        let ack = ControlMsg::Ack {
+            from_id: 2,
+            seq: 7,
+            epoch: 0,
+            members: Vec::new(),
+        };
+        handle_control_msg(&sock, &table, mapped, ack, &mut state);
+        assert!(state.verified_peers.contains(&plain));
+        assert!(!state.pending_outbound.contains_key(&(plain, 7)));
+
+        let target_addr: SocketAddr = "127.0.0.1:49003".parse().unwrap();
+        let req_addr: SocketAddr = "127.0.0.1:49004".parse().unwrap();
+        assert!(table.merge_member(desc(3, target_addr), false));
+        assert!(table.merge_member(desc(4, req_addr), false));
+        let pr = ControlMsg::PingReq {
+            from_id: 4,
+            seq: 9,
+            target_ctrl_addr: "[::ffff:127.0.0.1]:49003".parse().unwrap(),
+        };
+        handle_control_msg(&sock, &table, req_addr, pr, &mut state);
+        assert!(
+            state.pending_pings.contains_key(&(target_addr, 9)),
+            "PingReq target must be normalized before keying pending_pings"
+        );
     }
 }
