@@ -400,7 +400,9 @@ fn handle_connection(
                     }
                     Ok(None) => {
                         resp.status = DataStatus::NotFound as u16;
-                        resp.hlc_ts = storage.not_found_hlc(key);
+                        // Report ONLY the exact per-key tombstone (0 if none).
+                        // Never leak the global GC floor as a per-key tombstone.
+                        resp.hlc_ts = storage.exact_tombstone_hlc(key);
                         if stream.write_all(&resp.to_bytes()).is_err() {
                             break;
                         }
@@ -458,7 +460,7 @@ fn handle_connection(
                         Ok(false) => DataStatus::NotFound as u16,
                         Err(_) => DataStatus::StorageErr as u16,
                     };
-                    resp.hlc_ts = storage.not_found_hlc(key);
+                    resp.hlc_ts = storage.exact_tombstone_hlc(key);
                 }
                 if stream.write_all(&resp.to_bytes()).is_err() {
                     break;

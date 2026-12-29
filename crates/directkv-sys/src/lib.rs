@@ -310,8 +310,17 @@ impl Drop for OwnedMemRegion {
     }
 }
 
+/// Maximum CPU id addressable by a `cpu_set_t` on Linux (`CPU_SETSIZE`).
+const MAX_PINNABLE_CPU_ID: c_int = 1024;
+
 pub fn pin_thread_cpu(cpu_id: usize) -> io::Result<()> {
-    let rc = unsafe { dkv_pin_thread_cpu(cpu_id as c_int) };
+    // Validate BEFORE narrowing to c_int: `cpu_id as c_int` silently wraps
+    // values like `(1usize << 32) + 5` to CPU 5 and would pin to the wrong core.
+    let cpu_id = c_int::try_from(cpu_id)
+        .ok()
+        .filter(|&id| (0..MAX_PINNABLE_CPU_ID).contains(&id))
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let rc = unsafe { dkv_pin_thread_cpu(cpu_id) };
     if rc == 0 {
         Ok(())
     } else {
@@ -660,6 +669,13 @@ mod tests {
             assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
         }
         let err = pin_thread_cpu(usize::MAX).expect_err("negative cpu id must fail");
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+
+        // usize -> c_int truncation must be rejected with InvalidInput instead
+        // of silently pinning to CPU 5.
+        let err = pin_thread_cpu((1usize << 32) + 5)
+            .expect_err("truncating cpu id must not pin to CPU 5");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
     }
 

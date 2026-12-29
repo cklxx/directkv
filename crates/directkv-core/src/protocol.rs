@@ -385,6 +385,9 @@ pub struct DataFrameHeader {
     pub key_hi: u64,
     pub payload_len: u32,
     pub payload_crc32c: u32,
+    /// Value HLC for a successful `Get`; exact retained per-key tombstone HLC
+    /// for a `Get`/`Delete` `NotFound` response, or `0` when no exact
+    /// per-key tombstone is retained (never the global GC floor watermark).
     pub hlc_ts: u64,
     pub slot_idx: u32,
     pub slot_gen_lo: u32,
