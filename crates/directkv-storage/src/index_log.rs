@@ -45,6 +45,14 @@ const SNAP_CRC_LEN: usize = 4;
 pub const DEFAULT_SNAPSHOT_EVERY: u64 = 2048;
 const POISONED_ERR_MSG: &str = "index log poisoned after prior I/O failure";
 
+/// Mutation HLC validation for recovery/replay. Legacy V1 records/snapshots
+/// carry `0` (seeded from the on-disk slot header later), while every other
+/// value must be a valid non-reserved mutation HLC.
+#[inline]
+fn valid_or_legacy_hlc(hlc: u64) -> bool {
+    hlc == 0 || crate::valid_mutation_hlc(hlc)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct IndexRecord {
     pub seq: u64,
@@ -256,7 +264,17 @@ pub fn encode_record(rec: &IndexRecord) -> [u8; RECORD_LEN] {
 }
 
 /// Parse one complete V2 or legacy V1 record from `buf`.
+/// Non-V1 records must carry a valid non-reserved HLC (or legacy zero for
+/// pre-HLC V2 logs); reserved saturation sentinels are rejected.
 pub fn parse_record(buf: &[u8]) -> Option<IndexRecord> {
+    let rec = parse_record_raw(buf)?;
+    if !valid_or_legacy_hlc(rec.hlc_ts) {
+        return None;
+    }
+    Some(rec)
+}
+
+fn parse_record_raw(buf: &[u8]) -> Option<IndexRecord> {
     if buf.len() < 4 {
         return None;
     }
@@ -377,6 +395,11 @@ fn load_snapshot(path: &Path) -> io::Result<Option<(u64, u64, Vec<SnapshotEntry>
     } else {
         0
     };
+    if !valid_or_legacy_hlc(gc_floor_hlc) {
+        return Err(bad(
+            "index snapshot gc_floor_hlc uses reserved HLC sentinel",
+        ));
+    }
     let entries_bytes = count
         .checked_mul(entry_len)
         .ok_or_else(|| bad("index snapshot entry count overflow"))?;
@@ -404,6 +427,9 @@ fn load_snapshot(path: &Path) -> io::Result<Option<(u64, u64, Vec<SnapshotEntry>
             (0, false, false)
         } else {
             let hlc_ts = u64::from_le_bytes(bytes[off + 24..off + 32].try_into().unwrap());
+            if !valid_or_legacy_hlc(hlc_ts) {
+                return Err(bad("index snapshot entry uses reserved HLC sentinel"));
+            }
             let flags = u32::from_le_bytes(bytes[off + 32..off + 36].try_into().unwrap());
             let (delete, evict) = match flags {
                 FLAG_UPSERT => (false, false),
@@ -547,6 +573,18 @@ impl IndexLog {
                     off += rec_len;
                 }
                 None => {
+                    // A CRC-valid record carrying a reserved HLC sentinel is
+                    // corruption, never a torn tail: fail closed unconditionally.
+                    if let Some(raw_rec) = parse_record_raw(&raw[off..off + rec_len]) {
+                        if !valid_or_legacy_hlc(raw_rec.hlc_ts) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "index log record at offset {off} uses reserved HLC sentinel"
+                                ),
+                            ));
+                        }
+                    }
                     // Only a torn record at the physical tail may be truncated;
                     // corruption strictly inside the log fails closed so later
                     // committed records are never silently discarded.
@@ -1120,5 +1158,78 @@ mod tests {
         // The highest legal value is accepted.
         log.persist_gc_floor(crate::MAX_VALID_HLC).unwrap();
         assert_eq!(log.gc_floor_hlc(), crate::MAX_VALID_HLC);
+    }
+
+    #[test]
+    fn wal_records_with_reserved_hlc_sentinels_fail_closed() {
+        for bad in [u64::MAX - 1, u64::MAX] {
+            let rec = IndexRecord::upsert_hlc(1, BlockKey::new(0x41, 0x42), 0, 64, bad);
+            let bytes = encode_record(&rec);
+            assert!(
+                parse_record(&bytes).is_none(),
+                "parse_record must reject reserved HLC sentinel {bad}"
+            );
+
+            let (slab, _guard) = temp_slab("wal-sentinel");
+            std::fs::write(log_path_for(&slab), bytes).unwrap();
+            let err = IndexLog::recover(&slab, 100)
+                .err()
+                .expect("WAL record with reserved HLC sentinel must fail closed");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                std::fs::metadata(log_path_for(&slab)).unwrap().len() == RECORD_LEN as u64,
+                "CRC-valid sentinel record must not be silently truncated as a torn tail"
+            );
+        }
+        // Highest valid HLC still parses and replays.
+        let ok = IndexRecord::upsert_hlc(1, BlockKey::new(0x41, 0x43), 0, 64, crate::MAX_VALID_HLC);
+        assert_eq!(
+            parse_record(&encode_record(&ok)).unwrap().hlc_ts,
+            crate::MAX_VALID_HLC
+        );
+    }
+
+    #[test]
+    fn snapshot_entries_with_reserved_hlc_sentinels_fail_closed() {
+        for bad in [u64::MAX - 1, u64::MAX] {
+            let (slab, _guard) = temp_slab("snap-sentinel");
+            let key = BlockKey::new(0x51, 0x52);
+            // Hand-build a V2 snapshot (20B header, 36B entries) carrying a
+            // reserved sentinel HLC.
+            let mut snap = Vec::new();
+            snap.extend_from_slice(&SNAP_MAGIC.to_le_bytes());
+            snap.extend_from_slice(&SNAP_VERSION_V2.to_le_bytes());
+            snap.extend_from_slice(&1u64.to_le_bytes()); // last_seq
+            snap.extend_from_slice(&1u32.to_le_bytes()); // count
+            snap.extend_from_slice(&key.lo.to_le_bytes());
+            snap.extend_from_slice(&key.hi.to_le_bytes());
+            snap.extend_from_slice(&0u32.to_le_bytes()); // slot
+            snap.extend_from_slice(&64u32.to_le_bytes()); // len
+            snap.extend_from_slice(&bad.to_le_bytes()); // hlc
+            snap.extend_from_slice(&FLAG_UPSERT.to_le_bytes());
+            let crc = crc32c_hw(&snap);
+            snap.extend_from_slice(&crc.to_le_bytes());
+            std::fs::write(snapshot_path_for(&slab), &snap).unwrap();
+            let err = IndexLog::recover(&slab, 100)
+                .err()
+                .expect("snapshot entry with reserved HLC sentinel must fail closed");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        // V3 snapshot header gc_floor_hlc carrying a sentinel also fails closed.
+        let (slab, _guard) = temp_slab("snap-floor-sentinel");
+        let mut snap = Vec::new();
+        snap.extend_from_slice(&SNAP_MAGIC.to_le_bytes());
+        snap.extend_from_slice(&SNAP_VERSION.to_le_bytes());
+        snap.extend_from_slice(&0u64.to_le_bytes()); // last_seq
+        snap.extend_from_slice(&0u32.to_le_bytes()); // count
+        snap.extend_from_slice(&(u64::MAX - 1).to_le_bytes()); // floor
+        let crc = crc32c_hw(&snap);
+        snap.extend_from_slice(&crc.to_le_bytes());
+        std::fs::write(snapshot_path_for(&slab), &snap).unwrap();
+        let err = IndexLog::recover(&slab, 100)
+            .err()
+            .expect("snapshot sentinel gc_floor must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

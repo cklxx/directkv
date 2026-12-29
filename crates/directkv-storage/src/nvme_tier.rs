@@ -697,6 +697,20 @@ impl NvmeTier {
             }
             Ok(())
         };
+        // Recovery/replay must reject reserved HLC sentinels everywhere
+        // (snapshot entries, WAL ops, and legacy disk-header-resolved HLCs),
+        // matching the persisted gc_floor validation. Legacy zero is allowed
+        // for V1 records and resolved from the on-disk slot header below.
+        let validate_hlc = |hlc: u64| -> io::Result<()> {
+            if hlc == 0 || crate::valid_mutation_hlc(hlc) {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "replayed hlc_ts must not use a reserved HLC sentinel",
+                ))
+            }
+        };
         // Legacy V1 snapshot/log records carry no HLC. Seed it from the
         // on-disk DiskSlotHeader when available so stale puts/deletes are
         // still ordered correctly after upgrade.
@@ -713,19 +727,30 @@ impl NvmeTier {
         } else {
             None
         };
-        let resolve_hlc = |hlc: u64, slot: u32, key: BlockKey| -> u64 {
+        let resolve_hlc = |hlc: u64, slot: u32, key: BlockKey| -> io::Result<u64> {
             if hlc != 0 {
-                return hlc;
+                validate_hlc(hlc)?;
+                return Ok(hlc);
             }
             match hdr_scratch.as_ref() {
                 Some(scratch) => {
-                    read_disk_slot_hlc(fd, slot_bytes, slot, key, config.max_payload_len, scratch)
-                        .unwrap_or(0)
+                    let disk_hlc = read_disk_slot_hlc(
+                        fd,
+                        slot_bytes,
+                        slot,
+                        key,
+                        config.max_payload_len,
+                        scratch,
+                    )
+                    .unwrap_or(0);
+                    validate_hlc(disk_hlc)?;
+                    Ok(disk_hlc)
                 }
-                None => 0,
+                None => Ok(0),
             }
         };
         for e in &replayed.snapshot {
+            validate_hlc(e.hlc_ts)?;
             if e.delete {
                 if let Some(entry) = index.remove(&e.key) {
                     clear_slot_for_key(&mut slot_keys, entry, e.key);
@@ -741,7 +766,7 @@ impl NvmeTier {
                 st.last_hlc = st.last_hlc.max(e.hlc_ts);
             } else {
                 validate(e.disk_slot, e.payload_len)?;
-                let hlc_ts = resolve_hlc(e.hlc_ts, e.disk_slot, e.key);
+                let hlc_ts = resolve_hlc(e.hlc_ts, e.disk_slot, e.key)?;
                 let _ = apply_upsert(
                     &mut index,
                     &mut slot_keys,
@@ -756,6 +781,7 @@ impl NvmeTier {
             }
         }
         for op in &replayed.ops {
+            validate_hlc(op.hlc_ts)?;
             if op.delete {
                 if let Some(entry) = index.remove(&op.key) {
                     clear_slot_for_key(&mut slot_keys, entry, op.key);
@@ -771,7 +797,7 @@ impl NvmeTier {
                 st.last_hlc = st.last_hlc.max(op.hlc_ts);
             } else {
                 validate(op.disk_slot, op.payload_len)?;
-                let hlc_ts = resolve_hlc(op.hlc_ts, op.disk_slot, op.key);
+                let hlc_ts = resolve_hlc(op.hlc_ts, op.disk_slot, op.key)?;
                 let _ = apply_upsert(
                     &mut index,
                     &mut slot_keys,
@@ -2408,6 +2434,55 @@ mod tests {
             .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn p2_5_v1_snapshot_rejects_reserved_disk_header_hlc_sentinel() {
+        for bad in [u64::MAX - 1, u64::MAX] {
+            let (dir, _guard) = unique_dir("v1-hlc-sentinel");
+            let path = dir.join("node.slab");
+            let cfg = small_cfg(path.clone(), 4, 0);
+            let key = BlockKey::new(0x77, 0x88);
+            let payload = sample_payload(5);
+            {
+                let tier = NvmeTier::open(cfg.clone()).unwrap();
+                tier.write_batch(&[NvmeBatchItem {
+                    key,
+                    payload: &payload,
+                    payload_crc32c: 0,
+                    hlc_ts: 777,
+                }])
+                .unwrap();
+            }
+            // Overwrite slot 0's on-disk DiskSlotHeader.hlc_ts (offset 32).
+            {
+                use std::io::{Seek, SeekFrom, Write};
+                let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                f.seek(SeekFrom::Start(32)).unwrap();
+                f.write_all(&bad.to_le_bytes()).unwrap();
+                f.sync_all().unwrap();
+            }
+            // Replace sidecars with a legacy V1 snapshot (no HLC field)
+            // pointing at slot 0 so recovery must read the disk header HLC.
+            let mut snap = Vec::new();
+            snap.extend_from_slice(&0x444B_5653u32.to_le_bytes()); // SNAP_MAGIC
+            snap.extend_from_slice(&1u32.to_le_bytes()); // version V1
+            snap.extend_from_slice(&1u64.to_le_bytes()); // last_seq
+            snap.extend_from_slice(&1u32.to_le_bytes()); // count
+            snap.extend_from_slice(&key.lo.to_le_bytes());
+            snap.extend_from_slice(&key.hi.to_le_bytes());
+            snap.extend_from_slice(&0u32.to_le_bytes()); // disk_slot 0
+            snap.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            let crc = directkv_sys::crc32c_hw(&snap);
+            snap.extend_from_slice(&crc.to_le_bytes());
+            std::fs::write(crate::index_log::snapshot_path_for(&cfg.path), &snap).unwrap();
+            std::fs::write(crate::index_log::log_path_for(&cfg.path), b"").unwrap();
+
+            let err = NvmeTier::open(cfg)
+                .err()
+                .expect("legacy disk header with reserved HLC sentinel must fail closed");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]

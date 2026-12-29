@@ -16,7 +16,7 @@ pub mod transport;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -105,6 +105,7 @@ const MAX_REFRESH_TARGETS: usize = 16;
 /// Budget reserved among refresh targets for Suspect/Dead endpoints so a
 /// directly reachable restarted node can revive itself via SnapshotResp.
 const MAX_REFRESH_RECOVERY_TARGETS: usize = 4;
+type RefreshCandidate = (u32, SocketAddr);
 
 fn rdma_read_with_retry(
     reader: &directkv_core::RemoteSlabReader,
@@ -227,6 +228,9 @@ pub struct DirectKvClient {
     /// Serializes topology refreshes (manual + background) so concurrent
     /// snapshots cannot regress the ring/snapshot state out of order.
     refresh_lock: Arc<Mutex<()>>,
+    /// Persistent rotation cursor for refresh target selection so alive and
+    /// Suspect/Dead recovery candidates are probed fairly across refreshes.
+    refresh_cursor: Arc<AtomicUsize>,
     pub metrics: ClientMetrics,
 }
 
@@ -241,12 +245,28 @@ fn current_time_ns() -> u64 {
 }
 
 /// Compute the next strictly monotonic HLC timestamp: `max(last + 1, now_ns)`.
-fn monotonic_hlc_ts(last: &AtomicU64, now_ns: u64) -> u64 {
+/// Fails closed instead of emitting reserved saturation sentinels
+/// (`u64::MAX - 1`, `u64::MAX`) once the clock reaches `MAX_VALID_HLC`.
+fn monotonic_hlc_ts(last: &AtomicU64, now_ns: u64) -> io::Result<u64> {
     let mut prev = last.load(Ordering::Relaxed);
     loop {
-        let next = now_ns.max(prev.saturating_add(1));
+        let next = match prev.checked_add(1) {
+            Some(next_min) => now_ns.max(next_min),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "client HLC clock exhausted: reserved sentinel range",
+                ))
+            }
+        };
+        if next > directkv_storage::MAX_VALID_HLC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "client HLC clock exhausted: timestamp would use reserved sentinel",
+            ));
+        }
         match last.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return next,
+            Ok(_) => return Ok(next),
             Err(cur) => prev = cur,
         }
     }
@@ -284,6 +304,7 @@ impl DirectKvClient {
             None
         };
         let membership = Arc::new(new_client_membership());
+        let refresh_cursor = Arc::new(AtomicUsize::new(0));
 
         // Initial masterless bootstrap from ANY reachable seed node
         refresh_topology_once(
@@ -293,6 +314,7 @@ impl DirectKvClient {
             &topo_epoch,
             &snapshot,
             &membership,
+            &refresh_cursor,
         )?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -305,6 +327,7 @@ impl DirectKvClient {
         let membership_bg = membership.clone();
         let stop_bg = shutdown.clone();
         let refresh_lock_bg = refresh_lock.clone();
+        let cursor_bg = refresh_cursor.clone();
         let interval = config.topology_refresh_interval;
 
         let refresh_thread = thread::Builder::new()
@@ -326,6 +349,7 @@ impl DirectKvClient {
                         &epoch_bg,
                         &snap_bg,
                         &membership_bg,
+                        &cursor_bg,
                     );
                 }
             })?;
@@ -351,6 +375,7 @@ impl DirectKvClient {
             shutdown,
             refresh_thread: Mutex::new(Some(refresh_thread)),
             refresh_lock,
+            refresh_cursor,
             metrics: ClientMetrics::default(),
         })
     }
@@ -364,6 +389,7 @@ impl DirectKvClient {
             &self.topo_epoch,
             &self.snapshot,
             &self.membership,
+            &self.refresh_cursor,
         )
     }
 
@@ -394,7 +420,7 @@ impl DirectKvClient {
     }
 
     #[inline]
-    fn next_hlc_ts(&self) -> u64 {
+    fn next_hlc_ts(&self) -> io::Result<u64> {
         monotonic_hlc_ts(&self.last_hlc_ts, current_time_ns())
     }
 
@@ -461,7 +487,7 @@ impl DirectKvClient {
             ));
         }
 
-        let hlc_ts = self.next_hlc_ts();
+        let hlc_ts = self.next_hlc_ts()?;
         // Never silently downgrade W to the number of currently alive replicas:
         // if the cluster cannot satisfy the configured write quorum, fail closed.
         let required_w = self.config.write_quorum.max(1);
@@ -1088,33 +1114,67 @@ fn topology_descriptor_wins(
     topology_status_rank(new.status) > topology_status_rank(cur.status)
 }
 
-fn refresh_topology_once(
+/// Select a bounded, deduplicated set of control endpoints to probe for a
+/// topology refresh. Recovery (Suspect/Dead) slots are reserved BEFORE filling
+/// with alive/seed endpoints, and a persistent cursor rotates through both
+/// alive and recovery candidate lists so high-ID members are never starved even
+/// when `seeds.len() >= MAX_REFRESH_TARGETS` or more than
+/// `MAX_REFRESH_RECOVERY_TARGETS` Dead ghosts exist.
+fn select_refresh_targets(
     seeds: &[SocketAddr],
-    ring_lock: &RwLock<ConsistentHashRing>,
-    rdma: &ShmRdmaFabric,
-    topo_epoch: &AtomicU64,
-    snapshot_lock: &RwLock<Arc<RoutingSnapshot>>,
-    table: &MembershipTable,
-) -> io::Result<usize> {
-    // Try static seeds first, then a bounded set of known alive nodes plus a
-    // bounded recovery budget of Suspect/Dead endpoints (zero master!). Target
-    // probing is capped so a large/ghost-filled membership cannot serialize
-    // 150ms recv timeouts across every node on each refresh.
-    let (alive_addrs, recovery_addrs): (Vec<SocketAddr>, Vec<SocketAddr>) = {
-        let r = ring_lock.read();
-        let mut alive = Vec::new();
-        let mut recovering = Vec::new();
-        for n in r.nodes.values() {
-            if n.status == NodeStatus::Alive {
-                alive.push(n.control_addr);
-            } else {
-                recovering.push(n.control_addr);
-            }
-        }
-        (alive, recovering)
-    };
+    mut alive_addrs: Vec<RefreshCandidate>,
+    mut recovery_addrs: Vec<RefreshCandidate>,
+    cursor: &AtomicUsize,
+) -> Vec<SocketAddr> {
+    alive_addrs.sort_unstable_by_key(|&(id, _)| id);
+    recovery_addrs.sort_unstable_by_key(|&(id, _)| id);
+    let rotation = cursor.fetch_add(1, Ordering::Relaxed);
     let mut targets: Vec<SocketAddr> = Vec::with_capacity(MAX_REFRESH_TARGETS);
     let mut seen_targets: HashSet<SocketAddr> = HashSet::with_capacity(MAX_REFRESH_TARGETS);
+
+    // 1. Reserve recovery slots up to the fixed recovery budget before any
+    // alive/seed endpoint can consume them, rotating across dead/suspect
+    // entries so more than 4 ghosts cannot permanently hide high-ID members.
+    let recovery_budget = MAX_REFRESH_RECOVERY_TARGETS
+        .min(MAX_REFRESH_TARGETS)
+        .min(recovery_addrs.len());
+    if recovery_budget > 0 {
+        let len = recovery_addrs.len();
+        let start = rotation % len;
+        let mut added = 0usize;
+        for i in 0..len {
+            if added >= recovery_budget || targets.len() >= MAX_REFRESH_TARGETS {
+                break;
+            }
+            let addr = recovery_addrs[(start + i) % len].1;
+            if seen_targets.insert(addr) {
+                targets.push(addr);
+                added += 1;
+            }
+        }
+    }
+
+    // 2. Rotate through alive endpoints before static seeds so >=16 seeds
+    // cannot starve known alive members; high-ID alive entries surface across
+    // successive refreshes when the alive set exceeds the remaining budget.
+    let alive_budget = MAX_REFRESH_TARGETS.saturating_sub(targets.len());
+    if !alive_addrs.is_empty() && alive_budget > 0 {
+        let len = alive_addrs.len();
+        let start = rotation % len;
+        let mut added = 0usize;
+        for i in 0..len {
+            if added >= alive_budget || targets.len() >= MAX_REFRESH_TARGETS {
+                break;
+            }
+            let addr = alive_addrs[(start + i) % len].1;
+            if seen_targets.insert(addr) {
+                targets.push(addr);
+                added += 1;
+            }
+        }
+    }
+
+    // 3. Fill any remaining capacity with deduplicated static seed endpoints.
     for &s in seeds {
         if targets.len() >= MAX_REFRESH_TARGETS {
             break;
@@ -1123,28 +1183,36 @@ fn refresh_topology_once(
             targets.push(s);
         }
     }
-    let recovery_budget = if recovery_addrs.is_empty() {
-        0
-    } else {
-        MAX_REFRESH_RECOVERY_TARGETS.min(MAX_REFRESH_TARGETS)
+    targets
+}
+
+fn refresh_topology_once(
+    seeds: &[SocketAddr],
+    ring_lock: &RwLock<ConsistentHashRing>,
+    rdma: &ShmRdmaFabric,
+    topo_epoch: &AtomicU64,
+    snapshot_lock: &RwLock<Arc<RoutingSnapshot>>,
+    table: &MembershipTable,
+    refresh_cursor: &AtomicUsize,
+) -> io::Result<usize> {
+    // Classify known endpoints first, then let the rotation-aware selector
+    // reserve a recovery budget before alive/seed targets (zero master!).
+    // Target probing is capped so a large/ghost-filled membership cannot
+    // serialize 150ms recv timeouts across every node on each refresh.
+    let (alive_addrs, recovery_addrs): (Vec<RefreshCandidate>, Vec<RefreshCandidate>) = {
+        let r = ring_lock.read();
+        let mut alive = Vec::new();
+        let mut recovering = Vec::new();
+        for n in r.nodes.values() {
+            if n.status == NodeStatus::Alive {
+                alive.push((n.node_id, n.control_addr));
+            } else {
+                recovering.push((n.node_id, n.control_addr));
+            }
+        }
+        (alive, recovering)
     };
-    let alive_cap = MAX_REFRESH_TARGETS.saturating_sub(recovery_budget);
-    for addr in alive_addrs {
-        if targets.len() >= alive_cap {
-            break;
-        }
-        if seen_targets.insert(addr) {
-            targets.push(addr);
-        }
-    }
-    for addr in recovery_addrs.into_iter().take(recovery_budget) {
-        if targets.len() >= MAX_REFRESH_TARGETS {
-            break;
-        }
-        if seen_targets.insert(addr) {
-            targets.push(addr);
-        }
-    }
+    let targets = select_refresh_targets(seeds, alive_addrs, recovery_addrs, refresh_cursor);
 
     let mut rx = vec![0u8; 65_536];
     let mut v4_sock: Option<UdpSocket> = None;
@@ -1268,18 +1336,20 @@ fn refresh_topology_once(
         }
     }
     let sentinel_id = table.self_id();
-    let observed: Vec<(u32, NodeDescriptor)> = collected
+    let observed: Vec<(u32, NodeDescriptor, bool)> = collected
         .iter()
-        .map(|(&id, (desc, _))| (id, desc.clone()))
+        .map(|(&id, (desc, direct))| (id, desc.clone(), *direct))
         .collect();
-    table.merge_members_with_direct(collected.into_values());
-    // Refresh liveness for members confirmed Alive by an accepted snapshot,
-    // then sweep timeouts so ghosts of dead/decommissioned nodes expire.
-    for (id, desc) in observed {
+    table.merge_members_with_direct(collected.into_values(), true);
+    // Refresh liveness ONLY for members confirmed Alive by their own directly
+    // responding endpoint, never arbitrary indirect member-list gossip, then
+    // sweep timeouts so ghosts of dead/decommissioned nodes expire.
+    for (id, desc, direct) in observed {
         if id == sentinel_id {
             continue;
         }
-        let observed_alive = desc.status == NodeStatus::Alive
+        let observed_alive = direct
+            && desc.status == NodeStatus::Alive
             && table
                 .member_by_node_id(id)
                 .is_some_and(|cur| cur.status == NodeStatus::Alive && cur == desc);
@@ -1412,6 +1482,7 @@ mod tests {
             &epoch,
             &snap,
             &new_client_membership(),
+            &AtomicUsize::new(0),
         )
         .expect("refresh ok");
         assert_eq!(alive, 1);
@@ -1496,6 +1567,7 @@ mod tests {
             &epoch,
             &snap,
             &new_client_membership(),
+            &AtomicUsize::new(0),
         )
         .expect("refresh ok");
         assert_eq!(alive, 2, "both merged alive members must be visible");
@@ -1585,6 +1657,7 @@ mod tests {
                 &epoch,
                 &snap,
                 &new_client_membership(),
+                &AtomicUsize::new(0),
             )
             .unwrap(),
             1
@@ -1601,14 +1674,41 @@ mod tests {
     #[test]
     fn monotonic_hlc_is_strict_even_when_clock_regresses() {
         let last = AtomicU64::new(0);
-        let t1 = monotonic_hlc_ts(&last, 1_000);
-        let t2 = monotonic_hlc_ts(&last, 1_000);
-        let t3 = monotonic_hlc_ts(&last, 500);
-        let t4 = monotonic_hlc_ts(&last, 10_000);
+        let t1 = monotonic_hlc_ts(&last, 1_000).unwrap();
+        let t2 = monotonic_hlc_ts(&last, 1_000).unwrap();
+        let t3 = monotonic_hlc_ts(&last, 500).unwrap();
+        let t4 = monotonic_hlc_ts(&last, 10_000).unwrap();
         assert_eq!(t1, 1_000);
         assert!(t2 > t1, "same clock tick must still advance");
         assert!(t3 > t2, "clock regression must still advance");
         assert_eq!(t4, 10_000);
+    }
+
+    #[test]
+    fn monotonic_hlc_rejects_reserved_sentinel_range() {
+        let max = directkv_storage::MAX_VALID_HLC;
+        let last = AtomicU64::new(max - 1);
+        let top = monotonic_hlc_ts(&last, 1).expect("last valid HLC must be allowed");
+        assert_eq!(top, max);
+        for now in [1u64, max, max + 1, u64::MAX] {
+            let err =
+                monotonic_hlc_ts(&last, now).expect_err("clock at MAX_VALID_HLC must fail closed");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                last.load(Ordering::Relaxed),
+                max,
+                "rejected HLC must not advance the clock into reserved sentinels"
+            );
+        }
+
+        // Wall-clock already in the reserved sentinel range fails closed too.
+        let fresh = AtomicU64::new(0);
+        for now in [max + 1, u64::MAX - 1, u64::MAX] {
+            let err = monotonic_hlc_ts(&fresh, now)
+                .expect_err("reserved sentinel wall clock must fail closed");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(fresh.load(Ordering::Relaxed), 0);
+        }
     }
 
     fn snapshot_member(node_id: u32) -> NodeDescriptor {
@@ -1709,16 +1809,43 @@ mod tests {
             &rdma,
         )));
         assert_eq!(
-            refresh_topology_once(&[srv_addr], &ring, &rdma, &epoch, &snap, &table).unwrap(),
+            refresh_topology_once(
+                &[srv_addr],
+                &ring,
+                &rdma,
+                &epoch,
+                &snap,
+                &table,
+                &AtomicUsize::new(0)
+            )
+            .unwrap(),
             2
         );
         assert_eq!(
-            refresh_topology_once(&[srv_addr], &ring, &rdma, &epoch, &snap, &table).unwrap(),
+            refresh_topology_once(
+                &[srv_addr],
+                &ring,
+                &rdma,
+                &epoch,
+                &snap,
+                &table,
+                &AtomicUsize::new(0)
+            )
+            .unwrap(),
             1,
             "snapshot Dead report must remove node2 from alive ring"
         );
         assert_eq!(
-            refresh_topology_once(&[srv_addr], &ring, &rdma, &epoch, &snap, &table).unwrap(),
+            refresh_topology_once(
+                &[srv_addr],
+                &ring,
+                &rdma,
+                &epoch,
+                &snap,
+                &table,
+                &AtomicUsize::new(0)
+            )
+            .unwrap(),
             2,
             "restarted non-seed node must recover from persistent membership Dead"
         );
@@ -1766,7 +1893,16 @@ mod tests {
             &rdma,
         )));
         assert_eq!(
-            refresh_topology_once(&[attacker_addr], &ring, &rdma, &epoch, &snap, &table).unwrap(),
+            refresh_topology_once(
+                &[attacker_addr],
+                &ring,
+                &rdma,
+                &epoch,
+                &snap,
+                &table,
+                &AtomicUsize::new(0)
+            )
+            .unwrap(),
             1
         );
         let r = ring.read();
@@ -1859,11 +1995,29 @@ mod tests {
             &rdma,
         )));
         assert_eq!(
-            refresh_topology_once(&[srv_addr], &ring, &rdma, &epoch, &snap, &table).unwrap(),
+            refresh_topology_once(
+                &[srv_addr],
+                &ring,
+                &rdma,
+                &epoch,
+                &snap,
+                &table,
+                &AtomicUsize::new(0)
+            )
+            .unwrap(),
             2
         );
         assert_eq!(
-            refresh_topology_once(&[srv_addr], &ring, &rdma, &epoch, &snap, &table).unwrap(),
+            refresh_topology_once(
+                &[srv_addr],
+                &ring,
+                &rdma,
+                &epoch,
+                &snap,
+                &table,
+                &AtomicUsize::new(0)
+            )
+            .unwrap(),
             2
         );
         let r = ring.read();
@@ -1911,8 +2065,16 @@ mod tests {
             ConsistentHashRing::new(128),
             &rdma,
         )));
-        let alive =
-            refresh_topology_once(&[addr1, addr2], &ring, &rdma, &epoch, &snap, &table).unwrap();
+        let alive = refresh_topology_once(
+            &[addr1, addr2],
+            &ring,
+            &rdma,
+            &epoch,
+            &snap,
+            &table,
+            &AtomicUsize::new(0),
+        )
+        .unwrap();
         assert_eq!(alive, 2);
         let snap_ring = ring.read();
         let node2 = snap_ring.get_node(2).expect("node2 present");
@@ -1963,7 +2125,16 @@ mod tests {
             &rdma,
         )));
         let expected = RESPONDERS + SHARED + RESPONDERS * UNIQUE_PER;
-        let alive = refresh_topology_once(&seeds, &ring, &rdma, &epoch, &snap, &table).unwrap();
+        let alive = refresh_topology_once(
+            &seeds,
+            &ring,
+            &rdma,
+            &epoch,
+            &snap,
+            &table,
+            &AtomicUsize::new(0),
+        )
+        .unwrap();
         assert_eq!(
             alive, expected,
             "overlapping SnapshotResp windows must be deduped before the cap"
@@ -1992,5 +2163,172 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn refresh_target_selection_rotates_more_than_four_dead_ghosts() {
+        let dead: Vec<(u32, SocketAddr)> = (10..20u32)
+            .map(|id| (id, format!("127.0.0.1:{}", 31000 + id).parse().unwrap()))
+            .collect();
+        let alive = vec![(1u32, "127.0.0.1:30001".parse().unwrap())];
+        let seeds = vec!["127.0.0.1:30002".parse().unwrap()];
+        let cursor = AtomicUsize::new(0);
+        let mut seen_recovery = HashSet::new();
+        for _ in 0..dead.len() {
+            let targets = select_refresh_targets(&seeds, alive.clone(), dead.clone(), &cursor);
+            assert!(targets.len() <= MAX_REFRESH_TARGETS);
+            assert_eq!(
+                targets.iter().collect::<HashSet<_>>().len(),
+                targets.len(),
+                "targets must be deduplicated"
+            );
+            let recovery_in_targets: Vec<SocketAddr> = targets
+                .iter()
+                .copied()
+                .filter(|a| dead.iter().any(|(_, d)| d == a))
+                .collect();
+            assert_eq!(
+                recovery_in_targets.len(),
+                MAX_REFRESH_RECOVERY_TARGETS,
+                "recovery slots must be reserved up to the budget"
+            );
+            assert!(
+                targets.contains(&alive[0].1),
+                "reserved recovery slots must not starve alive members"
+            );
+            seen_recovery.extend(recovery_in_targets);
+        }
+        assert_eq!(
+            seen_recovery.len(),
+            dead.len(),
+            "every Dead ghost including high IDs must be probed across refreshes"
+        );
+    }
+
+    #[test]
+    fn refresh_target_selection_does_not_let_16_dead_seeds_starve_alive() {
+        let seeds: Vec<SocketAddr> = (0..16u32)
+            .map(|i| format!("127.0.0.1:{}", 32000 + i).parse().unwrap())
+            .collect();
+        let alive: Vec<(u32, SocketAddr)> = (1..=20u32)
+            .map(|id| (id, format!("127.0.0.1:{}", 33000 + id).parse().unwrap()))
+            .collect();
+        let cursor = AtomicUsize::new(0);
+        let mut seen_alive = HashSet::new();
+        for _ in 0..alive.len() {
+            let targets = select_refresh_targets(&seeds, alive.clone(), Vec::new(), &cursor);
+            assert_eq!(targets.len(), MAX_REFRESH_TARGETS);
+            assert_eq!(
+                targets.iter().collect::<HashSet<_>>().len(),
+                targets.len(),
+                "targets must be deduplicated"
+            );
+            let alive_in_targets: Vec<SocketAddr> = targets
+                .iter()
+                .copied()
+                .filter(|a| alive.iter().any(|(_, x)| x == a))
+                .collect();
+            assert_eq!(
+                alive_in_targets.len(),
+                MAX_REFRESH_TARGETS,
+                "alive members must be probed before 16 dead seeds"
+            );
+            seen_alive.extend(alive_in_targets);
+        }
+        assert_eq!(
+            seen_alive.len(),
+            alive.len(),
+            "high-ID alive members must rotate through all refreshes"
+        );
+
+        // When fewer alive members exist, leftover capacity still probes seeds.
+        let small_alive: Vec<(u32, SocketAddr)> = alive.iter().take(3).cloned().collect();
+        let targets = select_refresh_targets(
+            &seeds,
+            small_alive.clone(),
+            Vec::new(),
+            &AtomicUsize::new(0),
+        );
+        assert_eq!(targets.len(), MAX_REFRESH_TARGETS);
+        for (_, addr) in &small_alive {
+            assert!(targets.contains(addr));
+        }
+        assert!(targets.iter().any(|a| seeds.contains(a)));
+    }
+
+    #[test]
+    fn client_indirect_member_list_gossip_does_not_refresh_last_heard() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let srv_addr = server.local_addr().unwrap();
+        let node1 = NodeDescriptor {
+            node_id: 1,
+            control_addr: srv_addr,
+            ..snapshot_member(1)
+        };
+        let node2 = NodeDescriptor {
+            node_id: 2,
+            control_addr: "127.0.0.1:45998".parse().unwrap(),
+            ..snapshot_member(2)
+        };
+        let resp_node1 = node1.clone();
+        let resp_node2 = node2.clone();
+        let server_thread = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            for round in 0..2 {
+                let (n, src) = server.recv_from(&mut buf).unwrap();
+                let seq = match ControlMsg::decode(&buf[..n]).unwrap() {
+                    ControlMsg::SnapshotReq { seq } => seq,
+                    _ => panic!("expected SnapshotReq"),
+                };
+                let resp = ControlMsg::SnapshotResp {
+                    seq,
+                    epoch: (round + 1) as u64,
+                    members: vec![resp_node1.clone(), resp_node2.clone()],
+                }
+                .encode();
+                server.send_to(&resp, src).unwrap();
+            }
+        });
+
+        let table = MembershipTable::new_client_sentinel(
+            client_sentinel_descriptor(u32::MAX),
+            Duration::from_millis(40),
+            Duration::from_millis(200),
+        );
+        let ring = RwLock::new(ConsistentHashRing::new(128));
+        let rdma = ShmRdmaFabric::new();
+        let epoch = AtomicU64::new(0);
+        let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
+            ConsistentHashRing::new(128),
+            &rdma,
+        )));
+        let cursor = AtomicUsize::new(0);
+        assert_eq!(
+            refresh_topology_once(&[srv_addr], &ring, &rdma, &epoch, &snap, &table, &cursor)
+                .unwrap(),
+            2
+        );
+        thread::sleep(Duration::from_millis(70));
+        assert_eq!(
+            refresh_topology_once(&[srv_addr], &ring, &rdma, &epoch, &snap, &table, &cursor)
+                .unwrap(),
+            1,
+            "indirect ghost must time out to Suspect instead of being refreshed"
+        );
+        let r = ring.read();
+        let cur1 = r.get_node(1).expect("direct node1 present");
+        let cur2 = r.get_node(2).expect("indirect node2 present");
+        assert_eq!(
+            cur1.status,
+            NodeStatus::Alive,
+            "directly responding owner must stay Alive via mark_heard"
+        );
+        assert_eq!(
+            cur2.status,
+            NodeStatus::Suspect,
+            "indirect member-list gossip must not refresh last_heard and defeat sweep_timeouts"
+        );
+        drop(r);
+        server_thread.join().unwrap();
     }
 }

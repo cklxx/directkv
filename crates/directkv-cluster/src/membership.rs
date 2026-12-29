@@ -186,9 +186,28 @@ impl MembershipTable {
     /// Returns true when the descriptor was accepted (timers were refreshed);
     /// false when rejected.
     pub fn merge_member(&self, desc: NodeDescriptor, direct_contact: bool) -> bool {
+        self.merge_member_with_policy(desc, direct_contact, false)
+    }
+
+    /// Merge a single descriptor with an explicit policy for whether indirect
+    /// (non-direct-contact) Alive gossip may revive a Dead member. Server
+    /// gossip keeps this false; only the client's SnapshotResp merge path
+    /// enables unchanged-endpoint indirect revival.
+    pub fn merge_member_with_policy(
+        &self,
+        desc: NodeDescriptor,
+        direct_contact: bool,
+        allow_indirect_dead_revive: bool,
+    ) -> bool {
         let mut g = self.inner.write();
         let now = Instant::now();
-        let outcome = merge_one_locked(&mut g, desc, direct_contact, now);
+        let outcome = merge_one_locked(
+            &mut g,
+            desc,
+            direct_contact,
+            allow_indirect_dead_revive,
+            now,
+        );
         if outcome.changed {
             bump_epoch_locked(&mut g);
         }
@@ -205,10 +224,13 @@ impl MembershipTable {
     where
         I: IntoIterator<Item = NodeDescriptor>,
     {
-        self.merge_members_with_direct(members.into_iter().map(|m| {
-            let direct = direct_id.is_some_and(|id| id == m.node_id);
-            (m, direct)
-        }));
+        self.merge_members_with_direct(
+            members.into_iter().map(|m| {
+                let direct = direct_id.is_some_and(|id| id == m.node_id);
+                (m, direct)
+            }),
+            false,
+        );
     }
 
     /// Merge a batch of descriptors with an explicit per-descriptor
@@ -216,7 +238,11 @@ impl MembershipTable {
     /// against each node's PRE-BATCH incarnation (or its first appearance in
     /// this packet for a new node), including self, so duplicate descriptors
     /// for the same `node_id` in one packet cannot chain multiple jumps.
-    pub fn merge_members_with_direct<I>(&self, members: I)
+    ///
+    /// `allow_indirect_dead_revive` controls whether unchanged-endpoint
+    /// indirect Alive gossip may revive a Dead member (client SnapshotResp
+    /// only; server gossip always passes false).
+    pub fn merge_members_with_direct<I>(&self, members: I, allow_indirect_dead_revive: bool)
     where
         I: IntoIterator<Item = (NodeDescriptor, bool)>,
     {
@@ -256,7 +282,8 @@ impl MembershipTable {
                 // packet.
                 continue;
             }
-            any_changed |= merge_one_locked(&mut g, m, direct, now).changed;
+            any_changed |=
+                merge_one_locked(&mut g, m, direct, allow_indirect_dead_revive, now).changed;
         }
         if any_changed {
             bump_epoch_locked(&mut g);
@@ -448,12 +475,10 @@ fn endpoint_fields_differ(a: &NodeDescriptor, b: &NodeDescriptor) -> bool {
 }
 
 /// Identity endpoint fields that must match before indirect Alive gossip may
-/// revive a Dead member (data/control endpoints, SHM name, RDMA rkey).
+/// revive a Dead member. All endpoint/RDMA/SHM/geometry fields must be
+/// identical, reusing the same comparison as live endpoint-hijack checks.
 fn revive_endpoint_matches(cur: &NodeDescriptor, desc: &NodeDescriptor) -> bool {
-    desc.data_addr == cur.data_addr
-        && desc.control_addr == cur.control_addr
-        && desc.shm_name == cur.shm_name
-        && desc.rkey == cur.rkey
+    !endpoint_fields_differ(cur, desc)
 }
 
 /// Number of real cluster members currently occupying table slots. A
@@ -471,6 +496,7 @@ fn merge_one_locked(
     g: &mut TableInner,
     desc: NodeDescriptor,
     direct_contact: bool,
+    allow_indirect_dead_revive: bool,
     now: Instant,
 ) -> MergeOutcome {
     // The top two incarnation values are reserved as poison/saturation
@@ -576,12 +602,13 @@ fn merge_one_locked(
     let endpoint_changed = prev
         .as_ref()
         .is_some_and(|cur| endpoint_fields_differ(cur, &desc));
-    let revive_dead = prev.as_ref().is_some_and(|cur| {
-        cur.status == NodeStatus::Dead
-            && desc.status == NodeStatus::Alive
-            && desc.incarnation >= cur.incarnation
-            && revive_endpoint_matches(cur, &desc)
-    });
+    let revive_dead = allow_indirect_dead_revive
+        && prev.as_ref().is_some_and(|cur| {
+            cur.status == NodeStatus::Dead
+                && desc.status == NodeStatus::Alive
+                && desc.incarnation >= cur.incarnation
+                && revive_endpoint_matches(cur, &desc)
+        });
     if !direct_contact {
         if let Some(cur) = &prev {
             // Unverified gossip (indirect Ack/Snapshot member lists) may only
@@ -644,10 +671,11 @@ fn merge_one_locked(
         .as_ref()
         .is_none_or(|cur| desc.incarnation > cur.incarnation);
     if desc.status == NodeStatus::Alive {
-        if direct_contact || higher_incarnation || revive_dead {
-            // Direct contact, higher-incarnation Alive refutation, or a Dead
-            // revive resets the liveness timestamp instead of leaving a stale
-            // entry.
+        if direct_contact || higher_incarnation {
+            // Direct contact or a higher-incarnation Alive refutation resets
+            // the liveness timestamp. Indirect equal-incarnation revival of a
+            // Dead entry must NOT refresh last_heard, otherwise repeated
+            // member-list gossip could defeat ghost timeout sweeps forever.
             g.last_heard.insert(desc.node_id, now);
         } else {
             g.last_heard.entry(desc.node_id).or_insert(now);
@@ -1165,13 +1193,14 @@ mod tests {
         let mut dead = original.clone();
         dead.status = NodeStatus::Dead;
         assert!(t.merge_member(dead.clone(), false));
-        // A changed endpoint can never revive a Dead member indirectly.
+        // A changed endpoint can never revive a Dead member indirectly, even
+        // when the client revival policy is enabled.
         let mut hijack = original.clone();
         hijack.status = NodeStatus::Alive;
         hijack.incarnation = 2;
         hijack.data_addr = "127.0.0.1:59999".parse().unwrap();
         assert!(
-            !t.merge_member(hijack, false),
+            !t.merge_member_with_policy(hijack, false, true),
             "indirect endpoint mutation must not revive a Dead member"
         );
         assert_eq!(
@@ -1180,12 +1209,13 @@ mod tests {
         );
 
         // Same endpoint (e.g. restarted node reusing its configured address)
-        // revives Dead via indirect Alive at >= incarnation.
+        // revives Dead via indirect Alive at >= incarnation only when the
+        // caller explicitly opts into the client revival policy.
         let mut alive_higher = original.clone();
         alive_higher.incarnation = 2;
         assert!(
-            t.merge_member(alive_higher, false),
-            "indirect Alive with unchanged endpoint must revive Dead"
+            t.merge_member_with_policy(alive_higher, false, true),
+            "client-policy indirect Alive with unchanged endpoint must revive Dead"
         );
         let kept = t.ring_snapshot().get_node(2).unwrap().clone();
         assert_eq!(kept.status, NodeStatus::Alive);
@@ -1195,16 +1225,25 @@ mod tests {
             "dead timer must clear on revive"
         );
 
-        // Equal-incarnation indirect Alive with unchanged endpoint also revives.
+        // Equal-incarnation indirect Alive with unchanged endpoint also revives
+        // under the client policy, but must NOT refresh last_heard.
+        let stale = Instant::now() - Duration::from_secs(30);
+        t.set_last_heard(2, stale);
         let mut dead2 = kept.clone();
         dead2.status = NodeStatus::Dead;
-        assert!(t.merge_member(dead2, false));
-        assert!(t.merge_member(kept.clone(), false));
-        let kept = t.ring_snapshot().get_node(2).unwrap().clone();
-        assert_eq!(kept.status, NodeStatus::Alive);
-        assert_eq!(kept.incarnation, 2);
+        assert!(t.merge_member_with_policy(dead2, false, true));
+        assert!(t.merge_member_with_policy(kept.clone(), false, true));
+        let kept2 = t.ring_snapshot().get_node(2).unwrap().clone();
+        assert_eq!(kept2.status, NodeStatus::Alive);
+        assert_eq!(kept2.incarnation, 2);
+        assert_eq!(
+            t.last_heard_at(2),
+            Some(stale),
+            "equal-incarnation indirect revive must not refresh last_heard"
+        );
 
-        // Direct contact at equal incarnation may still rejoin.
+        // Direct contact at equal incarnation may still rejoin and refreshes
+        // liveness.
         let mut dead3 = kept.clone();
         dead3.status = NodeStatus::Dead;
         assert!(t.merge_member(dead3, false));
@@ -1213,6 +1252,79 @@ mod tests {
             t.ring_snapshot().get_node(2).unwrap().status,
             NodeStatus::Alive
         );
+        assert!(t.last_heard_at(2).is_some_and(|at| at > stale));
+    }
+
+    #[test]
+    fn server_indirect_alive_never_revives_dead() {
+        let t = table();
+        let original = desc(2, 1, NodeStatus::Alive);
+        assert!(t.merge_member(original.clone(), true));
+        let mut dead = original.clone();
+        dead.status = NodeStatus::Dead;
+        assert!(t.merge_member(dead.clone(), false));
+
+        // Server gossip default policy: indirect stale Alive at same
+        // incarnation (unchanged endpoint) must NOT revive Dead.
+        assert!(
+            !t.merge_member(original.clone(), false),
+            "indirect Alive@same-inc must not revive Dead on server gossip path"
+        );
+        let kept = t.ring_snapshot().get_node(2).unwrap().clone();
+        assert_eq!(kept.status, NodeStatus::Dead);
+        assert_eq!(kept.incarnation, 1);
+
+        // Batch merge (Ack/Snapshot) also defaults to denial for indirect
+        // Descriptors, while the authenticated direct sender may revive.
+        let mut alive_higher = original.clone();
+        alive_higher.incarnation = 2;
+        t.merge_members(vec![alive_higher.clone()], None);
+        assert_eq!(
+            t.ring_snapshot().get_node(2).unwrap().status,
+            NodeStatus::Dead,
+            "indirect batch gossip must never transition Dead -> Alive"
+        );
+        t.merge_members(vec![alive_higher.clone()], Some(2));
+        assert_eq!(
+            t.ring_snapshot().get_node(2).unwrap().status,
+            NodeStatus::Alive,
+            "direct-contact Alive is the only server revive path"
+        );
+    }
+
+    #[test]
+    fn indirect_revive_requires_all_endpoint_rdma_geometry_fields_identical() {
+        type FieldMutation = (&'static str, fn(&mut NodeDescriptor));
+        let fields: Vec<FieldMutation> = vec![
+            ("arena_id", |d| d.arena_id = 12345),
+            ("arena_len", |d| d.arena_len = 1 << 20),
+            ("num_slots", |d| d.num_slots = 64),
+            ("slot_stride", |d| d.slot_stride = 8192),
+            ("numa_node", |d| d.numa_node = 3),
+        ];
+        for (name, mutate) in fields {
+            let t = table();
+            let original = desc(2, 1, NodeStatus::Alive);
+            assert!(t.merge_member(original.clone(), true));
+            let mut dead = original.clone();
+            dead.status = NodeStatus::Dead;
+            assert!(t.merge_member(dead, false));
+
+            let mut revived = original.clone();
+            revived.status = NodeStatus::Alive;
+            mutate(&mut revived);
+            assert!(
+                !t.merge_member_with_policy(revived, false, true),
+                "indirect revive must reject changed {name}"
+            );
+            let kept = t.ring_snapshot().get_node(2).unwrap().clone();
+            assert_eq!(kept.status, NodeStatus::Dead, "{name} change revived Dead");
+            assert_eq!(kept, {
+                let mut expected = original;
+                expected.status = NodeStatus::Dead;
+                expected
+            });
+        }
     }
 
     #[test]
@@ -1346,11 +1458,14 @@ mod tests {
 
         // One batch cannot chain multiple self incarnation jumps.
         let t = table();
-        t.merge_members_with_direct(vec![
-            (desc(1, 5, NodeStatus::Suspect), false),
-            (desc(1, 6, NodeStatus::Suspect), false),
-            (desc(1, 7, NodeStatus::Dead), false),
-        ]);
+        t.merge_members_with_direct(
+            vec![
+                (desc(1, 5, NodeStatus::Suspect), false),
+                (desc(1, 6, NodeStatus::Suspect), false),
+                (desc(1, 7, NodeStatus::Dead), false),
+            ],
+            false,
+        );
         let me = t.self_descriptor();
         assert_eq!(
             me.incarnation, 6,

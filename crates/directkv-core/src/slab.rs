@@ -42,60 +42,101 @@ const LOCK_STRIPES: usize = 256;
 const SEQLOCK_SPIN_LIMIT: usize = 32;
 const READ_RETRY_ATTEMPTS: usize = 4;
 
-/// Copy `src` into the live seqlock payload region using relaxed atomic
-/// stores (word-sized where aligned, byte-wise head/tail) so concurrent
-/// lock-free readers never race non-atomically on shared memory.
+/// Pure byte-wise fallback used ONLY when a slot payload region is not
+/// aligned/capacity-compatible for uniform 8-byte word accesses. It is never
+/// mixed with word accesses on the same live slot because alignment and slot
+/// capacity are fixed per slot.
 ///
 /// # Safety
 /// `dst` must be valid for writes of `src.len()` bytes for the duration of
 /// the call and must not overlap `src`.
-unsafe fn atomic_store_bytes(dst: *mut u8, src: &[u8]) {
-    let align = align_of::<AtomicU64>();
-    let misalign = (dst as usize) & (align - 1);
-    let head = (align - misalign) & (align - 1);
-    let mut off = head.min(src.len());
-    let mut i = 0usize;
-    while i < off {
-        (*(dst.add(i) as *const AtomicU8)).store(*src.get_unchecked(i), Ordering::Relaxed);
-        i += 1;
-    }
-    while off + size_of::<AtomicU64>() <= src.len() {
-        let word = ptr::read_unaligned(src.as_ptr().add(off) as *const u64);
-        (*(dst.add(off) as *const AtomicU64)).store(word, Ordering::Relaxed);
-        off += 8;
-    }
-    while off < src.len() {
-        (*(dst.add(off) as *const AtomicU8)).store(*src.get_unchecked(off), Ordering::Relaxed);
-        off += 1;
+unsafe fn atomic_store_bytes_u8(dst: *mut u8, src: &[u8]) {
+    for (i, &b) in src.iter().enumerate() {
+        (*(dst.add(i) as *const AtomicU8)).store(b, Ordering::Relaxed);
     }
 }
 
-/// Load from a live seqlock payload region into the private `dst` buffer using
-/// relaxed atomic loads (word-sized where aligned, byte-wise head/tail).
+/// Pure byte-wise fallback load matching [`atomic_store_bytes_u8`].
 ///
 /// # Safety
 /// `src` must be valid for reads of `dst.len()` bytes for the duration of the
 /// call.
-unsafe fn atomic_load_bytes(src: *const u8, dst: &mut [u8]) {
-    let align = align_of::<AtomicU64>();
-    let misalign = (src as usize) & (align - 1);
-    let head = (align - misalign) & (align - 1);
-    let len = dst.len();
-    let mut off = head.min(len);
-    let dst_ptr = dst.as_mut_ptr();
-    let mut i = 0usize;
-    while i < off {
-        *dst_ptr.add(i) = (*(src.add(i) as *const AtomicU8)).load(Ordering::Relaxed);
-        i += 1;
+unsafe fn atomic_load_bytes_u8(src: *const u8, dst: &mut [u8]) {
+    for (i, slot) in dst.iter_mut().enumerate() {
+        *slot = (*(src.add(i) as *const AtomicU8)).load(Ordering::Relaxed);
     }
+}
+
+/// True when the payload region can use uniform `AtomicU64` word accesses for
+/// `len` bytes: base must be 8-byte aligned, `capacity` must be a multiple of
+/// 8 (so every word write stays inside the slot), and the rounded-up length
+/// must fit. Once true for a slot, every payload length uses `AtomicU64`
+/// words; widths are never mixed on the same byte address.
+#[inline]
+fn payload_uses_u64_words(base: *const u8, capacity: usize, len: usize) -> bool {
+    let align = align_of::<AtomicU64>();
+    let rounded = len.checked_add(align - 1).map(|v| v & !(align - 1));
+    (base as usize).is_multiple_of(align)
+        && capacity.is_multiple_of(align)
+        && rounded.is_some_and(|r| r <= capacity)
+}
+
+/// Copy `src` into the live seqlock payload region using relaxed atomic
+/// stores so concurrent lock-free readers never race non-atomically on shared
+/// memory. For aligned slab payloads every store/load is uniformly 8-byte
+/// wide across `round_up(len, 8)` bytes (the final partial word is packed
+/// with zero-padded tail bytes in a local `u64`), eliminating mixed-size
+/// atomic UB when alternating payload lengths address the same slot bytes.
+///
+/// # Safety
+/// `dst` must be valid for writes of at least `round_up(src.len(), 8)` bytes
+/// (bounded by `capacity`) and must not overlap `src`.
+unsafe fn atomic_store_bytes(dst: *mut u8, capacity: usize, src: &[u8]) {
+    let len = src.len();
+    if !payload_uses_u64_words(dst as *const u8, capacity, len) {
+        atomic_store_bytes_u8(dst, src);
+        return;
+    }
+    let mut off = 0usize;
+    while off + size_of::<AtomicU64>() <= len {
+        let word = ptr::read_unaligned(src.as_ptr().add(off) as *const u64);
+        (*(dst.add(off) as *const AtomicU64)).store(word, Ordering::Relaxed);
+        off += 8;
+    }
+    if off < len {
+        // Zero-padded tail word: bytes past `len` remain deterministic and
+        // are still accessed as part of the same uniform AtomicU64 word.
+        let mut tail = [0u8; size_of::<u64>()];
+        tail[..len - off].copy_from_slice(&src[off..len]);
+        let word = u64::from_ne_bytes(tail);
+        (*(dst.add(off) as *const AtomicU64)).store(word, Ordering::Relaxed);
+    }
+}
+
+/// Load from a live seqlock payload region into the private `dst` buffer using
+/// relaxed atomic loads. Mirrors [`atomic_store_bytes`] so every byte in an
+/// aligned live slot is always accessed with identical `AtomicU64` width.
+///
+/// # Safety
+/// `src` must be valid for reads of at least `round_up(dst.len(), 8)` bytes
+/// (bounded by `capacity`) for the duration of the call.
+unsafe fn atomic_load_bytes(src: *const u8, capacity: usize, dst: &mut [u8]) {
+    let len = dst.len();
+    if !payload_uses_u64_words(src, capacity, len) {
+        atomic_load_bytes_u8(src, dst);
+        return;
+    }
+    let dst_ptr = dst.as_mut_ptr();
+    let mut off = 0usize;
     while off + size_of::<AtomicU64>() <= len {
         let word = (*(src.add(off) as *const AtomicU64)).load(Ordering::Relaxed);
         ptr::write_unaligned(dst_ptr.add(off) as *mut u64, word);
         off += 8;
     }
-    while off < len {
-        *dst_ptr.add(off) = (*(src.add(off) as *const AtomicU8)).load(Ordering::Relaxed);
-        off += 1;
+    if off < len {
+        let word = (*(src.add(off) as *const AtomicU64)).load(Ordering::Relaxed);
+        let bytes = word.to_ne_bytes();
+        ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr.add(off), len - off);
     }
 }
 
@@ -765,8 +806,10 @@ impl SlabArena {
         // Copy payload with atomic stores into the live seqlock region and
         // compute the exact CRC32C over the caller-provided source bytes.
         let computed_crc = crc32c_hw(payload);
+        let payload_capacity =
+            self.slot_stride - size_of::<SlotHeader>() - size_of::<SlotTrailer>();
         unsafe {
-            atomic_store_bytes(dst_payload_ptr, payload);
+            atomic_store_bytes(dst_payload_ptr, payload_capacity, payload);
         }
 
         let salted_crc = SaltedSlotCrc::compute(key, even_ver, computed_crc, payload.len());
@@ -1108,8 +1151,10 @@ impl SlabArena {
             let mut buf = vec![0u8; plen];
             if plen > 0 {
                 let payload_ptr = unsafe { slot_ptr.add(size_of::<SlotHeader>()) };
+                let payload_capacity =
+                    self.slot_stride - size_of::<SlotHeader>() - size_of::<SlotTrailer>();
                 unsafe {
-                    atomic_load_bytes(payload_ptr, &mut buf);
+                    atomic_load_bytes(payload_ptr, payload_capacity, &mut buf);
                 }
             }
             // CRC is computed on the private copy, never re-reading shared memory.
@@ -1577,8 +1622,10 @@ impl RemoteSlabReaderView {
             // Atomic relaxed load of the live payload region + hardware CRC32C
             let payload_ptr = unsafe { slot_ptr.add(size_of::<SlotHeader>()) };
             if plen > 0 {
+                let payload_capacity =
+                    self.slot_stride - size_of::<SlotHeader>() - size_of::<SlotTrailer>();
                 unsafe {
-                    atomic_load_bytes(payload_ptr, &mut out_buf[..plen]);
+                    atomic_load_bytes(payload_ptr, payload_capacity, &mut out_buf[..plen]);
                 }
             }
             let computed_crc = crc32c_hw(&out_buf[..plen]);
@@ -2466,5 +2513,81 @@ mod tests {
         let mut buf = Vec::new();
         assert!(is_hit(arena.get_into(victim, &mut buf)));
         assert_eq!(buf, payload(0, 256));
+    }
+
+    #[test]
+    fn seqlock_slot_alternating_payload_lengths_under_lock_free_readers() {
+        let arena = Arc::new(SlabArena::create(test_config(8)).expect("create arena"));
+        let key = BlockKey::from_bytes(0x5151, b"alternating-lengths");
+        let lengths = [1usize, 9, 4093, 4096];
+        // Prime the slot with a valid initial payload.
+        arena
+            .put(key, &[0xAAu8; 1], None, 1, false)
+            .expect("prime slot");
+
+        let barrier = Arc::new(Barrier::new(4));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicU64::new(0));
+
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let a = arena.clone();
+            let s = stop.clone();
+            let h = hits.clone();
+            let b = barrier.clone();
+            readers.push(thread::spawn(move || {
+                b.wait();
+                let mut buf = Vec::new();
+                while !s.load(Ordering::Relaxed) {
+                    match a.get_into(key, &mut buf) {
+                        SlabReadOutcome::HitPrimaryDirect { .. }
+                        | SlabReadOutcome::HitAssociativeDir { .. } => {
+                            assert!(
+                                lengths.contains(&buf.len()),
+                                "unexpected payload length {}",
+                                buf.len()
+                            );
+                            let tag = buf[0];
+                            assert!(tag != 0, "zero tag observed");
+                            assert!(
+                                buf.iter().all(|&b| b == tag),
+                                "torn payload observed across alternating atomic widths"
+                            );
+                            h.fetch_add(1, Ordering::Relaxed);
+                        }
+                        SlabReadOutcome::RetryRace | SlabReadOutcome::Miss => {}
+                    }
+                }
+            }));
+        }
+
+        let writer = {
+            let a = arena.clone();
+            let b = barrier.clone();
+            thread::spawn(move || {
+                b.wait();
+                for round in 0..1500usize {
+                    let len = lengths[round % lengths.len()];
+                    let tag = ((round % 250) + 1) as u8;
+                    let payload = vec![tag; len];
+                    a.put(key, &payload, None, round as u64 + 2, false)
+                        .expect("put alternating length");
+                }
+            })
+        };
+        writer.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        for h in readers {
+            h.join().unwrap();
+        }
+        assert!(
+            hits.load(Ordering::Relaxed) > 0,
+            "lock-free readers must complete valid seqlock reads"
+        );
+        let mut out = Vec::new();
+        assert!(is_hit(arena.get_into(key, &mut out)));
+        let expected_len = lengths[1499 % lengths.len()];
+        assert_eq!(out.len(), expected_len);
+        assert!(out.iter().all(|&b| b == out[0]));
     }
 }

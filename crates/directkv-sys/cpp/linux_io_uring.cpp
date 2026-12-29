@@ -17,22 +17,31 @@ namespace {
 
 // Linux kernel hard limit for io_uring SQ/CQ entries.
 constexpr uint32_t kMaxUringEntries = 1u << 15; // 32768 (IORING_MAX_ENTRIES)
-// Bound enter retry loops so EINTR/zero-progress cannot spin forever.
+// Bound submit-enter retry loops so EINTR/zero-progress cannot spin forever.
+// Note: CQ reaping itself is NEVER abandoned early: returning while any
+// submitted SQE is still in flight would let kernel DMA touch caller buffers
+// after the call returns.
 constexpr int kMaxEnterRetries = 100000;
-// Bound transient CQ-reap retries so a wedged/dead ring cannot hang callers
-// holding storage mutexes forever while still reaping live completions.
-constexpr int kMaxReapTransientRetries = 20000;
 constexpr long kReapBackoffNanos = 50 * 1000; // 50 microseconds
+constexpr long kReapBackoffMaxNanos = 1000 * 1000; // 1 millisecond cap
 
 inline void short_reap_backoff(int retries) {
     if (retries < 8) {
         sched_yield();
         return;
     }
+    unsigned shift = static_cast<unsigned>(retries - 8);
+    if (shift > 5) shift = 5;
+    long ns = kReapBackoffNanos << shift;
+    if (ns > kReapBackoffMaxNanos) ns = kReapBackoffMaxNanos;
     struct timespec ts;
     ts.tv_sec = 0;
-    ts.tv_nsec = kReapBackoffNanos;
+    ts.tv_nsec = ns;
     nanosleep(&ts, nullptr);
+}
+
+inline int clamped_backoff_level(int level) {
+    return level < 64 ? level : 64;
 }
 
 static inline int sys_io_uring_setup(uint32_t entries, struct io_uring_params* p) {
@@ -85,26 +94,18 @@ struct DkvUring {
 };
 
 namespace {
-void drain_cq(DkvUring* r) {
-    if (!r || !r->cq_head || !r->cq_tail) return;
-    uint32_t ctail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
-    __atomic_store_n(r->cq_head, ctail, __ATOMIC_RELEASE);
-    r->pending_cqes = 0;
-}
-
-int poison_ring(DkvUring* r, int err) {
-    r->poisoned = true;
-    drain_cq(r);
-    return err;
-}
-
 bool valid_cqe(const struct io_uring_cqe* cqe, uint32_t num_reqs) {
     return cqe->user_data < num_reqs;
 }
 
 // Consume remaining completions from a previous batch before reusing the ring.
+// Never discards uncompleted in-flight kernel requests: loops until every
+// pending CQE has been observed, falling back to direct polling of the mapped
+// CQ ring if io_uring_enter becomes unusable.
 int drain_pending_cqes(DkvUring* r) {
-    int retries = 0;
+    int no_progress = 0;
+    int err = 0;
+    bool enter_broken = false;
     while (r->pending_cqes > 0) {
         uint32_t chead = __atomic_load_n(r->cq_head, __ATOMIC_RELAXED);
         uint32_t ctail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
@@ -114,33 +115,52 @@ int drain_pending_cqes(DkvUring* r) {
             chead += available;
             r->pending_cqes -= available;
             __atomic_store_n(r->cq_head, chead, __ATOMIC_RELEASE);
-            retries = 0;
-            if (r->pending_cqes == 0) break;
+            no_progress = 0;
+            continue;
         }
-        int ret = sys_io_uring_enter(r->ring_fd, 0, r->pending_cqes, IORING_ENTER_GETEVENTS);
-        if (ret < 0) {
-            if (errno == EINTR) {
-                if (++retries >= kMaxEnterRetries) return poison_ring(r, -EIO);
+        if (!enter_broken) {
+            int ret = sys_io_uring_enter(r->ring_fd, 0, r->pending_cqes, IORING_ENTER_GETEVENTS);
+            if (ret > 0) {
+                no_progress = 0;
                 continue;
             }
-            return poison_ring(r, -errno);
+            if (ret == 0) {
+                ++no_progress;
+                if (no_progress >= 8) short_reap_backoff(clamped_backoff_level(no_progress));
+                continue;
+            }
+            int e = errno;
+            if (e == EINTR || e == EAGAIN || e == EBUSY) {
+                ++no_progress;
+                if (no_progress >= 8) short_reap_backoff(clamped_backoff_level(no_progress));
+                continue;
+            }
+            // EBADF/ENXIO/unexpected enter error: the request is still in
+            // flight in the kernel, so keep polling the mapped CQ ring until
+            // its completion appears before marking the ring unusable.
+            err = -EIO;
+            enter_broken = true;
+            ++no_progress;
+            continue;
         }
-        if (ret == 0) {
-            if (++retries >= kMaxEnterRetries) return poison_ring(r, -EIO);
-        } else {
-            retries = 0;
-        }
+        ++no_progress;
+        if (no_progress >= 8) short_reap_backoff(clamped_backoff_level(no_progress));
     }
-    return 0;
+    if (err != 0) {
+        r->poisoned = true;
+    }
+    return err;
 }
 
 // Reap exactly `expected` completions from the CQ ring, waiting via
-// IORING_ENTER_GETEVENTS as needed. Fatal ring errors (EBADF/ENXIO and any
-// other unexpected errno) poison the ring and return -EIO rather than spinning
-// forever; transient errors (EINTR/EAGAIN/EBUSY) back off briefly with a
-// bounded retry budget while draining any available completions. Returns 0,
-// or -EIO if an out-of-range CQE was seen or the ring became unusable (all
-// observable completions are drained before returning).
+// IORING_ENTER_GETEVENTS as needed. DMA-safety invariant: this function NEVER
+// returns early while any of the expected completions is still in flight in
+// the kernel. Transient enter errors (EINTR/EAGAIN/EBUSY/ret==0) sleep with
+// bounded exponential backoff while draining completed CQEs; fatal enter
+// errors (EBADF/ENXIO/unexpected) stop calling enter and poll the mapped CQ
+// ring directly until all expected completions have been consumed. Returns 0,
+// or -EIO if an out-of-range CQE was seen or an enter error occurred, but only
+// AFTER `reaped == expected`.
 int reap_expected_cqes(
     DkvUring* r,
     uint32_t expected,
@@ -148,11 +168,16 @@ int reap_expected_cqes(
     DkvIoCqe* out_cqes,
     uint32_t* out_reaped
 ) {
+    if (expected == 0) {
+        *out_reaped = 0;
+        return 0;
+    }
     const uint32_t cmask = *r->cq_mask;
     uint32_t chead = __atomic_load_n(r->cq_head, __ATOMIC_RELAXED);
     uint32_t reaped = 0;
     int err = 0;
-    int transient_retries = 0;
+    int no_progress = 0;
+    bool enter_broken = false;
     while (reaped < expected) {
         uint32_t ctail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
         bool made_progress = false;
@@ -172,43 +197,39 @@ int reap_expected_cqes(
         }
         __atomic_store_n(r->cq_head, chead, __ATOMIC_RELEASE);
         if (reaped >= expected) break;
-        if (made_progress) transient_retries = 0;
-        int ret = sys_io_uring_enter(r->ring_fd, 0, expected - reaped, IORING_ENTER_GETEVENTS);
-        if (ret < 0) {
-            int e = errno;
-            if (e == EBADF || e == ENXIO) {
-                *out_reaped = reaped;
-                poison_ring(r, -EIO);
-                return -EIO;
-            }
-            if (e == EINTR || e == EAGAIN || e == EBUSY) {
-                if (++transient_retries >= kMaxReapTransientRetries) {
-                    *out_reaped = reaped;
-                    poison_ring(r, -EIO);
-                    return -EIO;
-                }
-                short_reap_backoff(transient_retries);
+        if (made_progress) {
+            no_progress = 0;
+            continue;
+        }
+        if (!enter_broken) {
+            int ret = sys_io_uring_enter(r->ring_fd, 0, expected - reaped, IORING_ENTER_GETEVENTS);
+            if (ret > 0) {
+                no_progress = 0;
                 continue;
             }
-            // Unexpected ring error: treat as fatal so a dead ring cannot
-            // stall storage workers forever.
-            *out_reaped = reaped;
-            poison_ring(r, -EIO);
-            return -EIO;
-        }
-        if (ret == 0) {
-            // GETEVENTS can return 0 even as completions arrive; bound
-            // no-progress spins while still allowing live completions through
-            // the loop above to reset the counter.
-            if (++transient_retries >= kMaxReapTransientRetries) {
-                *out_reaped = reaped;
-                poison_ring(r, -EIO);
-                return -EIO;
+            if (ret == 0) {
+                // GETEVENTS can return 0 even as completions arrive.
+                ++no_progress;
+                if (no_progress >= 8) short_reap_backoff(clamped_backoff_level(no_progress));
+                continue;
             }
-            if (transient_retries >= 8) short_reap_backoff(transient_retries);
-        } else {
-            transient_retries = 0;
+            int e = errno;
+            if (e == EINTR || e == EAGAIN || e == EBUSY) {
+                ++no_progress;
+                if (no_progress >= 8) short_reap_backoff(clamped_backoff_level(no_progress));
+                continue;
+            }
+            // Fatal enter error: do not discard in-flight requests. Stop
+            // calling enter and poll the mapped CQ ring directly until every
+            // expected completion has been observed, then report -EIO so the
+            // caller poisons the ring for future submits.
+            err = -EIO;
+            enter_broken = true;
+            ++no_progress;
+            continue;
         }
+        ++no_progress;
+        if (no_progress >= 8) short_reap_backoff(clamped_backoff_level(no_progress));
     }
     *out_reaped = reaped;
     return err;
@@ -491,6 +512,9 @@ int dkv_uring_submit_and_wait(
         r->pending_cqes = consumed;
         if (consumed > 0) {
             uint32_t drained = 0;
+            // reap_expected_cqes never returns until all `consumed` in-flight
+            // kernel completions have been observed. Only after that is it
+            // safe to poison the ring for future submits.
             (void)reap_expected_cqes(r, consumed, num_reqs, out_cqes, &drained);
         }
         r->pending_cqes = 0;
