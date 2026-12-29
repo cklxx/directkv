@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use directkv_core::BlockKey;
 use directkv_storage::{
-    encode_record, parse_record, IndexLog, IndexRecord, NvmeBatchItem, NvmeConfig, NvmeTier,
-    SnapshotEntry, INDEX_RECORD_LEN,
+    encode_record, parse_record, IndexLog, IndexRecord, NvmeBatchItem, NvmeConfig,
+    NvmeDeleteOutcome, NvmeTier, SnapshotEntry, INDEX_RECORD_LEN,
 };
 
 mod common;
@@ -538,8 +538,8 @@ fn restart_fills_free_slots_before_reusing_l2_blocks() {
     {
         let tier = NvmeTier::open(cfg.clone()).unwrap();
         write_keys(&tier, &keys[..14], 512, 0);
-        tier.delete(keys[2], 10_000).unwrap();
-        tier.delete(keys[7], 10_000).unwrap();
+        tier.delete_with_outcome(keys[2], 10_000).unwrap();
+        tier.delete_with_outcome(keys[7], 10_000).unwrap();
     }
 
     let tier = NvmeTier::open(cfg).unwrap();
@@ -592,7 +592,11 @@ fn readers_and_mutations_survive_repeated_compaction() {
         for i in 1..keys.len() {
             write_keys(&tier, &keys[i..=i], 512, i);
             if i % 2 == 0 {
-                assert!(tier.delete(keys[i], (i as u64 + 1) * 1000 + 1).unwrap());
+                assert_eq!(
+                    tier.delete_with_outcome(keys[i], (i as u64 + 1) * 1000 + 1)
+                        .unwrap(),
+                    NvmeDeleteOutcome::Deleted { had_live: true }
+                );
             }
         }
     });

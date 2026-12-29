@@ -251,18 +251,29 @@ pub struct DirectKvClient {
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CLOCK_NOW_NS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 #[inline]
 fn current_time_ns() -> u64 {
+    #[cfg(test)]
+    if let Some(ns) = TEST_CLOCK_NOW_NS.with(|c| c.get()) {
+        return ns;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64
 }
 
-/// Compute the next strictly monotonic HLC timestamp: `max(last + 1, now_ns)`.
-/// Fails closed instead of emitting reserved saturation sentinels
-/// (`u64::MAX - 1`, `u64::MAX`) once the clock reaches `MAX_VALID_HLC`.
-fn monotonic_hlc_ts(last: &AtomicU64, now_ns: u64) -> io::Result<u64> {
+/// Compute the next strictly monotonic HLC timestamp: `max(last + 1, now_ns)`,
+/// returning `(issued, previous)` so a rejected RPC can roll back an
+/// unaccepted future timestamp. Fails closed instead of emitting reserved
+/// saturation sentinels (`u64::MAX - 1`, `u64::MAX`) once the clock reaches
+/// `MAX_VALID_HLC`.
+fn monotonic_hlc_ts_with_prev(last: &AtomicU64, now_ns: u64) -> io::Result<(u64, u64)> {
     let mut prev = last.load(Ordering::Relaxed);
     loop {
         let next = match prev.checked_add(1) {
@@ -281,10 +292,15 @@ fn monotonic_hlc_ts(last: &AtomicU64, now_ns: u64) -> io::Result<u64> {
             ));
         }
         match last.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return Ok(next),
+            Ok(_) => return Ok((next, prev)),
             Err(cur) => prev = cur,
         }
     }
+}
+
+#[cfg(test)]
+fn monotonic_hlc_ts(last: &AtomicU64, now_ns: u64) -> io::Result<u64> {
+    monotonic_hlc_ts_with_prev(last, now_ns).map(|(next, _)| next)
 }
 
 thread_local! {
@@ -435,8 +451,15 @@ impl DirectKvClient {
     }
 
     #[inline]
-    fn next_hlc_ts(&self) -> io::Result<u64> {
-        monotonic_hlc_ts(&self.last_hlc_ts, current_time_ns())
+    fn next_hlc_ts_with_prev(&self) -> io::Result<(u64, u64)> {
+        monotonic_hlc_ts_with_prev(&self.last_hlc_ts, current_time_ns())
+    }
+
+    #[inline]
+    fn rollback_hlc_ts(&self, issued: u64, prev: u64) {
+        let _ =
+            self.last_hlc_ts
+                .compare_exchange(issued, prev, Ordering::AcqRel, Ordering::Relaxed);
     }
 
     #[inline]
@@ -502,7 +525,7 @@ impl DirectKvClient {
             ));
         }
 
-        let hlc_ts = self.next_hlc_ts()?;
+        let (hlc_ts, prev_hlc_ts) = self.next_hlc_ts_with_prev()?;
         // Never silently downgrade W to the number of currently alive replicas:
         // if the cluster cannot satisfy the configured write quorum, fail closed.
         let required_w = self.config.write_quorum.max(1);
@@ -517,6 +540,7 @@ impl DirectKvClient {
         }
         let mut acks = 0usize;
         let mut saw_stale = false;
+        let mut saw_bad_request = false;
         let mut last_err = None;
 
         for &node_id in replicas.as_slice() {
@@ -554,6 +578,13 @@ impl DirectKvClient {
                             format!("node {} rejected stale put (newer state exists)", node_id),
                         ));
                     }
+                    DataStatus::BadRequest => {
+                        saw_bad_request = true;
+                        last_err = Some(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("node {} rejected put hlc {} as BadRequest", node_id, hlc_ts),
+                        ));
+                    }
                     status => {
                         last_err = Some(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -568,6 +599,15 @@ impl DirectKvClient {
             }
         }
 
+        // No replica accepted this mutation and at least one rejected it as
+        // BadRequest (e.g. a transient >5min forward clock step exceeded the
+        // server skew window). Roll back the unaccepted HLC only if no
+        // concurrent caller has advanced `last_hlc_ts` (which preserves
+        // monotonicity for every accepted mutation) so correcting the clock
+        // recovers instead of permanently wedging the client.
+        if acks == 0 && saw_bad_request {
+            self.rollback_hlc_ts(hlc_ts, prev_hlc_ts);
+        }
         if acks < required_w {
             return Err(last_err.unwrap_or_else(|| {
                 io::Error::other(format!(
@@ -989,15 +1029,42 @@ impl DirectKvClient {
             for &si in &stale_idx {
                 let target = &responses[si];
                 let req_id = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
-                if let Ok(resp) = self.tcp.rpc_delete(target.addr, req_id, key, best_hlc) {
-                    let status = DataStatus::from_u16(resp.status);
-                    if status == DataStatus::Ok
-                        || (status == DataStatus::NotFound && resp.hlc_ts >= best_hlc)
-                    {
-                        // Delete is idempotent: NotFound carrying a matching or
-                        // newer exact tombstone means the target already has
-                        // the winning tombstone state.
-                        self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
+                match self.tcp.rpc_delete(target.addr, req_id, key, best_hlc) {
+                    Ok(resp) => {
+                        let status = DataStatus::from_u16(resp.status);
+                        if status == DataStatus::Ok
+                            || (status == DataStatus::NotFound && resp.hlc_ts >= best_hlc)
+                        {
+                            // Delete is idempotent: NotFound carrying a matching
+                            // or newer exact tombstone means the target already
+                            // has the winning tombstone state.
+                            self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
+                        } else if status == DataStatus::BadRequest {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!(
+                                    "read-repair delete to replica {} rejected as BadRequest at hlc {}",
+                                    target.node_id, best_hlc
+                                ),
+                            ));
+                        } else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "read-repair delete to replica {} failed with status {:?} (tombstone hlc {}) at hlc {}",
+                                    target.node_id, status, resp.hlc_ts, best_hlc
+                                ),
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!(
+                                "read-repair delete to replica {} failed: {e}",
+                                target.node_id
+                            ),
+                        ));
                     }
                 }
             }
@@ -1015,11 +1082,11 @@ impl DirectKvClient {
                 for &si in &stale_idx {
                     let target = &responses[si];
                     let req_id = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(resp) =
-                        self.tcp
-                            .rpc_put(target.addr, req_id, key, &best_data, best_crc, best_hlc)
+                    match self
+                        .tcp
+                        .rpc_put(target.addr, req_id, key, &best_data, best_crc, best_hlc)
                     {
-                        match DataStatus::from_u16(resp.status) {
+                        Ok(resp) => match DataStatus::from_u16(resp.status) {
                             DataStatus::Ok => {
                                 self.put_hint(key, target.node_id, resp.slot_idx);
                                 self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
@@ -1046,7 +1113,33 @@ impl DirectKvClient {
                                     ));
                                 }
                             }
-                            _ => {}
+                            DataStatus::BadRequest => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    format!(
+                                        "read-repair put to replica {} rejected as BadRequest at hlc {}",
+                                        target.node_id, best_hlc
+                                    ),
+                                ));
+                            }
+                            status => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "read-repair put to replica {} failed with status {:?} at hlc {}",
+                                        target.node_id, status, best_hlc
+                                    ),
+                                ));
+                            }
+                        },
+                        Err(e) => {
+                            return Err(io::Error::new(
+                                e.kind(),
+                                format!(
+                                    "read-repair put to replica {} failed: {e}",
+                                    target.node_id
+                                ),
+                            ));
                         }
                     }
                 }
@@ -2520,6 +2613,15 @@ mod tests {
         reply: FakeGetReply,
         ops: FakeOps,
     ) -> (NodeDescriptor, thread::JoinHandle<()>) {
+        spawn_fake_data_node_with_mutation_status(node_id, reply, None, ops)
+    }
+
+    fn spawn_fake_data_node_with_mutation_status(
+        node_id: u32,
+        reply: FakeGetReply,
+        mutation_status: Option<u16>,
+        ops: FakeOps,
+    ) -> (NodeDescriptor, thread::JoinHandle<()>) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2558,6 +2660,11 @@ mod tests {
                 }
                 let op = directkv_core::protocol::DataOp::from_u8(hdr.opcode).unwrap();
                 let (status, body, hlc, crc): (u16, Vec<u8>, u64, u32) = match (op, &reply) {
+                    (
+                        directkv_core::protocol::DataOp::Put
+                        | directkv_core::protocol::DataOp::Delete,
+                        _,
+                    ) if mutation_status.is_some() => (mutation_status.unwrap(), Vec::new(), 0, 0),
                     (directkv_core::protocol::DataOp::Get, FakeGetReply::Ok { data, hlc }) => {
                         let crc = crc32c_hw(data);
                         (DataStatus::Ok as u16, data.clone(), *hlc, crc)
@@ -2883,6 +2990,165 @@ mod tests {
             delete_repairs, 2,
             "both equal-HLC orders must delete-repair the stale value replica: {ops2:?}"
         );
+        drop(client);
+        h1.join().unwrap();
+        h2.join().unwrap();
+    }
+    struct TestClockOverride;
+
+    impl TestClockOverride {
+        fn set(ns: u64) -> Self {
+            TEST_CLOCK_NOW_NS.with(|c| c.set(Some(ns)));
+            Self
+        }
+    }
+
+    impl Drop for TestClockOverride {
+        fn drop(&mut self) {
+            TEST_CLOCK_NOW_NS.with(|c| c.set(None));
+        }
+    }
+
+    #[test]
+    fn transient_future_clock_bad_request_rolls_back_and_recovers() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        const FUTURE_SKEW_NS: u64 = 300 * 1_000_000_000;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let desc = NodeDescriptor {
+            node_id: 1,
+            arena_id: 1,
+            incarnation: 1,
+            status: NodeStatus::Alive,
+            control_addr: "127.0.0.1:1".parse().unwrap(),
+            data_addr: addr,
+            numa_node: -1,
+            rkey: 0,
+            arena_len: 0,
+            num_slots: 0,
+            slot_stride: 0,
+            shm_name: String::new(),
+        };
+        let handle = thread::spawn(move || {
+            // Two client puts: the future-HLC attempt (rejected, stream
+            // dropped) and the corrected-clock retry on a fresh connection.
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                loop {
+                    let mut req = [0u8; directkv_core::protocol::DATA_HEADER_LEN];
+                    if stream.read_exact(&mut req).is_err() {
+                        break;
+                    }
+                    let hdr = directkv_core::protocol::DataFrameHeader::from_bytes(&req).unwrap();
+                    if hdr.payload_len > 0 {
+                        let mut discard = vec![0u8; hdr.payload_len as usize];
+                        if stream.read_exact(&mut discard).is_err() {
+                            break;
+                        }
+                    }
+                    let op = directkv_core::protocol::DataOp::from_u8(hdr.opcode).unwrap();
+                    let mut resp = directkv_core::protocol::DataFrameHeader::new(
+                        op,
+                        hdr.req_id,
+                        hdr.key(),
+                        0,
+                        0,
+                        hdr.hlc_ts,
+                    );
+                    if hdr.hlc_ts <= current_time_ns().saturating_add(FUTURE_SKEW_NS) {
+                        resp.status = DataStatus::Ok as u16;
+                        resp.payload_crc32c = hdr.payload_crc32c;
+                    } else {
+                        resp.status = DataStatus::BadRequest as u16;
+                    }
+                    if stream.write_all(&resp.to_bytes()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let client = fake_quorum_client(vec![desc]);
+        let key = BlockKey::from_bytes(970, b"future-clock-rollback");
+        let payload = vec![0x5Au8; 64];
+        let real_now = current_time_ns();
+        {
+            let _clock = TestClockOverride::set(real_now + 600 * 1_000_000_000);
+            let err = client
+                .put(key, &payload)
+                .expect_err("future HLC beyond skew window must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(
+            client.last_hlc_ts.load(Ordering::Relaxed),
+            0,
+            "BadRequest from all replicas must roll back the unaccepted future HLC"
+        );
+        let crc = client
+            .put(key, &payload)
+            .expect("corrected clock must recover after rollback");
+        assert_eq!(crc, crc32c_hw(&payload));
+        drop(client);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn read_repair_value_bad_request_fails_closed() {
+        let payload = vec![0x33u8; 48];
+        let ops1: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ops2: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (n1, h1) = spawn_fake_data_node(
+            1,
+            FakeGetReply::Ok {
+                data: payload.clone(),
+                hlc: 10,
+            },
+            ops1,
+        );
+        let (n2, h2) = spawn_fake_data_node_with_mutation_status(
+            2,
+            FakeGetReply::NotFound { hlc: 0 },
+            Some(DataStatus::BadRequest as u16),
+            ops2,
+        );
+        let client = fake_quorum_client(vec![n1, n2]);
+        let key = BlockKey::from_bytes(971, b"repair-put-badrequest");
+        let mut out = Vec::new();
+        let err = client
+            .get_quorum_with_repair(key, &mut out)
+            .expect_err("BadRequest during value read-repair must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        drop(client);
+        h1.join().unwrap();
+        h2.join().unwrap();
+    }
+
+    #[test]
+    fn read_repair_tombstone_bad_request_fails_closed() {
+        let payload = vec![0x44u8; 48];
+        let ops1: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ops2: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (n1, h1) = spawn_fake_data_node(1, FakeGetReply::NotFound { hlc: 100 }, ops1);
+        let (n2, h2) = spawn_fake_data_node_with_mutation_status(
+            2,
+            FakeGetReply::Ok {
+                data: payload,
+                hlc: 50,
+            },
+            Some(DataStatus::BadRequest as u16),
+            ops2,
+        );
+        let client = fake_quorum_client(vec![n1, n2]);
+        let key = BlockKey::from_bytes(972, b"repair-delete-badrequest");
+        let mut out = Vec::new();
+        let err = client
+            .get_quorum_with_repair(key, &mut out)
+            .expect_err("BadRequest during tombstone read-repair must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         drop(client);
         h1.join().unwrap();
         h2.join().unwrap();

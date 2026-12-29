@@ -141,16 +141,36 @@ impl L0ClientCache {
                 return None;
             }
         }
-        // Expired entry: proactively reclaim its accounting bytes.
+        // Expired entry: re-check under the write lock. A concurrent `put`
+        // may have refreshed this entry between the read lock release and the
+        // write lock acquisition; serve that fresh entry instead of returning
+        // a spurious miss.
+        self.recheck_after_expired(idx, key, out)
+    }
+
+    /// Slow path after the read lock observed an expired (or vanished) entry:
+    /// under the shard write lock, return a concurrently refreshed fresh entry
+    /// or reclaim an expired one.
+    fn recheck_after_expired(
+        &self,
+        idx: usize,
+        key: BlockKey,
+        out: &mut Vec<u8>,
+    ) -> Option<(u32, u64)> {
         let mut g = self.shards[idx].write();
-        let expired = g
-            .map
-            .get(&key)
-            .is_some_and(|e| g.is_expired(e, Instant::now()));
-        if expired {
-            g.remove(key);
+        let now = Instant::now();
+        match g.map.get(&key) {
+            Some(entry) if !g.is_expired(entry, now) => {
+                out.clear();
+                out.extend_from_slice(&entry.data);
+                Some((entry.crc, entry.hlc_ts))
+            }
+            Some(_) => {
+                g.remove(key);
+                None
+            }
+            None => None,
         }
-        None
     }
 
     pub fn put(&self, key: BlockKey, data: Vec<u8>, crc: u32, hlc_ts: u64) {
@@ -275,6 +295,33 @@ mod tests {
         assert!(shard.map.is_empty());
         assert_eq!(shard.bytes, 0);
         assert!(shard.order.is_empty());
+    }
+
+    #[test]
+    fn write_lock_recheck_returns_concurrently_refreshed_entry() {
+        let cache = L0ClientCache::with_ttl(64 * 1024, Duration::from_secs(30));
+        let key = BlockKey { lo: 9, hi: 9 };
+        let idx = L0ClientCache::shard_idx(key);
+        // Simulate `get` having observed an expired entry, then a concurrent
+        // `put` refreshing the key before the write-lock re-check runs.
+        cache.put(key, vec![1, 2, 3], 0x11, 5);
+        let mut out = Vec::new();
+        assert_eq!(
+            cache.recheck_after_expired(idx, key, &mut out),
+            Some((0x11, 5)),
+            "fresh entry refreshed under the write lock must not be dropped as a miss"
+        );
+        assert_eq!(out, vec![1, 2, 3]);
+
+        // Genuinely expired entries are still reclaimed with a miss.
+        let short = L0ClientCache::with_ttl(64 * 1024, Duration::from_millis(20));
+        short.put(key, vec![4, 5], 0x22, 6);
+        std::thread::sleep(Duration::from_millis(40));
+        let mut out = Vec::new();
+        assert_eq!(short.recheck_after_expired(idx, key, &mut out), None);
+        let shard = short.shards[idx].read();
+        assert!(shard.map.is_empty());
+        assert_eq!(shard.bytes, 0);
     }
 
     #[test]
