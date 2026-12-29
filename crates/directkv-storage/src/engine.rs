@@ -959,6 +959,15 @@ impl StorageEngine {
             // so lock order matches GC (fence -> shard).
         }
 
+        // Fast-fail stale/floor-blocked evicting puts before applying spill
+        // backpressure so rejected mutations report Ignored, not WouldBlock.
+        {
+            let shard_lock = &self.key_states[key_shard_idx(key)];
+            let shard = shard_lock.lock();
+            if self.put_is_stale_or_floor_blocked(&shard, key, hlc_ts) {
+                return Ok(ignored_put_result());
+            }
+        }
         // Fail closed with backpressure before evicting victims into a full
         // in-flight spill buffer (e.g. slow/poisoned NVMe).
         let _spill_gate = capture.then(|| self.spill_capacity_gate.lock());
@@ -1169,13 +1178,31 @@ impl StorageEngine {
                 continue 'outer;
             }
 
-            // Fail closed before evicting victims into a full spill buffer.
+            // Serve cold/in-flight hits without promoting when the spill
+            // buffer is full: promotion would require evicting a victim into
+            // a spill we cannot capture. Verify the source is still fresh
+            // under the handoff fence + key shard, then return it intact but
+            // non-promoted instead of failing with WouldBlock.
             let _spill_gate = capture.then(|| self.spill_capacity_gate.lock());
             if capture && !self.spill_has_capacity() {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "NVMe spill buffer at capacity; applying backpressure",
-                ));
+                drop(_spill_gate);
+                let _handoff_fence = self.eviction_fence.read();
+                let shard_lock = &self.key_states[key_shard_idx(key)];
+                let shard = shard_lock.lock();
+                if Self::promotion_is_stale(&shard, key, miss_gen, hlc_ts, crc) {
+                    drop(shard);
+                    drop(_handoff_fence);
+                    thread::yield_now();
+                    continue 'outer;
+                }
+                return Ok(Some(GetResult {
+                    len: out_buf.len(),
+                    crc32c: crc,
+                    hlc_ts,
+                    slot_idx: u32::MAX,
+                    slot_gen: 0,
+                    promoted_from_nvme: false,
+                }));
             }
             // Hold the handoff read fence across slab.put + enqueue_evicted.
             let handoff_fence = self.eviction_fence.read();
@@ -3547,5 +3574,88 @@ mod tests {
         );
         drop(q);
         fake.release();
+    }
+
+    #[test]
+    fn cold_read_serves_non_promoted_when_spill_buffer_full() {
+        let fake = FakeBackend::new(false, true);
+        let engine = build_test_engine(fake.clone(), 1, 1);
+        let _release = ReleaseGuard(fake.clone());
+        let target = test_key(700);
+        let target_payload = test_payload(700, 256);
+        assert!(
+            engine
+                .put(target, &target_payload, None, 100)
+                .unwrap()
+                .applied
+        );
+        for i in 0..64usize {
+            let _ = engine.put(
+                test_key(701 + i),
+                &test_payload(701 + i, 256),
+                None,
+                200 + i as u64,
+            );
+        }
+        assert!(
+            engine.in_flight_spills.read().contains_key(&target),
+            "target must be evicted into the in-flight spill buffer"
+        );
+        assert!(!engine.spill_has_capacity(), "spill buffer must be full");
+        assert!(engine.slab.lookup_hint(target).is_none());
+
+        let mut buf = Vec::new();
+        let gr = engine
+            .get(target, &mut buf)
+            .expect("cold read under spill backpressure must not WouldBlock")
+            .expect("target still readable from in-flight spill");
+        assert_eq!(buf, target_payload);
+        assert_eq!(gr.hlc_ts, 100);
+        assert_eq!(gr.len, target_payload.len());
+        assert_eq!(gr.crc32c, crc32c_hw(&target_payload));
+        assert_eq!(gr.slot_idx, u32::MAX);
+        assert_eq!(gr.slot_gen, 0);
+        assert!(!gr.promoted_from_nvme);
+        assert!(
+            engine.slab.lookup_hint(target).is_none(),
+            "non-promoted cold read must not evict into L1"
+        );
+    }
+
+    #[test]
+    fn stale_and_floor_blocked_puts_report_ignored_when_spill_full() {
+        let fake = FakeBackend::new(false, true);
+        let engine = build_test_engine(fake.clone(), 1, 1);
+        let _release = ReleaseGuard(fake.clone());
+        for i in 0..64usize {
+            let _ = engine.put(test_key(i), &test_payload(i, 256), None, 10 + i as u64);
+        }
+        assert!(!engine.spill_has_capacity(), "spill buffer must be full");
+        let absent = test_key(9999);
+        assert!(!engine.slab.can_put_without_eviction_hint(absent));
+        assert!(!engine.in_flight_spills.read().contains_key(&absent));
+
+        // Floor-blocked absent key must report Ignored, not WouldBlock.
+        engine.raise_gc_floor(1000).unwrap();
+        let res = engine
+            .put(absent, &test_payload(9999, 256), None, 1000)
+            .expect("floor-blocked put must not WouldBlock");
+        assert!(!res.applied);
+        assert_eq!(res.slot_idx, u32::MAX);
+        assert!(res.evicted.is_empty());
+
+        // Stale absent key (retained higher HLC) must also report Ignored.
+        let stale_key = test_key(9998);
+        {
+            let shard_lock = &engine.key_states[key_shard_idx(stale_key)];
+            let mut shard = shard_lock.lock();
+            shard.states.entry(stale_key).or_default().last_hlc = 500;
+        }
+        let res = engine
+            .put(stale_key, &test_payload(9998, 256), None, 400)
+            .expect("stale put must not WouldBlock");
+        assert!(!res.applied);
+        assert_eq!(res.slot_idx, u32::MAX);
+        assert!(res.evicted.is_empty());
     }
 }

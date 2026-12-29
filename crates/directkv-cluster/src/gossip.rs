@@ -303,9 +303,7 @@ impl GossipState {
         let mut seen_unknown: HashSet<u32> = HashSet::new();
         let mut seen_endpoints: HashSet<SocketAddr> = HashSet::new();
         let mut new_admitted = 0usize;
-        let slot_budget = membership
-            .admission_slot_budget(false)
-            .min(MAX_NEW_MEMBERS_PER_ACK);
+        let slot_budget = membership.dead_slot_budget().min(MAX_NEW_MEMBERS_PER_ACK);
         for m in members {
             if membership.member_by_node_id(m.node_id).is_some() {
                 out.push(m);
@@ -1575,7 +1573,7 @@ mod tests {
         let mut victim = desc(2, victim_addr);
         assert!(table.merge_member(victim.clone(), false));
         victim.status = NodeStatus::Dead;
-        assert!(table.merge_member(victim.clone(), false));
+        assert!(table.merge_member(victim.clone(), true));
         let stale = Instant::now() - Duration::from_secs(30);
         table.set_last_heard(2, stale);
 
@@ -1635,6 +1633,10 @@ mod tests {
         victim_alive_attacker.data_addr = "127.0.0.1:46204".parse().unwrap();
         victim_alive_attacker.shm_name = "/hijacked".into();
         victim_alive_attacker.rkey = 0xBAD;
+        assert!(
+            table.merge_member(victim_dead.clone(), true),
+            "stage victim Dead via direct contact"
+        );
         let ack = ControlMsg::Ack {
             from_id: 3,
             seq: 5,
@@ -1876,7 +1878,7 @@ mod tests {
         // Mark member Dead, then its next Ping must clear the sticky flag.
         let mut dead = desc(2, src);
         dead.status = NodeStatus::Dead;
-        assert!(table.merge_member(dead, false));
+        assert!(table.merge_member(dead, true));
         let msg = ControlMsg::Ping {
             from_id: 2,
             seq: 1,
@@ -2311,7 +2313,7 @@ mod tests {
         assert!(table.merge_member(suspect120, false));
         let mut dead121 = desc(121, "127.0.0.1:30121".parse().unwrap());
         dead121.status = NodeStatus::Dead;
-        assert!(table.merge_member(dead121, false));
+        assert!(table.merge_member(dead121, true));
 
         let mut state = GossipState::new();
         let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
@@ -2984,7 +2986,7 @@ mod tests {
         assert!(table.merge_member(desc(3, dead_addr), false));
         let mut dead = desc(3, dead_addr);
         dead.status = NodeStatus::Dead;
-        assert!(table.merge_member(dead, false));
+        assert!(table.merge_member(dead, true));
         let mut state = GossipState::new();
         state.verified_peers.insert(alive_addr);
         state.verified_peers.insert(dead_addr);
@@ -3024,7 +3026,7 @@ mod tests {
                 if let Some(status) = status {
                     let mut staged = helper;
                     staged.status = status;
-                    assert!(table.merge_member(staged, false));
+                    assert!(table.merge_member(staged, true));
                 }
             }
             assert!(table.merge_member(desc(3, target_addr), false));
@@ -3133,9 +3135,8 @@ mod tests {
 
     #[test]
     fn ack_admission_budget_is_capped_by_reclaimable_slots() {
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let table = MembershipTable::new(
-            desc(1, sock.local_addr().unwrap()),
+            desc(1, "127.0.0.1:9999".parse().unwrap()),
             Duration::from_millis(400),
             Duration::from_millis(900),
         );
@@ -3145,7 +3146,7 @@ mod tests {
         table.merge_members(members, None);
         let mut dead = desc(2, format!("127.0.0.1:{}", 12002).parse().unwrap());
         dead.status = NodeStatus::Dead;
-        assert!(table.merge_member(dead, false));
+        assert!(table.merge_member(dead, true));
         let mut state = GossipState::new();
         let now = Instant::now();
         state.admission_rate.window_start = now;
@@ -3169,7 +3170,7 @@ mod tests {
     fn raw_ping_cannot_evict_suspect_from_full_table() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let table = MembershipTable::new(
-            desc(1, sock.local_addr().unwrap()),
+            desc(1, "127.0.0.1:9999".parse().unwrap()),
             Duration::from_millis(400),
             Duration::from_millis(900),
         );

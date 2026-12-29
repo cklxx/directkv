@@ -116,7 +116,11 @@ typedef struct DkvRdmaDeviceInfo {
 typedef struct DkvIbContext DkvIbContext;
 
 // Dynamically probe libibverbs.so.1 and enumerate hardware RDMA HCAs.
-// Returns number of HCAs found (0 if none or no /dev/infiniband), < 0 if libibverbs absent.
+// If out_devs != NULL and max_devs > 0, writes at most max_devs entries and
+// returns the number actually filled (min(found, max_devs)).
+// If max_devs <= 0, writes nothing and returns the total number found.
+// If out_devs == NULL and max_devs > 0, returns -EINVAL.
+// Also returns 0 if none or no /dev/infiniband, -ENOENT if libibverbs absent.
 int dkv_rdma_probe_devices(DkvRdmaDeviceInfo* out_devs, int max_devs);
 
 // Open first available hardware RDMA HCA + allocate PD + register memory region.
