@@ -1931,6 +1931,7 @@ fn refresh_topology_once(
             if candidate != sentinel_before
                 && table.member_by_node_id(candidate).is_none()
                 && !collected.contains_key(&candidate)
+                && !table.has_eviction_tombstone(candidate)
             {
                 break;
             }
@@ -4830,5 +4831,110 @@ mod tests {
         drop(s);
         seed_thread.join().unwrap();
         attacker_thread.join().unwrap();
+    }
+
+    #[test]
+    fn client_sentinel_rekey_skips_evicted_tombstoned_node_id() {
+        let table = MembershipTable::new_client_sentinel(
+            client_sentinel_descriptor(u32::MAX),
+            Duration::from_secs(60),
+            Duration::from_millis(200),
+        );
+        let node0 = snapshot_member(0);
+        assert!(table.merge_member(node0.clone(), true));
+        let mut suspect = node0;
+        suspect.incarnation = 2;
+        suspect.status = NodeStatus::Suspect;
+        assert!(table.merge_member(suspect, true));
+        std::thread::sleep(Duration::from_millis(220));
+        table.sweep_timeouts();
+        std::thread::sleep(Duration::from_millis(220));
+        table.sweep_timeouts();
+        assert!(table.member_by_node_id(0).is_none());
+        assert!(table.has_eviction_tombstone(0));
+        assert!(!table.rekey_self(0), "rekey must refuse tombstoned id 0");
+
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let srv_addr = server.local_addr().unwrap();
+        let mut claimant = snapshot_member(1);
+        claimant.node_id = u32::MAX;
+        claimant.control_addr = "127.0.0.1:45100".parse().unwrap();
+        claimant.data_addr = "127.0.0.1:45200".parse().unwrap();
+        let handle = spawn_one_responder(server, vec![claimant], 1);
+        let rdma = ShmRdmaFabric::new();
+        let epoch = AtomicU64::new(0);
+        let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
+            ConsistentHashRing::new(128),
+            &rdma,
+        )));
+        refresh_topology_once(
+            &[srv_addr],
+            &rdma,
+            &epoch,
+            &snap,
+            &table,
+            &AtomicUsize::new(0),
+            &Mutex::new(UntrustedAdmission::new()),
+        )
+        .expect("refresh ok");
+        assert_eq!(table.self_id(), 1, "sentinel must skip tombstoned id 0");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_put_early_bad_request_rolls_back_hlc_without_retry() {
+        let mut ncfg = directkv_node::NodeConfig::local_default(1, 8, 4096);
+        ncfg.enable_shm_rdma = false;
+        ncfg.try_mlock = false;
+        ncfg.numa_node = None;
+        ncfg.remove_nvme_on_drop = false;
+        let node = directkv_node::DirectKvNode::start(ncfg).unwrap();
+        let seed = node.control_addr();
+        let mut cfg = ClientConfig::new(vec![seed]);
+        cfg.replication_factor = 1;
+        cfg.write_quorum = 1;
+        cfg.read_quorum = 1;
+        cfg.transport_mode = TransportMode::TcpOnly;
+        cfg.topology_refresh_interval = Duration::from_millis(50);
+        let client = DirectKvClient::connect(cfg).expect("connect");
+        let key = BlockKey::from_bytes(980, b"early-reject-bad-request");
+        let small = vec![0x11u8; 128];
+        client
+            .put(key, &small)
+            .expect("small put warms pooled connection");
+        let (issued, committed) = {
+            let st = client.hlc.lock();
+            (st.issued, st.committed)
+        };
+        assert_eq!(issued, committed);
+        let oversized = vec![0x22u8; 8192];
+        let err = client
+            .put(key, &oversized)
+            .expect_err("oversized put must be rejected");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidInput,
+            "must surface BadRequest, got {err}"
+        );
+        let st = client.hlc.lock();
+        assert_eq!(
+            (st.issued, st.committed),
+            (issued, committed),
+            "BadRequest must roll back the unaccepted HLC"
+        );
+        assert!(st.pending.is_empty());
+        assert_eq!(
+            node.data_server.total_requests.load(Ordering::Relaxed),
+            1,
+            "oversized early reject must not be retried as a normal request"
+        );
+        drop(st);
+        let mut probe = Vec::new();
+        assert_eq!(
+            node.storage.get(key, &mut probe).unwrap().unwrap().len,
+            small.len()
+        );
+        assert_eq!(probe, small);
+        client.shutdown();
     }
 }

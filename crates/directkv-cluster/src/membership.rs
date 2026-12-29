@@ -145,16 +145,29 @@ impl MembershipTable {
         self.inner.read().self_id
     }
 
+    /// Whether `node_id` currently has an unexpired eviction tombstone.
+    pub fn has_eviction_tombstone(&self, node_id: u32) -> bool {
+        let g = self.inner.read();
+        g.evicted.get(&node_id).is_some_and(|(_, at)| {
+            Instant::now().saturating_duration_since(*at) <= self.dead_timeout
+        })
+    }
+
     /// Re-home the synthetic self (client sentinel) entry to a different node
     /// id while preserving all known members. Returns false if `new_id` is
-    /// already occupied by another member.
+    /// already occupied by another member or has an unexpired eviction
+    /// tombstone.
     pub fn rekey_self(&self, new_id: u32) -> bool {
         let mut g = self.inner.write();
         let old_id = g.self_id;
         if old_id == new_id {
             return true;
         }
-        if g.ring.nodes.contains_key(&new_id) {
+        if g.ring.nodes.contains_key(&new_id)
+            || g.evicted.get(&new_id).is_some_and(|(_, at)| {
+                Instant::now().saturating_duration_since(*at) <= self.dead_timeout
+            })
+        {
             return false;
         }
         let Some(mut me) = g.ring.nodes.remove(&old_id) else {
