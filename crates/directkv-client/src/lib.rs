@@ -401,9 +401,13 @@ impl HlcState {
     /// watermark.
     fn rollback(&mut self, issued: u64) {
         self.pending.remove(&issued);
+        // A concurrent observe that advanced `issued` past the rolled-back
+        // timestamp must be preserved so the clock never regresses below it.
+        let observed_after_issue = if self.issued > issued { self.issued } else { 0 };
         let floor = self
             .committed
-            .max(self.pending.iter().next_back().copied().unwrap_or(0));
+            .max(self.pending.iter().next_back().copied().unwrap_or(0))
+            .max(observed_after_issue);
         if self.issued > floor {
             self.issued = floor;
         }
@@ -1282,6 +1286,10 @@ impl DirectKvClient {
                                 // Delete is idempotent: NotFound carrying a
                                 // matching or newer exact tombstone means the
                                 // target already has the winning tombstone.
+                                self.observe_hlc_ts(resp.hlc_ts);
+                                if let Some(l0) = &self.l0 {
+                                    l0.remove_at(key, resp.hlc_ts.max(best_hlc));
+                                }
                                 self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
                             } else {
                                 // Absent replica rejected the delete because of
@@ -1342,6 +1350,18 @@ impl DirectKvClient {
                     {
                         Ok(resp) => match DataStatus::from_u16(resp.status) {
                             DataStatus::Ok => {
+                                if resp.payload_crc32c != best_crc {
+                                    if let Some(l0) = &self.l0 {
+                                        l0.remove_at(key, best_hlc);
+                                    }
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!(
+                                            "read-repair put to replica {} echoed payload_crc32c {:#x} != expected {:#x}",
+                                            target.node_id, resp.payload_crc32c, best_crc
+                                        ),
+                                    ));
+                                }
                                 self.put_hint(key, target.node_id, resp.slot_idx, target.num_slots);
                                 self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
                             }
@@ -1671,6 +1691,44 @@ fn select_refresh_targets(
     targets
 }
 
+/// Publish the swept membership table into the routing snapshot: drop the
+/// synthetic sentinel, rebuild vnodes, attach Alive RDMA mappings, detach
+/// non-Alive/absent ones, swap the snapshot, and bump `topo_epoch`.
+fn publish_routing_snapshot(
+    table: &MembershipTable,
+    sentinel_id: u32,
+    epoch: u64,
+    rdma: &ShmRdmaFabric,
+    snapshot_lock: &RwLock<Arc<RoutingSnapshot>>,
+    topo_epoch: &AtomicU64,
+) -> usize {
+    let mut new_ring = table.ring_snapshot();
+    new_ring.nodes.remove(&sentinel_id);
+    new_ring.rebuild_vnodes();
+    new_ring.epoch = epoch;
+    let alive = new_ring.alive_count();
+
+    // Attach alive RDMA mappings and detach dead/absent nodes.
+    let mut alive_ids: HashSet<u32> = HashSet::new();
+    for m in new_ring.nodes.values() {
+        if m.status == NodeStatus::Alive {
+            alive_ids.insert(m.node_id);
+            let _ = rdma.ensure_attached(m);
+        }
+    }
+    for id in rdma.attached_node_ids() {
+        if !alive_ids.contains(&id) {
+            rdma.detach(id);
+        }
+    }
+
+    let next_ep = topo_epoch.load(Ordering::Relaxed).wrapping_add(1).max(1);
+    let new_snap = Arc::new(RoutingSnapshot::from_ring(new_ring, rdma));
+    *snapshot_lock.write() = new_snap;
+    topo_epoch.store(next_ep, Ordering::Release);
+    alive
+}
+
 fn refresh_topology_once(
     seeds: &[SocketAddr],
     rdma: &ShmRdmaFabric,
@@ -1843,8 +1901,20 @@ fn refresh_topology_once(
 
     if responses == 0 {
         // Still run expiry so stale ghosts do not accumulate while the
-        // control plane is unreachable.
+        // control plane is unreachable, and publish the swept membership so
+        // dead/expired nodes disappear from the routing snapshot (and RDMA
+        // mappings are detached) even when no responder answers.
         let _ = table.sweep_timeouts();
+        let sentinel_id = table.self_id();
+        let prev_epoch = snapshot_lock.read().ring.epoch;
+        publish_routing_snapshot(
+            table,
+            sentinel_id,
+            prev_epoch,
+            rdma,
+            snapshot_lock,
+            topo_epoch,
+        );
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "failed to query topology snapshot from any node",
@@ -1898,31 +1968,14 @@ fn refresh_topology_once(
         }
     }
     let _ = table.sweep_timeouts();
-    let mut new_ring = table.ring_snapshot();
-    new_ring.nodes.remove(&sentinel_id);
-    new_ring.rebuild_vnodes();
-    new_ring.epoch = max_epoch;
-    let alive = new_ring.alive_count();
-
-    // Attach alive RDMA mappings and detach dead/absent nodes.
-    let mut alive_ids: HashSet<u32> = HashSet::new();
-    for m in new_ring.nodes.values() {
-        if m.status == NodeStatus::Alive {
-            alive_ids.insert(m.node_id);
-            let _ = rdma.ensure_attached(m);
-        }
-    }
-    for id in rdma.attached_node_ids() {
-        if !alive_ids.contains(&id) {
-            rdma.detach(id);
-        }
-    }
-
-    let next_ep = topo_epoch.load(Ordering::Relaxed).wrapping_add(1).max(1);
-    let new_snap = Arc::new(RoutingSnapshot::from_ring(new_ring, rdma));
-    *snapshot_lock.write() = new_snap;
-    topo_epoch.store(next_ep, Ordering::Release);
-    Ok(alive)
+    Ok(publish_routing_snapshot(
+        table,
+        sentinel_id,
+        max_epoch,
+        rdma,
+        snapshot_lock,
+        topo_epoch,
+    ))
 }
 
 #[cfg(test)]
@@ -2301,6 +2354,93 @@ mod tests {
         // recover to committed instead of staying pinned at `observed`.
         state.rollback(issued);
         assert_eq!((state.issued, state.committed), (0, 0));
+    }
+
+    #[test]
+    fn hlc_rollback_preserves_concurrent_observe() {
+        let mut state = HlcState::default();
+        let now = 1_000u64;
+        state.observe(5_000, now, MAX_HLC_OBSERVE_SKEW_NS);
+        let issued = state.issue(now).unwrap();
+        assert_eq!(issued, 5_001);
+        // A concurrent response observes a newer HLC after `issued` was
+        // handed out but before it is rolled back.
+        state.observe(9_000, now, MAX_HLC_OBSERVE_SKEW_NS);
+        assert_eq!(state.issued, 9_000);
+        state.rollback(issued);
+        assert_eq!((state.issued, state.committed), (9_000, 0));
+        assert_eq!(state.issue(now).unwrap(), 9_001);
+    }
+
+    #[test]
+    fn zero_responder_refresh_evicts_dead_member_and_detaches_rdma() {
+        let dead_seed = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let seed_addr = dead_seed.local_addr().unwrap();
+        let table = MembershipTable::new_client_sentinel(
+            client_sentinel_descriptor(u32::MAX),
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        );
+        let cfg = SlabConfig {
+            node_id: 1,
+            num_slots: 8,
+            max_payload_len: 4096,
+            subchunk_size: 65_536,
+            numa_node: None,
+            try_mlock: false,
+            shm_name: Some(format!("/dkv_zero_resp_{}", std::process::id())),
+        };
+        let shm_name = cfg.shm_name.clone().unwrap();
+        let arena = SlabArena::create(cfg).expect("create shm arena");
+        let desc = NodeDescriptor {
+            node_id: 1,
+            arena_id: arena.arena_id(),
+            incarnation: 1,
+            status: NodeStatus::Alive,
+            control_addr: seed_addr,
+            data_addr: "127.0.0.1:2".parse().unwrap(),
+            numa_node: -1,
+            rkey: 0,
+            arena_len: arena.total_len() as u64,
+            num_slots: arena.num_slots() as u32,
+            slot_stride: arena.slot_stride() as u32,
+            shm_name,
+        };
+        assert!(table.merge_member(desc.clone(), true));
+        let rdma = ShmRdmaFabric::new();
+        assert!(rdma.ensure_attached(&desc).is_some());
+        let mut init_ring = ConsistentHashRing::new(128);
+        init_ring.upsert_member(desc.clone());
+        let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(init_ring, &rdma)));
+        let epoch = AtomicU64::new(4);
+        // Drive Alive -> Suspect -> Dead, then wait past dead retention so the
+        // refresh's sweep evicts the member.
+        thread::sleep(Duration::from_millis(30));
+        let _ = table.sweep_timeouts();
+        thread::sleep(Duration::from_millis(30));
+        let _ = table.sweep_timeouts();
+        assert_eq!(table.member_by_node_id(1).unwrap().status, NodeStatus::Dead);
+        thread::sleep(Duration::from_millis(30));
+        let err = refresh_topology_once(
+            &[seed_addr],
+            &rdma,
+            &epoch,
+            &snap,
+            &table,
+            &AtomicUsize::new(0),
+            &Mutex::new(UntrustedAdmission::new()),
+        )
+        .expect_err("no responder must still report TimedOut");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            snap.read().ring.get_node(1).is_none(),
+            "dead node must be evicted from routing snapshot on zero responders"
+        );
+        assert!(
+            rdma.attached_node_ids().is_empty(),
+            "dead node RDMA mapping must be detached on zero responders"
+        );
+        assert_eq!(epoch.load(Ordering::Acquire), 5, "topo_epoch must bump");
     }
 
     fn snapshot_member(node_id: u32) -> NodeDescriptor {
@@ -3140,7 +3280,16 @@ mod tests {
                     (directkv_core::protocol::DataOp::Get, FakeGetReply::NotFound { hlc }) => {
                         (DataStatus::NotFound as u16, Vec::new(), *hlc, 0)
                     }
-                    _ => (DataStatus::Ok as u16, Vec::new(), 0, 0),
+                    _ => (
+                        DataStatus::Ok as u16,
+                        Vec::new(),
+                        0,
+                        if op == directkv_core::protocol::DataOp::Put {
+                            hdr.payload_crc32c
+                        } else {
+                            0
+                        },
+                    ),
                 };
                 let mut resp = directkv_core::protocol::DataFrameHeader::new(
                     op,
@@ -3451,7 +3600,12 @@ mod tests {
     fn put_rejects_ok_response_with_mismatched_payload_crc() {
         let ops: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
         // Fake node replies DataStatus::Ok with payload_crc32c = 0 for Put.
-        let (n1, h1) = spawn_fake_data_node(1, FakeGetReply::NotFound { hlc: 0 }, ops);
+        let (n1, h1) = spawn_fake_data_node_with_mutation_reply(
+            1,
+            FakeGetReply::NotFound { hlc: 0 },
+            Some((DataStatus::Ok as u16, 0)),
+            ops,
+        );
         let client = fake_quorum_client(vec![n1]);
         let key = BlockKey::from_bytes(955, b"put-crc-mismatch");
         let payload = vec![0xABu8; 32];
@@ -4385,6 +4539,91 @@ mod tests {
         drop(s);
         seed_thread.join().unwrap();
         attacker_thread.join().unwrap();
+    }
+
+    #[test]
+    fn tombstone_repair_not_found_observes_newer_hlc_and_invalidates_l0() {
+        let payload = vec![0x46u8; 48];
+        let ops1: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ops2: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (n1, h1) = spawn_fake_data_node(1, FakeGetReply::NotFound { hlc: 100 }, ops1);
+        let (n2, h2) = spawn_fake_data_node_with_mutation_reply(
+            2,
+            FakeGetReply::Ok {
+                data: payload,
+                hlc: 50,
+            },
+            Some((DataStatus::NotFound as u16, 250)),
+            ops2,
+        );
+        let mut client = fake_quorum_client(vec![n1, n2]);
+        client.l0 = Some(L0ClientCache::new(64 * 1024));
+        let key = BlockKey::from_bytes(985, b"tombstone-repair-newer-hlc");
+        client
+            .l0
+            .as_ref()
+            .unwrap()
+            .put(key, vec![1u8; 16], 1, 200);
+        let mut out = Vec::new();
+        let res = client
+            .get_quorum_with_repair(key, &mut out)
+            .expect("tombstone wins over stale value");
+        assert!(res.is_none());
+        assert!(
+            client.hlc.lock().issued >= 250,
+            "newer Not-found tombstone HLC must advance client HLC"
+        );
+        let mut cached = Vec::new();
+        assert!(
+            client.l0.as_ref().unwrap().get(key, &mut cached).is_none(),
+            "newer tombstone watermark must evict cached value at HLC 200"
+        );
+        drop(client);
+        h1.join().unwrap();
+        h2.join().unwrap();
+    }
+
+    #[test]
+    fn read_repair_ok_with_mismatched_payload_crc_fails_closed() {
+        let payload = vec![0x47u8; 48];
+        let ops1: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ops2: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (n1, h1) = spawn_fake_data_node(
+            1,
+            FakeGetReply::Ok {
+                data: payload,
+                hlc: 100,
+            },
+            ops1,
+        );
+        // Mutation Ok echoes payload_crc32c = 0, mismatching the real CRC.
+        let (n2, h2) = spawn_fake_data_node_with_mutation_reply(
+            2,
+            FakeGetReply::NotFound { hlc: 0 },
+            Some((DataStatus::Ok as u16, 0)),
+            ops2,
+        );
+        let mut client = fake_quorum_client(vec![n1, n2]);
+        client.l0 = Some(L0ClientCache::new(64 * 1024));
+        let key = BlockKey::from_bytes(986, b"repair-crc-mismatch");
+        client
+            .l0
+            .as_ref()
+            .unwrap()
+            .put(key, vec![0u8; 8], 1, 50);
+        let mut out = Vec::new();
+        let err = client
+            .get_quorum_with_repair(key, &mut out)
+            .expect_err("read-repair Ok with mismatched CRC must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let mut cached = Vec::new();
+        assert!(
+            client.l0.as_ref().unwrap().get(key, &mut cached).is_none(),
+            "failed read-repair must not leave unconfirmed L0 data"
+        );
+        drop(client);
+        h1.join().unwrap();
+        h2.join().unwrap();
     }
 
     #[test]
