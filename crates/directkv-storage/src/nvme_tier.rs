@@ -26,6 +26,9 @@ const NVME_SLOT_MAGIC: u32 = 0x4E56_4D45; // "NVME"
 /// Generous bound on retained LWW watermarks/tombstones before pruning
 /// entries that no longer back a live NVMe index slot.
 const MAX_LWW_STATES: usize = 1 << 20;
+/// Hard cap on the batch DMA pool so a large payload geometry cannot allocate
+/// a multi-GiB pool; `batch_cap` is reduced to fit within this budget.
+const MAX_DMA_POOL_BYTES: usize = 256 * 1024 * 1024;
 
 /// Payload offset inside each page-aligned slot (header occupies the first 4 KiB).
 pub const PAYLOAD_OFFSET: usize = DISK_HEADER_OFFSET;
@@ -518,7 +521,6 @@ fn compute_geometry(config: &NvmeConfig) -> io::Result<NvmeGeometry> {
     let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg.to_string());
     if config.max_payload_len == 0
         || config.max_payload_len > directkv_core::protocol::MAX_DP_PAYLOAD
-        || config.max_payload_len > (u32::MAX as usize) - DISK_HEADER_OFFSET
     {
         return Err(invalid("nvme max_payload_len out of range"));
     }
@@ -530,9 +532,6 @@ fn compute_geometry(config: &NvmeConfig) -> io::Result<NvmeGeometry> {
         .ok_or_else(|| invalid("nvme slot size overflow"))?;
     let slot_bytes =
         checked_align_up(raw_slot, 4096).ok_or_else(|| invalid("nvme slot alignment overflow"))?;
-    if slot_bytes == 0 || slot_bytes > u32::MAX as usize {
-        return Err(invalid("nvme slot_bytes out of range"));
-    }
     let prealloc_bytes = (slot_bytes as u64)
         .checked_mul(config.num_slots as u64)
         .ok_or_else(|| invalid("nvme slab prealloc overflow"))?;
@@ -540,7 +539,9 @@ fn compute_geometry(config: &NvmeConfig) -> io::Result<NvmeGeometry> {
         return Err(invalid("nvme slab prealloc exceeds off_t"));
     }
     let qd = config.queue_depth.clamp(8, 256);
-    let batch_cap = (qd as usize).min(64);
+    let batch_cap = ((qd as usize).min(64))
+        .min((MAX_DMA_POOL_BYTES / slot_bytes).max(1))
+        .max(1);
     let dma_bytes = slot_bytes
         .checked_mul(batch_cap)
         .ok_or_else(|| invalid("nvme dma pool size overflow"))?;
@@ -896,12 +897,19 @@ impl NvmeTier {
                         key,
                         config.max_payload_len,
                         scratch,
-                    )
-                    .unwrap_or(0);
-                    validate_hlc(disk_hlc)?;
-                    Ok(disk_hlc)
+                    );
+                    match disk_hlc {
+                        Some(hlc) if crate::valid_mutation_hlc(hlc) => Ok(hlc),
+                        _ => Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "legacy record disk header unreadable or has invalid hlc_ts",
+                        )),
+                    }
                 }
-                None => Ok(0),
+                None => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "legacy record requires disk header read",
+                )),
             }
         };
         for e in &replayed.snapshot {
@@ -2475,7 +2483,65 @@ mod tests {
             Some(io::ErrorKind::InvalidInput)
         );
         cfg.max_payload_len = directkv_core::protocol::MAX_DP_PAYLOAD;
-        assert!(compute_geometry(&cfg).is_ok());
+        let geom = compute_geometry(&cfg).expect("max payload geometry");
+        assert!(geom.batch_cap >= 1);
+        assert!(
+            geom.dma_bytes <= MAX_DMA_POOL_BYTES,
+            "DMA pool must stay capped: {} > {}",
+            geom.dma_bytes,
+            MAX_DMA_POOL_BYTES
+        );
+    }
+
+    #[test]
+    fn p2_5_v1_snapshot_rejects_zeroed_or_unreadable_disk_header() {
+        for zero_hlc in [false, true] {
+            let (dir, _guard) = unique_dir("v1-hlc-zero");
+            let path = dir.join("node.slab");
+            let cfg = small_cfg(path.clone(), 4, 0);
+            let key = BlockKey::new(0x77, 0x88);
+            let payload = sample_payload(5);
+            {
+                let tier = NvmeTier::open(cfg.clone()).unwrap();
+                tier.write_batch(&[NvmeBatchItem {
+                    key,
+                    payload: &payload,
+                    payload_crc32c: directkv_sys::crc32c_hw(&payload),
+                    hlc_ts: 777,
+                }])
+                .unwrap();
+            }
+            {
+                use std::io::{Seek, SeekFrom, Write};
+                let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                if zero_hlc {
+                    f.seek(SeekFrom::Start(32)).unwrap();
+                    f.write_all(&0u64.to_le_bytes()).unwrap();
+                } else {
+                    f.seek(SeekFrom::Start(0)).unwrap();
+                    f.write_all(&[0u8; 64]).unwrap();
+                }
+                f.sync_all().unwrap();
+            }
+            let mut snap = Vec::new();
+            snap.extend_from_slice(&0x444B_5653u32.to_le_bytes());
+            snap.extend_from_slice(&1u32.to_le_bytes());
+            snap.extend_from_slice(&1u64.to_le_bytes());
+            snap.extend_from_slice(&1u32.to_le_bytes());
+            snap.extend_from_slice(&key.lo.to_le_bytes());
+            snap.extend_from_slice(&key.hi.to_le_bytes());
+            snap.extend_from_slice(&0u32.to_le_bytes());
+            snap.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            let crc = directkv_sys::crc32c_hw(&snap);
+            snap.extend_from_slice(&crc.to_le_bytes());
+            std::fs::write(crate::index_log::snapshot_path_for(&cfg.path), &snap).unwrap();
+            std::fs::write(crate::index_log::log_path_for(&cfg.path), b"").unwrap();
+
+            let err = NvmeTier::open(cfg)
+                .err()
+                .expect("unreadable/invalid legacy disk header must fail closed");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]

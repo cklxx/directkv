@@ -21,9 +21,11 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use directkv_cluster::membership::normalize_addr;
+use directkv_cluster::membership::{
+    normalize_addr, MAX_INITIAL_INDIRECT_INCARNATION, MAX_VALID_INCARNATION,
+};
 use directkv_cluster::MembershipTable;
-use directkv_core::protocol::{MAX_DP_PAYLOAD, MAX_SHM_NAME_LEN};
+use directkv_core::protocol::{MAX_DP_PAYLOAD, MAX_HLC_OBSERVE_SKEW_NS, MAX_SHM_NAME_LEN};
 use directkv_core::{
     BlockKey, ConsistentHashRing, ControlMsg, CrcBridgeManifest, DataStatus, NodeDescriptor,
     NodeStatus, PrefixHasher, SlabReadOutcome,
@@ -110,8 +112,6 @@ const MAX_UNTRUSTED_NEW_NODES_PER_REFRESH: usize = 8;
 const MAX_UNTRUSTED_TOTAL_ADMISSIONS: usize = 64;
 /// Monotonic sliding admission window for untrusted new node IDs.
 const UNTRUSTED_ADMISSION_WINDOW: Duration = Duration::from_secs(10);
-/// Maximum remote HLC skew accepted when observing GET/PUT responses.
-const MAX_HLC_OBSERVE_SKEW_NS: u64 = 300 * 1_000_000_000;
 /// Hard cap on control endpoints probed per topology refresh so a large or
 /// ghost-filled membership cannot serialize 150ms timeouts across every node.
 const MAX_REFRESH_TARGETS: usize = 16;
@@ -137,14 +137,20 @@ fn rdma_read_with_retry(
     outcome
 }
 
-/// Whether a peer-supplied `NotFound` HLC is structurally valid: either `0`
-/// (no exact per-key tombstone retained) or a real mutation HLC strictly
-/// below the reserved `u64::MAX - 1` / `u64::MAX` sentinel range. `Ok` /
-/// RDMA-hit values must use `directkv_storage::valid_mutation_hlc` instead,
-/// since a live value may never carry HLC 0.
+/// Whether a peer-supplied mutation HLC is structurally valid AND within the
+/// client's future-skew window relative to `now_ns`. Out-of-window HLCs are
+/// treated as malformed so they cannot pin L0 floors or win quorum ranking.
 #[inline]
-fn valid_peer_hlc(hlc_ts: u64) -> bool {
-    hlc_ts == 0 || directkv_storage::valid_mutation_hlc(hlc_ts)
+fn is_acceptable_wire_hlc(hlc_ts: u64, now_ns: u64) -> bool {
+    directkv_storage::valid_mutation_hlc(hlc_ts)
+        && hlc_ts <= now_ns.saturating_add(MAX_HLC_OBSERVE_SKEW_NS)
+}
+
+/// Whether a peer-supplied `NotFound` HLC is structurally valid: either `0`
+/// (no exact per-key tombstone retained) or an acceptable mutation HLC.
+#[inline]
+fn valid_peer_hlc(hlc_ts: u64, now_ns: u64) -> bool {
+    hlc_ts == 0 || is_acceptable_wire_hlc(hlc_ts, now_ns)
 }
 
 fn rdma_outcome_hit(outcome: SlabReadOutcome, node_id: u32) -> Option<(u32, ClientReadResult)> {
@@ -171,9 +177,9 @@ fn rdma_outcome_hit(outcome: SlabReadOutcome, node_id: u32) -> Option<(u32, Clie
         } => (slot_idx, len, crc32c, hlc_ts, ReadPath::OneHopRdmaAssocDir),
         _ => return None,
     };
-    if len > MAX_DP_PAYLOAD || !directkv_storage::valid_mutation_hlc(hlc_ts) {
-        // Treat an oversized payload or zero/sentinel/invalid slab HLC as a
-        // malformed replica response and drop it instead of caching it.
+    if len > MAX_DP_PAYLOAD || !is_acceptable_wire_hlc(hlc_ts, current_time_ns()) {
+        // Treat an oversized payload or zero/sentinel/out-of-window slab HLC
+        // as a malformed replica response and drop it instead of caching it.
         return None;
     }
     Some((
@@ -403,17 +409,16 @@ impl HlcState {
         }
     }
 
-    /// Advance the clock past a valid remote HLC observed in a response,
+    /// Advance `issued` past a valid remote HLC observed in a response,
     /// ignoring invalid/sentinel values and conflicts beyond `max_skew_ns`.
+    /// `committed` is deliberately left untouched so an all-`BadRequest`
+    /// rollback can recover instead of staying pinned at an observed value.
     fn observe(&mut self, hlc: u64, now_ns: u64, max_skew_ns: u64) {
         if !directkv_storage::valid_mutation_hlc(hlc) || hlc > now_ns.saturating_add(max_skew_ns) {
             return;
         }
         if hlc > self.issued {
             self.issued = hlc;
-        }
-        if hlc > self.committed {
-            self.committed = hlc;
         }
     }
 }
@@ -732,12 +737,13 @@ impl DirectKvClient {
                     DataStatus::Stale => {
                         all_bad_request = false;
                         saw_stale = true;
-                        let conflict_hlc = if directkv_storage::valid_mutation_hlc(resp.hlc_ts) {
+                        let now = current_time_ns();
+                        let conflict_hlc = if is_acceptable_wire_hlc(resp.hlc_ts, now) {
+                            self.observe_hlc_ts(resp.hlc_ts);
                             resp.hlc_ts
                         } else {
                             0
                         };
-                        self.observe_hlc_ts(conflict_hlc);
                         if let Some(l0) = &self.l0 {
                             l0.remove_at(key, hlc_ts.max(conflict_hlc));
                         }
@@ -800,7 +806,9 @@ impl DirectKvClient {
             }));
         }
         if let Some(l0) = &self.l0 {
-            l0.put(key, payload.to_vec(), payload_crc, hlc_ts);
+            if is_acceptable_wire_hlc(hlc_ts, current_time_ns()) {
+                l0.put(key, payload.to_vec(), payload_crc, hlc_ts);
+            }
         }
         Ok(payload_crc)
     }
@@ -953,7 +961,7 @@ impl DirectKvClient {
             let req_id = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
             match self.tcp.rpc_get(addr, req_id, key, out_buf) {
                 Ok(resp) if DataStatus::from_u16(resp.status) == DataStatus::Ok => {
-                    if !directkv_storage::valid_mutation_hlc(resp.hlc_ts) {
+                    if !is_acceptable_wire_hlc(resp.hlc_ts, current_time_ns()) {
                         last_err = Some(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!(
@@ -996,7 +1004,7 @@ impl DirectKvClient {
                 Ok(resp) => {
                     let status = DataStatus::from_u16(resp.status);
                     if status == DataStatus::NotFound {
-                        if !valid_peer_hlc(resp.hlc_ts) {
+                        if !valid_peer_hlc(resp.hlc_ts, current_time_ns()) {
                             last_err = Some(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 format!(
@@ -1008,6 +1016,11 @@ impl DirectKvClient {
                         }
                         // Valid authoritative miss on this replica.
                         self.observe_hlc_ts(resp.hlc_ts);
+                        if let Some(l0) = &self.l0 {
+                            if resp.hlc_ts != 0 {
+                                l0.remove_at(key, resp.hlc_ts);
+                            }
+                        }
                         saw_clean_miss = true;
                     } else {
                         last_err = Some(io::Error::new(
@@ -1106,7 +1119,7 @@ impl DirectKvClient {
             let req_id = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
             if let Ok(resp) = self.tcp.rpc_get(desc.data_addr, req_id, key, &mut tmp) {
                 match DataStatus::from_u16(resp.status) {
-                    DataStatus::Ok if directkv_storage::valid_mutation_hlc(resp.hlc_ts) => {
+                    DataStatus::Ok if is_acceptable_wire_hlc(resp.hlc_ts, current_time_ns()) => {
                         let crc = crc32c_hw(&tmp);
                         // Unconditional CRC check (empty payload legitimately
                         // hashes to 0; forged 0 on non-empty data is rejected).
@@ -1132,7 +1145,7 @@ impl DirectKvClient {
                             });
                         }
                     }
-                    DataStatus::NotFound if valid_peer_hlc(resp.hlc_ts) => {
+                    DataStatus::NotFound if valid_peer_hlc(resp.hlc_ts, current_time_ns()) => {
                         // `hlc_ts != 0` carries ONLY an exact retained
                         // per-key tombstone. `0` means this replica simply
                         // has no exact tombstone for the key (never a
@@ -1300,7 +1313,28 @@ impl DirectKvClient {
                                 self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
                             }
                             DataStatus::Stale => {
-                                if resp.hlc_ts == 0 || resp.hlc_ts < best_hlc {
+                                let now = current_time_ns();
+                                let conflict_hlc = if resp.hlc_ts == 0 {
+                                    0
+                                } else if is_acceptable_wire_hlc(resp.hlc_ts, now) {
+                                    self.observe_hlc_ts(resp.hlc_ts);
+                                    resp.hlc_ts
+                                } else {
+                                    // Out-of-window wire HLC is malformed: fail
+                                    // closed without pinning L0 at an absurd
+                                    // watermark, but still drop superseded data.
+                                    if let Some(l0) = &self.l0 {
+                                        l0.remove_at(key, best_hlc);
+                                    }
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!(
+                                            "read-repair put to replica {} rejected as stale with invalid conflict hlc {}",
+                                            target.node_id, resp.hlc_ts
+                                        ),
+                                    ));
+                                };
+                                if conflict_hlc < best_hlc {
                                     // Rejected solely by the replica's global
                                     // GC floor, or its retained per-key
                                     // state/tombstone is older than the best
@@ -1311,12 +1345,16 @@ impl DirectKvClient {
                                 } else {
                                     // Exact per-key tombstone/newer version
                                     // conflict at or above the winning HLC:
-                                    // fail closed.
+                                    // invalidate the superseded L0 value before
+                                    // failing closed.
+                                    if let Some(l0) = &self.l0 {
+                                        l0.remove_at(key, best_hlc.max(conflict_hlc));
+                                    }
                                     return Err(io::Error::new(
                                         io::ErrorKind::InvalidData,
                                         format!(
                                             "read-repair put to replica {} rejected as stale (conflict hlc {}) at hlc {}",
-                                            target.node_id, resp.hlc_ts, best_hlc
+                                            target.node_id, conflict_hlc, best_hlc
                                         ),
                                     ));
                                 }
@@ -1699,6 +1737,7 @@ fn refresh_topology_once(
                         if m.control_addr.port() == 0
                             || m.data_addr.port() == 0
                             || m.shm_name.len() > MAX_SHM_NAME_LEN
+                            || m.incarnation > MAX_VALID_INCARNATION
                         {
                             continue;
                         }
@@ -1715,7 +1754,8 @@ fn refresh_topology_once(
                                 Some(cur) if cur == &m => {}
                                 Some(_) => continue,
                                 None => {
-                                    if collected.contains_key(&id)
+                                    if m.incarnation > MAX_INITIAL_INDIRECT_INCARNATION
+                                        || collected.contains_key(&id)
                                         || collected.len() >= MAX_TOPOLOGY_MEMBERS
                                         || occupied.contains(&m.control_addr)
                                         || occupied.contains(&m.data_addr)
@@ -2182,17 +2222,40 @@ mod tests {
         let mut state = HlcState::default();
         let now = 10_000u64;
         let skew = MAX_HLC_OBSERVE_SKEW_NS;
-        for bad in [0u64, directkv_storage::MAX_VALID_HLC, now + skew + 1] {
+        assert!(skew < directkv_core::protocol::MAX_HLC_FUTURE_SKEW_NS);
+        // 0, sentinel, the server's 300s future boundary, and anything beyond
+        // the client's strictly smaller observe window are rejected.
+        for bad in [
+            0u64,
+            directkv_storage::MAX_VALID_HLC,
+            now + directkv_core::protocol::MAX_HLC_FUTURE_SKEW_NS,
+            now + skew + 1,
+        ] {
             state.observe(bad, now, skew);
             assert_eq!((state.issued, state.committed), (0, 0));
         }
         state.observe(5_000, now, skew);
-        assert_eq!((state.issued, state.committed), (5_000, 5_000));
+        assert_eq!((state.issued, state.committed), (5_000, 0));
         assert_eq!(state.issue(1_000).unwrap(), 5_001);
         state.observe(4_000, now, skew);
         assert_eq!(state.issued, 5_001);
         state.observe(now + skew, now, skew);
-        assert_eq!((state.issued, state.committed), (now + skew, now + skew));
+        assert_eq!((state.issued, state.committed), (now + skew, 0));
+    }
+
+    #[test]
+    fn hlc_observe_does_not_pin_committed_across_rollback() {
+        let mut state = HlcState::default();
+        let now = 10_000u64;
+        let observed = now + MAX_HLC_OBSERVE_SKEW_NS;
+        state.observe(observed, now, MAX_HLC_OBSERVE_SKEW_NS);
+        assert_eq!((state.issued, state.committed), (observed, 0));
+        let issued = state.issue(now).unwrap();
+        assert_eq!(issued, observed + 1);
+        // Every replica rejected the issued write as BadRequest: rollback must
+        // recover to committed instead of staying pinned at `observed`.
+        state.rollback(issued);
+        assert_eq!((state.issued, state.committed), (0, 0));
     }
 
     fn snapshot_member(node_id: u32) -> NodeDescriptor {
@@ -2852,11 +2915,14 @@ mod tests {
 
     #[test]
     fn peer_hlc_and_rdma_outcome_validation_rejects_reserved_sentinels() {
-        assert!(valid_peer_hlc(0));
-        assert!(valid_peer_hlc(1));
-        assert!(valid_peer_hlc(directkv_storage::MAX_VALID_HLC));
+        let now = 10_000u64;
+        assert!(valid_peer_hlc(0, now));
+        assert!(valid_peer_hlc(1, now));
+        assert!(valid_peer_hlc(now + MAX_HLC_OBSERVE_SKEW_NS, now));
+        assert!(!valid_peer_hlc(directkv_storage::MAX_VALID_HLC, now));
+        assert!(!valid_peer_hlc(now + MAX_HLC_OBSERVE_SKEW_NS + 1, now));
         for bad in [u64::MAX - 1, u64::MAX] {
-            assert!(!valid_peer_hlc(bad), "hlc {bad} must be rejected");
+            assert!(!valid_peer_hlc(bad, now), "hlc {bad} must be rejected");
             let direct = SlabReadOutcome::HitPrimaryDirect {
                 slot_idx: 1,
                 slot_gen: 1,
@@ -4203,5 +4269,184 @@ mod tests {
         }
         assert_eq!(admitted, MAX_UNTRUSTED_TOTAL_ADMISSIONS);
         assert!(!capped.try_admit(99_999, t + w * 4));
+    }
+
+    #[test]
+    fn read_repair_stale_conflict_invalidates_l0_and_advances_hlc() {
+        let payload = vec![0x55u8; 48];
+        let ops1: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ops2: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (n1, h1) = spawn_fake_data_node(
+            1,
+            FakeGetReply::Ok {
+                data: payload.clone(),
+                hlc: 100,
+            },
+            ops1,
+        );
+        let (n2, h2) = spawn_fake_data_node_with_mutation_reply(
+            2,
+            FakeGetReply::NotFound { hlc: 0 },
+            Some((DataStatus::Stale as u16, 200)),
+            ops2,
+        );
+        let mut client = fake_quorum_client(vec![n1, n2]);
+        client.l0 = Some(L0ClientCache::new(64 * 1024));
+        let key = BlockKey::from_bytes(982, b"repair-stale-l0");
+        client.l0.as_ref().unwrap().put(key, vec![0u8; 16], 1, 50);
+        let _clock = TestClockOverride::set(100);
+        let mut out = Vec::new();
+        let err = client
+            .get_quorum_with_repair(key, &mut out)
+            .expect_err("repair Stale conflict must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let mut cached = Vec::new();
+        assert!(client.l0.as_ref().unwrap().get(key, &mut cached).is_none());
+        client
+            .l0
+            .as_ref()
+            .unwrap()
+            .put(key, payload, crc32c_hw(&[0x55u8; 48]), 100);
+        assert!(
+            client.l0.as_ref().unwrap().get(key, &mut cached).is_none(),
+            "conflict watermark @200 must reject superseded @100 value"
+        );
+        assert!(client.hlc.lock().issued >= 200);
+        drop(client);
+        h1.join().unwrap();
+        h2.join().unwrap();
+    }
+
+    #[test]
+    fn future_wire_hlc_is_treated_as_malformed_and_cannot_pin_l0() {
+        let far = current_time_ns()
+            .saturating_add(MAX_HLC_OBSERVE_SKEW_NS)
+            .saturating_add(1_000_000_000);
+        let payload = vec![0x77u8; 32];
+        let ops1: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (n1, h1) = spawn_fake_data_node(
+            1,
+            FakeGetReply::Ok {
+                data: payload.clone(),
+                hlc: far,
+            },
+            ops1,
+        );
+        let mut client = fake_quorum_client(vec![n1]);
+        client.l0 = Some(L0ClientCache::new(64 * 1024));
+        let key = BlockKey::from_bytes(983, b"future-wire-get");
+        let mut out = Vec::new();
+        let err = client
+            .get(key, &mut out)
+            .expect_err("out-of-window Get Ok HLC must be malformed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(client.l0.as_ref().unwrap().get(key, &mut out).is_none());
+        assert_eq!(client.hlc.lock().issued, 0);
+        drop(client);
+        h1.join().unwrap();
+
+        // Quorum ranking: a far-future NotFound tombstone must not outrank a
+        // valid value or pin L0.
+        let ops1: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ops2: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (n1, h1) = spawn_fake_data_node(
+            1,
+            FakeGetReply::Ok {
+                data: payload.clone(),
+                hlc: 100,
+            },
+            ops1,
+        );
+        let (n2, h2) = spawn_fake_data_node(2, FakeGetReply::NotFound { hlc: far }, ops2);
+        let mut client = fake_quorum_client(vec![n1, n2]);
+        client.l0 = Some(L0ClientCache::new(64 * 1024));
+        let res = client
+            .get_quorum_with_repair(key, &mut out)
+            .expect("valid replica must still satisfy quorum")
+            .expect("value must win over malformed future tombstone");
+        assert_eq!(res.hlc_ts, 100);
+        let mut cached = Vec::new();
+        assert_eq!(
+            client.l0.as_ref().unwrap().get(key, &mut cached),
+            Some((crc32c_hw(&payload), 100))
+        );
+        drop(client);
+        h1.join().unwrap();
+        h2.join().unwrap();
+    }
+
+    #[test]
+    fn high_incarnation_invalid_descriptors_do_not_starve_valid_admission() {
+        let (seed_sock, attacker_sock) = (
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+        );
+        let (seed_addr, attacker_addr) = (
+            seed_sock.local_addr().unwrap(),
+            attacker_sock.local_addr().unwrap(),
+        );
+        let node1 = NodeDescriptor {
+            control_addr: seed_addr,
+            ..snapshot_member(1)
+        };
+        let attacker = NodeDescriptor {
+            control_addr: attacker_addr,
+            ..snapshot_member(2)
+        };
+        let mut members = vec![attacker.clone()];
+        for j in 0..8u32 {
+            let id = 3600 + j;
+            members.push(NodeDescriptor {
+                node_id: id,
+                incarnation: if j < 4 {
+                    MAX_VALID_INCARNATION + 1
+                } else {
+                    MAX_INITIAL_INDIRECT_INCARNATION + 1
+                },
+                control_addr: format!("127.0.0.1:{}", 37000 + j).parse().unwrap(),
+                data_addr: format!("127.0.0.1:{}", 38000 + j).parse().unwrap(),
+                ..snapshot_member(id)
+            });
+        }
+        for j in 0..4u32 {
+            let id = 4000 + j;
+            members.push(NodeDescriptor {
+                node_id: id,
+                control_addr: format!("127.0.0.1:{}", 39000 + j).parse().unwrap(),
+                data_addr: format!("127.0.0.1:{}", 40000 + j).parse().unwrap(),
+                ..snapshot_member(id)
+            });
+        }
+        let seed_thread = spawn_one_responder(seed_sock, vec![node1.clone()], 1);
+        let attacker_thread = spawn_one_responder(attacker_sock, members, 2);
+        let table = new_client_membership();
+        assert!(table.merge_member(node1.clone(), false));
+        assert!(table.merge_member(attacker.clone(), false));
+        let (rdma, epoch) = (ShmRdmaFabric::new(), AtomicU64::new(0));
+        let mut init_ring = ConsistentHashRing::new(128);
+        init_ring.upsert_member(node1);
+        init_ring.upsert_member(attacker);
+        let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(init_ring, &rdma)));
+        let alive = refresh_topology_once(
+            &[seed_addr],
+            &rdma,
+            &epoch,
+            &snap,
+            &table,
+            &AtomicUsize::new(0),
+            &Mutex::new(UntrustedAdmission::new()),
+        )
+        .expect("refresh ok");
+        assert_eq!(alive, 2 + 4, "all four valid descriptors must be admitted");
+        let s = snap.read();
+        for id in 4000..4004u32 {
+            assert!(s.ring.get_node(id).is_some(), "valid node {id} admitted");
+        }
+        for id in 3600..3608u32 {
+            assert!(s.ring.get_node(id).is_none(), "invalid node {id} rejected");
+        }
+        drop(s);
+        seed_thread.join().unwrap();
+        attacker_thread.join().unwrap();
     }
 }

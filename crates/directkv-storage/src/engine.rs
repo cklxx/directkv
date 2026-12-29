@@ -548,16 +548,17 @@ impl StorageEngine {
         self.key_states.iter().map(|s| s.lock().states.len()).sum()
     }
 
+    /// Non-promoting presence check for keys resident only in the L2 NVMe
+    /// index or an in-flight spill buffer (never touches L1 slab state).
+    pub fn contains_in_l2_or_inflight(&self, key: BlockKey) -> bool {
+        self.in_flight_spills.read().contains_key(&key)
+            || self.nvme.as_ref().is_some_and(|n| n.contains(key))
+    }
+
     /// True if `key` currently has a live L1 slot, an in-flight spill, or a
     /// live L2 index entry.
     fn key_live_outside_state(&self, key: BlockKey) -> bool {
-        if self.slab.lookup_hint(key).is_some() {
-            return true;
-        }
-        if self.in_flight_spills.read().contains_key(&key) {
-            return true;
-        }
-        self.nvme.as_ref().is_some_and(|n| n.contains(key))
+        self.slab.lookup_hint(key).is_some() || self.contains_in_l2_or_inflight(key)
     }
 
     #[inline]

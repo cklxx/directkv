@@ -150,32 +150,35 @@ impl Shard {
         }
         self.floor.insert(key, new_val);
         if self.floor.len() > MAX_REMOVED_HLC_PER_SHARD {
-            let victim = self
+            let rank = |v: (u64, Option<u32>)| (v.1.is_none(), v.0);
+            let key_rank = rank(new_val);
+            let weakest_other = self
                 .floor
                 .iter()
                 .filter(|(&k, _)| k != key)
-                .min_by_key(|(_, &(v, c))| (c.is_none(), v))
-                .map(|(&k, &(_, c))| (k, c));
-            match victim {
-                Some((vkey, Some(_))) => {
-                    self.floor.remove(&vkey);
-                }
-                Some((vkey, None)) => {
-                    if new_val.1.is_some() {
-                        // Never displace a tombstone for an eviction floor.
-                        match prev {
-                            Some(old) if old != new_val => {
-                                self.floor.insert(key, old);
-                            }
-                            _ => {
-                                self.floor.remove(&key);
-                            }
-                        }
-                    } else {
-                        self.floor.remove(&vkey);
+                .map(|(_, &v)| rank(v))
+                .min();
+            if weakest_other.is_none_or(|r| key_rank <= r) {
+                // The incoming record (e.g. a lower-HLC tombstone) is the
+                // weakest victim: restore/reject it without evicting stronger
+                // existing floors/tombstones.
+                match prev {
+                    Some(old) => {
+                        self.floor.insert(key, old);
+                    }
+                    None => {
+                        self.floor.remove(&key);
                     }
                 }
-                None => {}
+                return;
+            }
+            let target = MAX_REMOVED_HLC_PER_SHARD - MAX_REMOVED_HLC_PER_SHARD / 8;
+            let remove_count = self.floor.len() - target;
+            let mut victims: Vec<(BlockKey, (bool, u64))> =
+                self.floor.iter().map(|(&k, &v)| (k, rank(v))).collect();
+            victims.sort_unstable_by_key(|&(_, r)| r);
+            for (vkey, _) in victims.into_iter().take(remove_count) {
+                self.floor.remove(&vkey);
             }
         }
     }
@@ -643,9 +646,30 @@ mod tests {
         mixed.record_floor(floor_key, 500, Some(0xBB));
         let fresh = mk(MAX_REMOVED_HLC_PER_SHARD as u64 + 21);
         mixed.record_floor(fresh, 9_999, None);
-        assert_eq!(mixed.floor.len(), MAX_REMOVED_HLC_PER_SHARD);
+        assert!(mixed.floor.len() <= MAX_REMOVED_HLC_PER_SHARD);
+        assert!(mixed.floor.len() >= MAX_REMOVED_HLC_PER_SHARD / 2);
         assert!(!mixed.floor.contains_key(&floor_key));
         assert!(mixed.floor.contains_key(&fresh));
+    }
+
+    #[test]
+    fn weaker_incoming_tombstone_does_not_evict_stronger_tombstones() {
+        let mk = |hi: u64| BlockKey { lo: 0, hi };
+        let mut shard = Shard::new(4096, Duration::from_secs(30));
+        for i in 0..MAX_REMOVED_HLC_PER_SHARD as u64 {
+            shard.record_floor(mk(i + 1), 1_000 + i, None);
+        }
+        let weak = mk(MAX_REMOVED_HLC_PER_SHARD as u64 + 1);
+        shard.record_floor(weak, 1, None);
+        assert_eq!(shard.floor.len(), MAX_REMOVED_HLC_PER_SHARD);
+        assert!(!shard.floor.contains_key(&weak));
+        for i in 0..MAX_REMOVED_HLC_PER_SHARD as u64 {
+            assert_eq!(
+                shard.floor.get(&mk(i + 1)),
+                Some(&(1_000 + i, None)),
+                "existing stronger tombstone must not be evicted"
+            );
+        }
     }
 
     #[test]
