@@ -4560,11 +4560,7 @@ mod tests {
         let mut client = fake_quorum_client(vec![n1, n2]);
         client.l0 = Some(L0ClientCache::new(64 * 1024));
         let key = BlockKey::from_bytes(985, b"tombstone-repair-newer-hlc");
-        client
-            .l0
-            .as_ref()
-            .unwrap()
-            .put(key, vec![1u8; 16], 1, 200);
+        client.l0.as_ref().unwrap().put(key, vec![1u8; 16], 1, 200);
         let mut out = Vec::new();
         let res = client
             .get_quorum_with_repair(key, &mut out)
@@ -4607,11 +4603,7 @@ mod tests {
         let mut client = fake_quorum_client(vec![n1, n2]);
         client.l0 = Some(L0ClientCache::new(64 * 1024));
         let key = BlockKey::from_bytes(986, b"repair-crc-mismatch");
-        client
-            .l0
-            .as_ref()
-            .unwrap()
-            .put(key, vec![0u8; 8], 1, 50);
+        client.l0.as_ref().unwrap().put(key, vec![0u8; 8], 1, 50);
         let mut out = Vec::new();
         let err = client
             .get_quorum_with_repair(key, &mut out)

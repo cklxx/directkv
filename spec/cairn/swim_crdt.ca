@@ -1,0 +1,217 @@
+// Formally verified SWIM membership CRDT admission, incarnation jump-bounding,
+// status-precedence, and self-refutation kernel for `directkv-cluster`.
+//
+// Encoded to Rust `crates/directkv-cluster/src/swim_crdt_verified.rs` and wired
+// live into `crates/directkv-cluster/src/membership.rs`.
+//
+// Incarnation representation: production incarnations are unsigned `u64` values
+// in [0, MAX_VALID_INCARNATION] where MAX_VALID_INCARNATION = u64::MAX - 2.
+// Cairn has only `bool`/`i32`/`i64`/closed-enums (no `u64`), so every incarnation
+// argument below is an `i64` slot carrying the raw two's-complement bit pattern
+// of the `u64` (`incarnation as i64`, zero truncation across all 64 bits including
+// u64::MAX and u64::MAX - 2). All order tests are unsigned 64-bit comparisons:
+//   ULT(a,b) = ((a >= 0 && b < 0) || ((a < 0) == (b < 0) && a < b))
+//   ULE(a,b) = ((a >= 0 && b < 0) || ((a < 0) == (b < 0) && a <= b))
+//   UGT(a,b) = ((a < 0 && b >= 0) || ((a < 0) == (b < 0) && a > b))
+//   UGE(a,b) = ((a < 0 && b >= 0) || ((a < 0) == (b < 0) && a >= b))
+// A signed-negative i64 bit pattern is therefore a high unsigned u64 incarnation,
+// NOT an invalid input; only unsigned values above `max_valid_incarnation` fail.
+
+unit directkv.swim_crdt v1
+
+type MemberStatus = Alive | Suspect | Dead
+type GossipSource = Direct | Indirect
+type PeerMergeDecision = RejectInvalid | RejectIndirectDead | RejectIndirectJump | AcceptUpdate | KeepExisting
+type SelfRefuteDecision = Ignore | RefuteDirect | RefuteIndirectCapped
+
+// Admission decision for a previously unseen peer descriptor.
+// Wire `Dead` is never admitted from any source; an incarnation above
+// `max_valid_incarnation` is rejected; indirect gossip additionally rejects
+// incarnations at/above the reserved ceiling or above the initial indirect cap.
+op decide_unseen_peer(
+  source: GossipSource,
+  incoming_status: MemberStatus,
+  incoming_incarnation: i64,
+  max_valid_incarnation: i64,
+  max_initial_indirect_incarnation: i64
+) -> PeerMergeDecision
+  budget mem <= 0B, steps <= 64
+  trace  forbid io
+  rule   when incoming_status == MemberStatus.Dead
+           => out == PeerMergeDecision.RejectIndirectDead
+  rule   when incoming_status != MemberStatus.Dead
+              && ((((incoming_incarnation) < 0i64) && ((max_valid_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) > (max_valid_incarnation))))
+           => out == PeerMergeDecision.RejectInvalid
+  rule   when incoming_status != MemberStatus.Dead
+              && ((((incoming_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) <= (max_valid_incarnation))))
+              && source == GossipSource.Indirect
+              && (((((incoming_incarnation) < 0i64) && ((max_valid_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) >= (max_valid_incarnation)))) || ((((incoming_incarnation) < 0i64) && ((max_initial_indirect_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_initial_indirect_incarnation) < 0i64)) && ((incoming_incarnation) > (max_initial_indirect_incarnation)))))
+           => out == PeerMergeDecision.RejectIndirectJump
+  rule   when incoming_status != MemberStatus.Dead
+              && ((((incoming_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) <= (max_valid_incarnation))))
+              && (source == GossipSource.Direct || (((((incoming_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) < (max_valid_incarnation)))) && ((((incoming_incarnation) >= 0i64) && ((max_initial_indirect_incarnation) < 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_initial_indirect_incarnation) < 0i64)) && ((incoming_incarnation) <= (max_initial_indirect_incarnation))))))
+           => out == PeerMergeDecision.AcceptUpdate
+{
+  if incoming_status == MemberStatus.Dead { return PeerMergeDecision.RejectIndirectDead; }
+  if ((((incoming_incarnation) < 0i64) && ((max_valid_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) > (max_valid_incarnation)))) { return PeerMergeDecision.RejectInvalid; }
+  if source == GossipSource.Indirect && (((((incoming_incarnation) < 0i64) && ((max_valid_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) >= (max_valid_incarnation)))) || ((((incoming_incarnation) < 0i64) && ((max_initial_indirect_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_initial_indirect_incarnation) < 0i64)) && ((incoming_incarnation) > (max_initial_indirect_incarnation))))) {
+    return PeerMergeDecision.RejectIndirectJump;
+  }
+  return PeerMergeDecision.AcceptUpdate;
+}
+
+// Merge decision for an already-known peer descriptor.
+// Wire `Dead` is always rejected (RejectIndirectDead); incarnations above the
+// reserved ceiling are RejectInvalid; indirect gossip cannot leap more than
+// `max_indirect_jump` above the current incarnation (RejectIndirectJump).
+// Otherwise higher incarnation wins, equal incarnation follows strict
+// Dead > Suspect > Alive precedence plus direct-contact Alive rejoin of a
+// Suspect/Dead entry, and lower incarnation keeps the existing descriptor.
+op decide_known_peer(
+  source: GossipSource,
+  current_status: MemberStatus,
+  current_incarnation: i64,
+  incoming_status: MemberStatus,
+  incoming_incarnation: i64,
+  max_valid_incarnation: i64,
+  max_indirect_jump: i64
+) -> PeerMergeDecision
+  budget mem <= 0B, steps <= 64
+  trace  forbid io
+  rule   when incoming_status == MemberStatus.Dead
+           => out == PeerMergeDecision.RejectIndirectDead
+  rule   when incoming_status != MemberStatus.Dead
+              && ((((incoming_incarnation) < 0i64) && ((max_valid_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) > (max_valid_incarnation))))
+           => out == PeerMergeDecision.RejectInvalid
+  rule   when incoming_status != MemberStatus.Dead
+              && ((((incoming_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) <= (max_valid_incarnation))))
+              && source == GossipSource.Indirect && ((((incoming_incarnation) < 0i64) && ((current_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((current_incarnation) < 0i64)) && ((incoming_incarnation) > (current_incarnation)))) && (((((incoming_incarnation - current_incarnation)) < 0i64) && ((max_indirect_jump) >= 0i64)) || (((((incoming_incarnation - current_incarnation)) < 0i64) == ((max_indirect_jump) < 0i64)) && (((incoming_incarnation - current_incarnation)) > (max_indirect_jump))))
+           => out == PeerMergeDecision.RejectIndirectJump
+  rule   when incoming_status != MemberStatus.Dead
+              && ((((incoming_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) <= (max_valid_incarnation))))
+              && ((((incoming_incarnation) < 0i64) && ((current_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((current_incarnation) < 0i64)) && ((incoming_incarnation) > (current_incarnation))))
+              && !(source == GossipSource.Indirect && (((((incoming_incarnation - current_incarnation)) < 0i64) && ((max_indirect_jump) >= 0i64)) || (((((incoming_incarnation - current_incarnation)) < 0i64) == ((max_indirect_jump) < 0i64)) && (((incoming_incarnation - current_incarnation)) > (max_indirect_jump)))))
+           => out == PeerMergeDecision.AcceptUpdate
+  rule   when incoming_status != MemberStatus.Dead
+              && ((((incoming_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) <= (max_valid_incarnation))))
+              && incoming_incarnation == current_incarnation
+              && incoming_status == MemberStatus.Suspect
+              && current_status == MemberStatus.Alive
+           => out == PeerMergeDecision.AcceptUpdate
+  rule   when incoming_status != MemberStatus.Dead
+              && ((((incoming_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) <= (max_valid_incarnation))))
+              && incoming_incarnation == current_incarnation
+              && source == GossipSource.Direct
+              && incoming_status == MemberStatus.Alive
+           => out == PeerMergeDecision.AcceptUpdate
+  rule   when incoming_status != MemberStatus.Dead
+              && ((((incoming_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) <= (max_valid_incarnation))))
+              && incoming_incarnation == current_incarnation
+              && !(incoming_status == MemberStatus.Suspect && current_status == MemberStatus.Alive)
+              && !(source == GossipSource.Direct && incoming_status == MemberStatus.Alive)
+           => out == PeerMergeDecision.KeepExisting
+  rule   when incoming_status != MemberStatus.Dead
+              && ((((incoming_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) <= (max_valid_incarnation))))
+              && ((((incoming_incarnation) >= 0i64) && ((current_incarnation) < 0i64)) || ((((incoming_incarnation) < 0i64) == ((current_incarnation) < 0i64)) && ((incoming_incarnation) < (current_incarnation))))
+           => out == PeerMergeDecision.KeepExisting
+{
+  if incoming_status == MemberStatus.Dead { return PeerMergeDecision.RejectIndirectDead; }
+  if ((((incoming_incarnation) < 0i64) && ((max_valid_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) > (max_valid_incarnation)))) { return PeerMergeDecision.RejectInvalid; }
+  let higher: bool = ((((incoming_incarnation) < 0i64) && ((current_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((current_incarnation) < 0i64)) && ((incoming_incarnation) > (current_incarnation))));
+  if source == GossipSource.Indirect && higher {
+    let leap: i64 = incoming_incarnation - current_incarnation;
+    if ((((leap) < 0i64) && ((max_indirect_jump) >= 0i64)) || ((((leap) < 0i64) == ((max_indirect_jump) < 0i64)) && ((leap) > (max_indirect_jump)))) {
+      return PeerMergeDecision.RejectIndirectJump;
+    }
+  }
+  if higher { return PeerMergeDecision.AcceptUpdate; }
+  if incoming_incarnation == current_incarnation {
+    if incoming_status == MemberStatus.Suspect && current_status == MemberStatus.Alive {
+      return PeerMergeDecision.AcceptUpdate;
+    }
+    if source == GossipSource.Direct && incoming_status == MemberStatus.Alive {
+      return PeerMergeDecision.AcceptUpdate;
+    }
+    return PeerMergeDecision.KeepExisting;
+  }
+  return PeerMergeDecision.KeepExisting;
+}
+
+// Compute the next self incarnation when a peer reports a self descriptor.
+// Refute (`incoming_incarnation + 1`) whenever a non-Alive descriptor is at or
+// above our incarnation, or an Alive descriptor is strictly above our own (the
+// caller maps equal-incarnation Alive endpoint drift into the non-Alive form).
+// Already-fresh Alive descriptors below/equal our incarnation and stale
+// suspicions keep `self_incarnation`. Refutation never steps to/over
+// `max_valid_incarnation`, and indirect refutation never leaps more than
+// `max_indirect_self_jump` above `self_incarnation`.
+op compute_self_refutation_incarnation(
+  source: GossipSource,
+  self_incarnation: i64,
+  incoming_status: MemberStatus,
+  incoming_incarnation: i64,
+  max_valid_incarnation: i64,
+  max_indirect_self_jump: i64
+) -> i64
+  budget mem <= 0B, steps <= 64
+  trace  forbid io
+  rule   when ((((self_incarnation) < 0i64) && ((max_valid_incarnation) >= 0i64)) || ((((self_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((self_incarnation) > (max_valid_incarnation))))
+           => out == max_valid_incarnation
+  rule   when ((((self_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((self_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((self_incarnation) <= (max_valid_incarnation))))
+              && !(((incoming_status != MemberStatus.Alive && ((((incoming_incarnation) < 0i64) && ((self_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((self_incarnation) < 0i64)) && ((incoming_incarnation) >= (self_incarnation))))) || (incoming_status == MemberStatus.Alive && ((((incoming_incarnation) < 0i64) && ((self_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((self_incarnation) < 0i64)) && ((incoming_incarnation) > (self_incarnation)))))))
+           => out == self_incarnation && ((((out) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((out) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((out) <= (max_valid_incarnation))))
+  rule   when ((((self_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((self_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((self_incarnation) <= (max_valid_incarnation))))
+              && ((incoming_status != MemberStatus.Alive && ((((incoming_incarnation) < 0i64) && ((self_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((self_incarnation) < 0i64)) && ((incoming_incarnation) >= (self_incarnation))))) || (incoming_status == MemberStatus.Alive && ((((incoming_incarnation) < 0i64) && ((self_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((self_incarnation) < 0i64)) && ((incoming_incarnation) > (self_incarnation))))))
+              && ((((incoming_incarnation) < 0i64) && ((max_valid_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) >= (max_valid_incarnation))))
+           => out == self_incarnation && ((((out) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((out) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((out) <= (max_valid_incarnation))))
+  rule   when ((((self_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((self_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((self_incarnation) <= (max_valid_incarnation))))
+              && ((incoming_status != MemberStatus.Alive && ((((incoming_incarnation) < 0i64) && ((self_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((self_incarnation) < 0i64)) && ((incoming_incarnation) >= (self_incarnation))))) || (incoming_status == MemberStatus.Alive && ((((incoming_incarnation) < 0i64) && ((self_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((self_incarnation) < 0i64)) && ((incoming_incarnation) > (self_incarnation))))))
+              && ((((incoming_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) < (max_valid_incarnation))))
+              && source == GossipSource.Direct
+           => out == incoming_incarnation + 1i64 && ((((out) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((out) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((out) <= (max_valid_incarnation)))) && ((((out) < 0i64) && ((self_incarnation) >= 0i64)) || ((((out) < 0i64) == ((self_incarnation) < 0i64)) && ((out) > (self_incarnation))))
+  rule   when ((((self_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((self_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((self_incarnation) <= (max_valid_incarnation))))
+              && ((incoming_status != MemberStatus.Alive && ((((incoming_incarnation) < 0i64) && ((self_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((self_incarnation) < 0i64)) && ((incoming_incarnation) >= (self_incarnation))))) || (incoming_status == MemberStatus.Alive && ((((incoming_incarnation) < 0i64) && ((self_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((self_incarnation) < 0i64)) && ((incoming_incarnation) > (self_incarnation))))))
+              && ((((incoming_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) < (max_valid_incarnation))))
+              && source == GossipSource.Indirect
+              && (((((incoming_incarnation + 1i64 - self_incarnation)) >= 0i64) && ((max_indirect_self_jump) < 0i64)) || (((((incoming_incarnation + 1i64 - self_incarnation)) < 0i64) == ((max_indirect_self_jump) < 0i64)) && (((incoming_incarnation + 1i64 - self_incarnation)) <= (max_indirect_self_jump))))
+           => out == incoming_incarnation + 1i64 && ((((out) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((out) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((out) <= (max_valid_incarnation)))) && ((((out) < 0i64) && ((self_incarnation) >= 0i64)) || ((((out) < 0i64) == ((self_incarnation) < 0i64)) && ((out) > (self_incarnation)))) && (((((out - self_incarnation)) >= 0i64) && ((max_indirect_self_jump) < 0i64)) || (((((out - self_incarnation)) < 0i64) == ((max_indirect_self_jump) < 0i64)) && (((out - self_incarnation)) <= (max_indirect_self_jump))))
+  rule   when ((((self_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((self_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((self_incarnation) <= (max_valid_incarnation))))
+              && ((incoming_status != MemberStatus.Alive && ((((incoming_incarnation) < 0i64) && ((self_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((self_incarnation) < 0i64)) && ((incoming_incarnation) >= (self_incarnation))))) || (incoming_status == MemberStatus.Alive && ((((incoming_incarnation) < 0i64) && ((self_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((self_incarnation) < 0i64)) && ((incoming_incarnation) > (self_incarnation))))))
+              && ((((incoming_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) < (max_valid_incarnation))))
+              && source == GossipSource.Indirect
+              && (((((incoming_incarnation + 1i64 - self_incarnation)) < 0i64) && ((max_indirect_self_jump) >= 0i64)) || (((((incoming_incarnation + 1i64 - self_incarnation)) < 0i64) == ((max_indirect_self_jump) < 0i64)) && (((incoming_incarnation + 1i64 - self_incarnation)) > (max_indirect_self_jump))))
+           => out == self_incarnation && ((((out) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((out) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((out) <= (max_valid_incarnation)))) && (((((out - self_incarnation)) >= 0i64) && ((max_indirect_self_jump) < 0i64)) || (((((out - self_incarnation)) < 0i64) == ((max_indirect_self_jump) < 0i64)) && (((out - self_incarnation)) <= (max_indirect_self_jump))))
+  rule   when ((((self_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((self_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((self_incarnation) <= (max_valid_incarnation))))
+              && source == GossipSource.Indirect
+           => ((((out) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((out) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((out) <= (max_valid_incarnation)))) && (((((out) >= 0i64) && ((self_incarnation) < 0i64)) || ((((out) < 0i64) == ((self_incarnation) < 0i64)) && ((out) <= (self_incarnation)))) || (((((out - self_incarnation)) >= 0i64) && ((max_indirect_self_jump) < 0i64)) || (((((out - self_incarnation)) < 0i64) == ((max_indirect_self_jump) < 0i64)) && (((out - self_incarnation)) <= (max_indirect_self_jump)))))
+  rule   when ((((self_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((self_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((self_incarnation) <= (max_valid_incarnation))))
+           => ((((out) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((out) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((out) <= (max_valid_incarnation))))
+{
+  if ((((self_incarnation) < 0i64) && ((max_valid_incarnation) >= 0i64)) || ((((self_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((self_incarnation) > (max_valid_incarnation)))) {
+    return max_valid_incarnation;
+  }
+  let needs_refute: bool = false;
+  if incoming_status == MemberStatus.Alive {
+    if ((((incoming_incarnation) < 0i64) && ((self_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((self_incarnation) < 0i64)) && ((incoming_incarnation) > (self_incarnation)))) { needs_refute = true; }
+  } else {
+    if ((((incoming_incarnation) < 0i64) && ((self_incarnation) >= 0i64)) || ((((incoming_incarnation) < 0i64) == ((self_incarnation) < 0i64)) && ((incoming_incarnation) >= (self_incarnation)))) { needs_refute = true; }
+  }
+  let decision: SelfRefuteDecision = SelfRefuteDecision.Ignore;
+  if needs_refute && ((((incoming_incarnation) >= 0i64) && ((max_valid_incarnation) < 0i64)) || ((((incoming_incarnation) < 0i64) == ((max_valid_incarnation) < 0i64)) && ((incoming_incarnation) < (max_valid_incarnation)))) {
+    let new_inc: i64 = incoming_incarnation + 1i64;
+    if source == GossipSource.Direct {
+      decision = SelfRefuteDecision.RefuteDirect;
+    } else {
+      let leap: i64 = new_inc - self_incarnation;
+      if ((((leap) >= 0i64) && ((max_indirect_self_jump) < 0i64)) || ((((leap) < 0i64) == ((max_indirect_self_jump) < 0i64)) && ((leap) <= (max_indirect_self_jump)))) {
+        decision = SelfRefuteDecision.RefuteIndirectCapped;
+      }
+    }
+  }
+  match decision {
+    SelfRefuteDecision.Ignore => { return self_incarnation; }
+    SelfRefuteDecision.RefuteDirect | SelfRefuteDecision.RefuteIndirectCapped => {
+      return incoming_incarnation + 1i64;
+    }
+  }
+}
