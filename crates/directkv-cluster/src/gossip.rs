@@ -41,6 +41,10 @@ const MAX_PENDING_RELAYS: usize = 1024;
 /// Per-second cap on SnapshotResp replies (reflection/amplification guard).
 /// Applied per source bucket first; kept as a global secondary backstop.
 pub const MAX_SNAPSHOT_RESPONSES_PER_SEC: u32 = 32;
+/// Global per-second cap on `Ack` replies to inbound `Ping`s, matching the
+/// `snapshot_rate` global backstop so spoofed-source reflection amplification
+/// is bounded even when every packet comes from a distinct source address.
+pub const MAX_ACK_REPLIES_PER_SEC: u32 = 32;
 /// Per-source per-second cap on SnapshotResp replies.
 pub const MAX_SNAPSHOT_RESPONSES_PER_SOURCE_PER_SEC: u32 = 8;
 /// Per-second cap on relayed PingReq probes (amplification guard).
@@ -99,6 +103,7 @@ struct GossipState {
     /// (helper addr, seq) -> (expected target node_id, sent_at).
     pending_relays: HashMap<(SocketAddr, u64), (u32, Instant)>,
     snapshot_rate: RateWindow,
+    ack_rate: RateWindow,
     pingreq_rate: RateWindow,
     source_ping_rate: HashMap<SocketAddr, SourceRate>,
     source_snapshot_rate: HashMap<SocketAddr, SourceRate>,
@@ -115,6 +120,7 @@ impl GossipState {
             pending_outbound: HashMap::new(),
             pending_relays: HashMap::new(),
             snapshot_rate: RateWindow::new(MAX_SNAPSHOT_RESPONSES_PER_SEC),
+            ack_rate: RateWindow::new(MAX_ACK_REPLIES_PER_SEC),
             pingreq_rate: RateWindow::new(MAX_PINGREQ_PER_SEC),
             source_ping_rate: HashMap::new(),
             source_snapshot_rate: HashMap::new(),
@@ -595,6 +601,13 @@ fn handle_control_msg(
             let accepted = allow_merge && membership.merge_member(sender_desc, true);
             if accepted {
                 membership.mark_heard(from_id);
+            }
+            // Global backstop (alongside the per-source bucket above) bounds
+            // aggregate `Ack` reflection even when every Ping spoofs a distinct
+            // source address. Applied after accepting the direct Ping so
+            // liveness still advances, but before constructing/sending Ack.
+            if !state.ack_rate.allow(now) {
+                return;
             }
             // Always Ack (even when the descriptor was rejected) so a restarted
             // node can learn the cluster view and its own stale incarnation.
@@ -1549,6 +1562,53 @@ mod tests {
         };
         handle_control_msg(&sock, &table, known_addr, unknown_id, &mut state);
         assert_eq!(table.last_heard_len(), heard_before);
+    }
+
+    #[test]
+    fn ping_ack_replies_are_globally_rate_limited_across_spoofed_sources() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, server.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let mut state = GossipState::new();
+        let total = MAX_ACK_REPLIES_PER_SEC as usize + 24;
+        let mut receivers = Vec::with_capacity(total);
+        for i in 0..total {
+            let r = UdpSocket::bind("127.0.0.1:0").unwrap();
+            r.set_nonblocking(true).unwrap();
+            let src = r.local_addr().unwrap();
+            let node_id = 1000 + i as u32;
+            let msg = ControlMsg::Ping {
+                from_id: node_id,
+                seq: i as u64 + 1,
+                epoch: 0,
+                sender_desc: desc(node_id, src),
+            };
+            // Each Ping arrives from a distinct source address, so the
+            // per-source bucket alone allows every one of them.
+            handle_control_msg(&server, &table, src, msg, &mut state);
+            receivers.push(r);
+        }
+        thread::sleep(Duration::from_millis(30));
+        let mut buf = [0u8; 2048];
+        let mut replies = 0usize;
+        for r in &receivers {
+            while let Ok((n, _)) = r.recv_from(&mut buf) {
+                if matches!(
+                    ControlMsg::decode(&buf[..n]).unwrap(),
+                    ControlMsg::Ack { .. }
+                ) {
+                    replies += 1;
+                }
+            }
+        }
+        assert!(replies > 0, "first Ping must still receive an Ack");
+        assert!(
+            replies <= MAX_ACK_REPLIES_PER_SEC as usize,
+            "global Ack reflection limit exceeded: {replies} replies"
+        );
     }
 
     #[test]

@@ -520,6 +520,14 @@ impl StorageEngine {
         }
     }
 
+    /// Exact retained per-key tombstone HLC for wire `NotFound` responses, or
+    /// `0` when no per-key tombstone is retained. Never reports the global
+    /// `gc_floor_hlc`: that watermark is shared by every key and must not be
+    /// mistaken for a tombstone on an unrelated key.
+    pub fn exact_tombstone_hlc(&self, key: BlockKey) -> u64 {
+        self.tombstone_ts(key).unwrap_or(0)
+    }
+
     /// Bound retained per-key state by evicting entries absent from L1, L2,
     /// and in-flight spills once the table exceeds `cap`. Non-tombstone
     /// watermarks are pruned before tombstones; active keys are never dropped.
@@ -2498,9 +2506,13 @@ mod tests {
         let payload = test_payload(820, 256);
         assert!(engine.put(key, &payload, None, 100).unwrap().applied);
         assert!(engine.delete(key, 200).unwrap());
+        assert_eq!(engine.exact_tombstone_hlc(key), 200);
         let removed = engine.gc_key_states_with_cap(0);
         assert!(removed >= 1, "tombstone state must be pruned");
         assert_eq!(engine.tombstone_ts(key), None);
+        // The wire-facing exact tombstone is 0 once the per-key state is
+        // pruned; the global GC floor must not be conflated with it.
+        assert_eq!(engine.exact_tombstone_hlc(key), 0);
         let not_found = engine.not_found_hlc(key);
         assert!(
             not_found >= 200,

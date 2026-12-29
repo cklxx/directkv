@@ -671,14 +671,28 @@ fn merge_one_locked(
         .as_ref()
         .is_none_or(|cur| desc.incarnation > cur.incarnation);
     if desc.status == NodeStatus::Alive {
-        if direct_contact || higher_incarnation {
-            // Direct contact or a higher-incarnation Alive refutation resets
-            // the liveness timestamp. Indirect equal-incarnation revival of a
-            // Dead entry must NOT refresh last_heard, otherwise repeated
-            // member-list gossip could defeat ghost timeout sweeps forever.
+        if direct_contact {
+            // Only direct contact (or an explicit `mark_heard`/Ping/Ack from
+            // this node) may refresh liveness.
             g.last_heard.insert(desc.node_id, now);
         } else {
-            g.last_heard.entry(desc.node_id).or_insert(now);
+            match &prev {
+                // Indirect Alive may admit a brand-new member with a fresh
+                // bootstrap liveness timestamp.
+                None => {
+                    g.last_heard.insert(desc.node_id, now);
+                }
+                // A strictly higher incarnation from Suspect is a legitimate
+                // refutation that clears suspicion (and resets liveness).
+                Some(cur) if cur.status == NodeStatus::Suspect && higher_incarnation => {
+                    g.last_heard.insert(desc.node_id, now);
+                }
+                // Indirect Alive for an existing Alive/Dead entry (including
+                // Dead -> Alive revival at ANY incarnation, equal or higher)
+                // must NEVER insert or refresh last_heard, otherwise repeated
+                // +1 Alive gossip/snapshots defeat sweep_timeouts forever.
+                Some(_) => {}
+            }
         }
         g.suspect_since.remove(&desc.node_id);
         g.dead_since.remove(&desc.node_id);
@@ -1253,6 +1267,87 @@ mod tests {
             NodeStatus::Alive
         );
         assert!(t.last_heard_at(2).is_some_and(|at| at > stale));
+    }
+
+    #[test]
+    fn indirect_dead_revive_at_any_incarnation_never_refreshes_last_heard() {
+        let t = table();
+        let original = desc(2, 1, NodeStatus::Alive);
+        assert!(t.merge_member(original.clone(), true));
+        let stale = Instant::now() - Duration::from_secs(30);
+        t.set_last_heard(2, stale);
+        let mut dead = original.clone();
+        dead.status = NodeStatus::Dead;
+        assert!(t.merge_member(dead.clone(), false));
+        assert_eq!(t.last_heard_at(2), Some(stale));
+
+        // Repeated +1 indirect Alive snapshots (including higher incarnations
+        // and equal-incarnation repeats) revive the Dead entry but must never
+        // insert or refresh last_heard.
+        for inc in 2..=6u64 {
+            let mut alive = original.clone();
+            alive.incarnation = inc;
+            assert!(
+                t.merge_member_with_policy(alive, false, true),
+                "client policy indirect Alive@{inc} must revive Dead"
+            );
+            assert_eq!(
+                t.last_heard_at(2),
+                Some(stale),
+                "indirect revive at inc={inc} must not refresh last_heard"
+            );
+            // Repackage the entry as Dead again for the next round, as if the
+            // restarted node keeps gossiping +1 Alive views of a dead peer.
+            let mut dead_again = original.clone();
+            dead_again.incarnation = inc + 1;
+            dead_again.status = NodeStatus::Dead;
+            assert!(t.merge_member(dead_again, false));
+        }
+
+        // Even with no prior last_heard entry at all, indirect Dead -> Alive
+        // must not insert a fresh liveness timestamp.
+        let fresh = table();
+        let orig = desc(3, 1, NodeStatus::Alive);
+        assert!(fresh.merge_member(orig.clone(), true));
+        let mut dead3 = orig.clone();
+        dead3.status = NodeStatus::Dead;
+        assert!(fresh.merge_member(dead3, false));
+        fresh.inner.write().last_heard.remove(&3);
+        let mut alive3 = orig.clone();
+        alive3.incarnation = 2;
+        assert!(fresh.merge_member_with_policy(alive3, false, true));
+        assert!(
+            !fresh.last_heard_contains(3),
+            "indirect Dead->Alive must not insert last_heard when absent"
+        );
+        assert_eq!(
+            fresh.ring_snapshot().get_node(3).unwrap().status,
+            NodeStatus::Alive
+        );
+        // With an old last_heard, sweep_timeouts must still expire the revived
+        // entry (Alive -> Suspect) even after repeated indirect Alive gossip.
+        let t2 = MembershipTable::new(
+            desc(1, 1, NodeStatus::Alive),
+            Duration::from_millis(10),
+            Duration::from_millis(30),
+        );
+        let orig2 = desc(2, 1, NodeStatus::Alive);
+        assert!(t2.merge_member(orig2.clone(), true));
+        let mut dead2 = orig2.clone();
+        dead2.status = NodeStatus::Dead;
+        assert!(t2.merge_member(dead2, false));
+        t2.set_last_heard(2, Instant::now() - Duration::from_secs(5));
+        for inc in 2..=5u64 {
+            let mut alive = orig2.clone();
+            alive.incarnation = inc;
+            assert!(t2.merge_member_with_policy(alive, false, true));
+        }
+        t2.sweep_timeouts();
+        assert_eq!(
+            t2.ring_snapshot().get_node(2).unwrap().status,
+            NodeStatus::Suspect,
+            "repeated indirect Alive snapshots must not defeat sweep_timeouts"
+        );
     }
 
     #[test]

@@ -394,20 +394,194 @@ fn quorum_read_does_not_resurrect_deleted_key_after_tombstone_gc_pruning() {
     assert_eq!(tomb_node.storage.tombstone_ts(key), None);
     assert!(tomb_node.storage.gc_floor_hlc() >= tomb_ts);
 
-    // Quorum read must treat the floor-backed NotFound as newer than the
-    // stale replica's value, returning None and repairing the stale replica.
+    // After pruning, the replica reports no exact per-key tombstone. The
+    // global GC floor must NOT be treated as a tombstone for this key: the
+    // live value on the other replica wins, and its repair put is rejected as
+    // Stale by the pruned replica's newer floor, so the read fails closed
+    // instead of deleting/resurrecting anything destructively.
     let mut out = vec![0xAAu8; 16];
+    let res = client.get_quorum_with_repair(key, &mut out);
     assert!(
-        client
-            .get_quorum_with_repair(key, &mut out)
-            .expect("quorum read succeeds")
-            .is_none(),
-        "pruned tombstone must not resurrect deleted key"
+        res.is_err(),
+        "repair rejected at replica GC floor must fail closed, got {res:?}"
     );
-    assert!(out.is_empty());
     let mut probe = Vec::new();
-    assert!(stale_node.storage.get(key, &mut probe).unwrap().is_none());
-    assert_eq!(stale_node.storage.tombstone_ts(key), Some(tomb_ts));
+    assert!(
+        stale_node.storage.get(key, &mut probe).unwrap().is_some(),
+        "live value on healthy replica must not be deleted via synthetic floor"
+    );
+    assert_eq!(probe, old_payload);
+    assert_eq!(stale_node.storage.tombstone_ts(key), None);
+    assert_eq!(tomb_node.storage.tombstone_ts(key), None);
+    client.shutdown();
+}
+
+#[test]
+fn audit99_unrelated_gc_floor_does_not_delete_live_key_on_other_replica() {
+    let node1 = start_node(1, Vec::new());
+    let seed = node1.control_addr();
+    let node2 = start_node(2, vec![seed]);
+    let nodes = [node1, node2];
+
+    let mut cfg = ClientConfig::new(vec![seed]);
+    cfg.replication_factor = 2;
+    cfg.write_quorum = 2;
+    cfg.read_quorum = 2;
+    cfg.transport_mode = TransportMode::TcpOnly;
+    let client = DirectKvClient::connect(cfg).expect("connect");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while client.alive_nodes() < 2 && Instant::now() < deadline {
+        let _ = client.refresh_topology();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(client.alive_nodes(), 2);
+
+    let key = BlockKey::from_bytes(930, b"audit99-live-key");
+    let other = BlockKey::from_bytes(931, b"audit99-unrelated-key");
+    let payload = vec![0x5Cu8; 512];
+    let ring = client.ring_snapshot();
+    let replicas = ring.preference_list(key, 2);
+    assert_eq!(replicas.len, 2);
+    let live_node = nodes
+        .iter()
+        .find(|n| n.node_id == replicas.ids[0])
+        .expect("replica A");
+    let gc_node = nodes
+        .iter()
+        .find(|n| n.node_id == replicas.ids[1])
+        .expect("replica B");
+
+    // Replica A holds live key K@100; replica B does not have K.
+    assert!(
+        live_node
+            .storage
+            .put(key, &payload, None, 100)
+            .unwrap()
+            .applied
+    );
+    // Replica B deletes unrelated key X@200 and runs GC, advancing its global
+    // gc_floor_hlc to 200 while K is absent (no per-key tombstone for K).
+    assert!(
+        gc_node
+            .storage
+            .put(other, &vec![0x7Au8; 256], None, 150)
+            .unwrap()
+            .applied
+    );
+    assert!(gc_node.storage.delete(other, 200).unwrap());
+    assert!(gc_node.storage.gc_key_states_with_cap(0) >= 1);
+    assert_eq!(gc_node.storage.gc_floor_hlc(), 200);
+    assert_eq!(gc_node.storage.tombstone_ts(key), None);
+    assert_eq!(gc_node.storage.tombstone_ts(other), None);
+
+    let mut out = vec![0xAAu8; 16];
+    let res = client.get_quorum_with_repair(key, &mut out);
+    assert!(
+        !matches!(res, Ok(None)),
+        "unrelated replica GC floor must never turn live K into a tombstone: {res:?}"
+    );
+    assert!(
+        res.is_err(),
+        "repair put rejected as Stale by B's floor must fail closed: {res:?}"
+    );
+
+    // K must remain live on replica A, with no delete/tombstone issued.
+    let mut probe = Vec::new();
+    let got = live_node
+        .storage
+        .get(key, &mut probe)
+        .unwrap()
+        .expect("live key K must survive on replica A");
+    assert_eq!(probe, payload);
+    assert_eq!(got.hlc_ts, 100);
+    assert_eq!(live_node.storage.tombstone_ts(key), None);
+    assert_eq!(gc_node.storage.tombstone_ts(key), None);
+    client.shutdown();
+}
+
+#[test]
+fn client_rejects_sentinel_hlc_from_replica_and_never_repairs_with_it() {
+    let node1 = start_node(1, Vec::new());
+    let seed = node1.control_addr();
+    let node2 = start_node(2, vec![seed]);
+    let nodes = [node1, node2];
+
+    let mut cfg = ClientConfig::new(vec![seed]);
+    cfg.replication_factor = 2;
+    cfg.write_quorum = 1;
+    cfg.read_quorum = 1;
+    cfg.transport_mode = TransportMode::TcpOnly;
+    cfg.spread_hot_reads = false;
+    let client = DirectKvClient::connect(cfg).expect("connect");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while client.alive_nodes() < 2 && Instant::now() < deadline {
+        let _ = client.refresh_topology();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(client.alive_nodes(), 2);
+
+    let key = BlockKey::from_bytes(940, b"sentinel-hlc-replica");
+    let payload = vec![0x2Bu8; 512];
+    let ring = client.ring_snapshot();
+    let replicas = ring.preference_list(key, 2);
+    assert_eq!(replicas.len, 2);
+    let corrupt_node = nodes
+        .iter()
+        .find(|n| n.node_id == replicas.ids[0])
+        .expect("replica 0");
+    let good_node = nodes
+        .iter()
+        .find(|n| n.node_id == replicas.ids[1])
+        .expect("replica 1");
+    let pr_corrupt = corrupt_node
+        .storage
+        .put(key, &payload, None, 7)
+        .expect("put on corrupt replica");
+    assert!(pr_corrupt.applied);
+    assert!(
+        good_node
+            .storage
+            .put(key, &payload, None, 7)
+            .unwrap()
+            .applied
+    );
+    let slot_ptr = unsafe {
+        corrupt_node.storage.slab.base_mut_ptr().add(
+            corrupt_node.storage.slab.superblock().data_offset as usize
+                + pr_corrupt.slot_idx as usize * corrupt_node.storage.slab.slot_stride(),
+        ) as *const directkv_core::SlotHeader
+    };
+    let header = unsafe { &*slot_ptr };
+
+    for sentinel in [u64::MAX - 1, u64::MAX] {
+        header.hlc_ts.store(sentinel, Ordering::SeqCst);
+
+        let mut out = Vec::new();
+        let res = client
+            .get_quorum_with_repair(key, &mut out)
+            .expect("malformed replica is dropped, good replica still serves")
+            .expect("good replica has the value");
+        assert_eq!(res.hlc_ts, 7);
+        assert_eq!(out, payload);
+
+        let mut out = Vec::new();
+        let res = client
+            .get(key, &mut out)
+            .expect("get drops malformed replica and fails over")
+            .expect("good replica has the value");
+        assert_eq!(res.hlc_ts, 7);
+        assert_eq!(out, payload);
+    }
+
+    // The good replica must not have been overwritten by a sentinel repair.
+    let mut probe = Vec::new();
+    let got = good_node
+        .storage
+        .get(key, &mut probe)
+        .unwrap()
+        .expect("good replica value intact");
+    assert_eq!(got.hlc_ts, 7);
+    assert_eq!(probe, payload);
     client.shutdown();
 }
 
