@@ -162,7 +162,7 @@ int dkv_rdma_probe_devices(DkvRdmaDeviceInfo* out_devs, int max_devs) {
     }
 
     api.free_device_list(list);
-    return num;
+    return (out_devs != nullptr && max_devs > 0) ? count : num;
 }
 
 DkvIbContext* dkv_rdma_open_and_reg(int dev_index, void* addr, size_t len, uint32_t* out_lkey, uint32_t* out_rkey) {

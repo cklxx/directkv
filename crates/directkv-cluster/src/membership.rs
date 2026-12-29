@@ -244,27 +244,18 @@ impl MembershipTable {
     }
 
     /// Number of new member slots currently admissible: free capacity plus
-    /// reclaimable entries of the permitted status. Unverified callers pass
-    /// `allow_suspect_evict = false` so only Dead entries are reclaimable.
-    pub fn admission_slot_budget(&self, allow_suspect_evict: bool) -> usize {
+    /// reclaimable Dead entries.
+    pub fn dead_slot_budget(&self) -> usize {
         let g = self.inner.read();
         let used = member_slots_used(&g);
         if used < MAX_MEMBERS {
             return MAX_MEMBERS - used;
         }
-        let count = |status: NodeStatus| {
-            g.ring
-                .nodes
-                .iter()
-                .filter(|(&id, n)| id != g.self_id && n.status == status)
-                .count()
-        };
-        let dead = count(NodeStatus::Dead);
-        if allow_suspect_evict {
-            dead + count(NodeStatus::Suspect)
-        } else {
-            dead
-        }
+        g.ring
+            .nodes
+            .iter()
+            .filter(|(&id, n)| id != g.self_id && n.status == NodeStatus::Dead)
+            .count()
     }
 
     /// Look up a currently known member by its control-plane UDP endpoint in O(1).
@@ -438,8 +429,14 @@ impl MembershipTable {
             }
         }
         let self_baseline = baseline.get(&self_id).copied();
+        let pre_batch_ids: HashSet<u32> = g.ring.nodes.keys().copied().collect();
         let mut any_changed = false;
         for (m, direct) in entries {
+            if pre_batch_ids.contains(&m.node_id) && !g.ring.nodes.contains_key(&m.node_id) {
+                // A member evicted earlier in this same batch must never be
+                // re-admitted via the brand-new descriptor path.
+                continue;
+            }
             let base = *baseline.entry(m.node_id).or_insert(m.incarnation);
             if m.node_id == self_id {
                 if !direct && m.incarnation > base.saturating_add(MAX_INDIRECT_SELF_REFUTATION_JUMP)
@@ -607,29 +604,21 @@ fn remove_member_locked(g: &mut TableInner, id: u32) {
     g.dead_since.remove(&id);
 }
 
-fn try_evict_oldest_locked(g: &mut TableInner, status: NodeStatus) -> bool {
+fn try_evict_oldest_locked(g: &mut TableInner) -> bool {
     let self_id = g.self_id;
     let victim = g
         .ring
         .nodes
         .iter()
-        .filter(|(&id, n)| id != self_id && n.status == status)
+        .filter(|(&id, n)| id != self_id && n.status == NodeStatus::Dead)
         .map(|(&id, _)| {
-            let since = match status {
-                NodeStatus::Dead => g
-                    .dead_since
-                    .get(&id)
-                    .copied()
-                    .or_else(|| g.suspect_since.get(&id).copied())
-                    .or_else(|| g.last_heard.get(&id).copied()),
-                NodeStatus::Suspect => g
-                    .suspect_since
-                    .get(&id)
-                    .copied()
-                    .or_else(|| g.last_heard.get(&id).copied()),
-                NodeStatus::Alive => g.last_heard.get(&id).copied(),
-            }
-            .unwrap_or_else(Instant::now);
+            let since = g
+                .dead_since
+                .get(&id)
+                .copied()
+                .or_else(|| g.suspect_since.get(&id).copied())
+                .or_else(|| g.last_heard.get(&id).copied())
+                .unwrap_or_else(Instant::now);
             (since, id)
         })
         .min_by_key(|&(since, id)| (since, id))
@@ -791,7 +780,7 @@ fn merge_one_locked(
     if prev.is_none() && member_slots_used(g) >= MAX_MEMBERS {
         // Bounded table: only Dead entries are reclaimable here so an
         // unauthenticated raw Ping can never evict a legitimate Suspect.
-        if !try_evict_oldest_locked(g, NodeStatus::Dead) {
+        if !try_evict_oldest_locked(g) {
             return MergeOutcome::REJECTED;
         }
     }
@@ -823,6 +812,13 @@ fn merge_one_locked(
                 // an unchanged endpoint and incarnation >= current (e.g. a
                 // restarted node rejoining); it must never transition Dead to
                 // Suspect or take over the identity with a fresh endpoint.
+                return MergeOutcome::REJECTED;
+            }
+            if desc.status == NodeStatus::Dead && cur.status != NodeStatus::Dead {
+                // Indirect gossip may never promote Alive/Suspect -> Dead;
+                // only local failure detection (`sweep_timeouts`) or direct
+                // contact can declare a member Dead. This closes the two-Ack
+                // Suspect-eviction bypass.
                 return MergeOutcome::REJECTED;
             }
             if desc.incarnation
@@ -1109,7 +1105,7 @@ mod tests {
         // Mark one existing member Dead; a new descriptor must evict the
         // oldest Dead entry and take its slot.
         let dead_id = 2u32;
-        t.merge_member(desc(dead_id, 2, NodeStatus::Dead), false);
+        t.merge_member(desc(dead_id, 2, NodeStatus::Dead), true);
         assert_eq!(
             t.ring_snapshot().get_node(dead_id).unwrap().status,
             NodeStatus::Dead
@@ -1177,7 +1173,7 @@ mod tests {
             Duration::from_millis(50),
         );
         t.merge_member(desc(2, 1, NodeStatus::Alive), false);
-        t.merge_member(desc(2, 2, NodeStatus::Dead), false);
+        t.merge_member(desc(2, 2, NodeStatus::Dead), true);
         {
             let mut g = t.inner.write();
             let old = Instant::now() - Duration::from_secs(5);
@@ -1267,7 +1263,7 @@ mod tests {
             let mut stale = desc(2, 1, NodeStatus::Alive);
             assert!(t.merge_member(stale.clone(), true));
             stale.status = status;
-            assert!(t.merge_member(stale.clone(), false));
+            assert!(t.merge_member(stale.clone(), true));
             assert_eq!(t.ring_snapshot().get_node(2).unwrap().status, status);
             assert_eq!(
                 t.ring_snapshot().get_node(2).unwrap().control_addr,
@@ -1397,6 +1393,10 @@ mod tests {
         // A single indirect Ack carrying [victim Dead, victim Alive@attacker]
         // used to first mark the victim Dead (allowing a control_addr change)
         // and then accept the higher-incarnation Alive takeover.
+        assert!(
+            t.merge_member(victim_dead.clone(), true),
+            "stage victim Dead via direct contact"
+        );
         t.merge_members(
             vec![victim_dead.clone(), victim_alive_attacker.clone()],
             None,
@@ -1414,6 +1414,7 @@ mod tests {
         // Same attempt across two separate indirect merges.
         let fresh = table();
         assert!(fresh.merge_member(original.clone(), true));
+        assert!(fresh.merge_member(victim_dead.clone(), true));
         fresh.merge_member(victim_dead, false);
         assert!(!fresh.merge_member(victim_alive_attacker, false));
         let snap = fresh.ring_snapshot();
@@ -1431,7 +1432,7 @@ mod tests {
         assert!(t.merge_member(original.clone(), true));
         let mut dead = original.clone();
         dead.status = NodeStatus::Dead;
-        assert!(t.merge_member(dead.clone(), false));
+        assert!(t.merge_member(dead.clone(), true));
         // A changed endpoint can never revive a Dead member indirectly, even
         // when the client revival policy is enabled.
         let mut hijack = original.clone();
@@ -1470,7 +1471,7 @@ mod tests {
         t.set_last_heard(2, stale);
         let mut dead2 = kept.clone();
         dead2.status = NodeStatus::Dead;
-        assert!(t.merge_member_with_policy(dead2, false, true));
+        assert!(t.merge_member_with_policy(dead2, true, true));
         assert!(t.merge_member_with_policy(kept.clone(), false, true));
         let kept2 = t.ring_snapshot().get_node(2).unwrap().clone();
         assert_eq!(kept2.status, NodeStatus::Alive);
@@ -1485,7 +1486,7 @@ mod tests {
         // liveness.
         let mut dead3 = kept.clone();
         dead3.status = NodeStatus::Dead;
-        assert!(t.merge_member(dead3, false));
+        assert!(t.merge_member(dead3, true));
         assert!(t.merge_member(kept.clone(), true));
         assert_eq!(
             t.ring_snapshot().get_node(2).unwrap().status,
@@ -1503,7 +1504,7 @@ mod tests {
         t.set_last_heard(2, stale);
         let mut dead = original.clone();
         dead.status = NodeStatus::Dead;
-        assert!(t.merge_member(dead.clone(), false));
+        assert!(t.merge_member(dead.clone(), true));
         assert_eq!(t.last_heard_at(2), Some(stale));
 
         // Repeated +1 indirect Alive snapshots (including higher incarnations
@@ -1526,7 +1527,7 @@ mod tests {
             let mut dead_again = original.clone();
             dead_again.incarnation = inc + 1;
             dead_again.status = NodeStatus::Dead;
-            assert!(t.merge_member(dead_again, false));
+            assert!(t.merge_member(dead_again, true));
         }
 
         // Even with no prior last_heard entry at all, indirect Dead -> Alive
@@ -1536,7 +1537,7 @@ mod tests {
         assert!(fresh.merge_member(orig.clone(), true));
         let mut dead3 = orig.clone();
         dead3.status = NodeStatus::Dead;
-        assert!(fresh.merge_member(dead3, false));
+        assert!(fresh.merge_member(dead3, true));
         fresh.inner.write().last_heard.remove(&3);
         let mut alive3 = orig.clone();
         alive3.incarnation = 2;
@@ -1560,7 +1561,7 @@ mod tests {
         assert!(t2.merge_member(orig2.clone(), true));
         let mut dead2 = orig2.clone();
         dead2.status = NodeStatus::Dead;
-        assert!(t2.merge_member(dead2, false));
+        assert!(t2.merge_member(dead2, true));
         t2.set_last_heard(2, Instant::now() - Duration::from_secs(5));
         for inc in 2..=5u64 {
             let mut alive = orig2.clone();
@@ -1670,7 +1671,7 @@ mod tests {
         assert!(t.merge_member(original.clone(), true));
         let mut dead = original.clone();
         dead.status = NodeStatus::Dead;
-        assert!(t.merge_member(dead.clone(), false));
+        assert!(t.merge_member(dead.clone(), true));
 
         // Server gossip default policy: indirect stale Alive at same
         // incarnation (unchanged endpoint) must NOT revive Dead.
@@ -1716,7 +1717,7 @@ mod tests {
             assert!(t.merge_member(original.clone(), true));
             let mut dead = original.clone();
             dead.status = NodeStatus::Dead;
-            assert!(t.merge_member(dead, false));
+            assert!(t.merge_member(dead, true));
 
             let mut revived = original.clone();
             revived.status = NodeStatus::Alive;
@@ -1742,7 +1743,7 @@ mod tests {
         assert!(t.merge_member(original.clone(), true));
         let mut dead = original.clone();
         dead.status = NodeStatus::Dead;
-        assert!(t.merge_member(dead.clone(), false));
+        assert!(t.merge_member(dead.clone(), true));
         let mut suspect_higher = original.clone();
         suspect_higher.status = NodeStatus::Suspect;
         suspect_higher.incarnation = 2;
@@ -2082,7 +2083,7 @@ mod tests {
             if status != NodeStatus::Alive {
                 let mut staged = victim.clone();
                 staged.status = status;
-                assert!(t.merge_member(staged, false));
+                assert!(t.merge_member(staged, true));
             }
             let other = desc(4, 1, NodeStatus::Alive);
             assert!(t.merge_member(other.clone(), true));
@@ -2123,8 +2124,7 @@ mod tests {
             .collect();
         t.merge_members(members, None);
         t.merge_member(desc(2, 1, NodeStatus::Suspect), false);
-        assert_eq!(t.admission_slot_budget(false), 0);
-        assert_eq!(t.admission_slot_budget(true), 1);
+        assert_eq!(t.dead_slot_budget(), 0);
         let new_id = MAX_MEMBERS as u32 + 1;
         assert!(!t.precheck_new_member(&desc(new_id, 1, NodeStatus::Alive), true));
         assert!(!t.merge_member(desc(new_id, 1, NodeStatus::Alive), true));
@@ -2132,5 +2132,76 @@ mod tests {
         assert_eq!(snap.nodes.len(), MAX_MEMBERS);
         assert_eq!(snap.get_node(2).unwrap().status, NodeStatus::Suspect);
         assert!(snap.get_node(new_id).is_none());
+    }
+
+    #[test]
+    fn same_batch_eviction_does_not_readmit_evicted_member() {
+        let t = table();
+        let members: Vec<NodeDescriptor> = (2..=MAX_MEMBERS as u32)
+            .map(|id| desc(id, 1, NodeStatus::Alive))
+            .collect();
+        t.merge_members(members, None);
+        // Full 1024-member table (self + 1023 peers) with two Dead members.
+        for id in [2u32, 3] {
+            assert!(t.merge_member(desc(id, 1, NodeStatus::Dead), true));
+        }
+        let stale = Instant::now() - Duration::from_secs(10);
+        {
+            let mut g = t.inner.write();
+            g.dead_since.insert(2, stale);
+            g.dead_since.insert(3, stale);
+        }
+        let new_id = MAX_MEMBERS as u32 + 1;
+        let mut mutated_dead = desc(2, 1, NodeStatus::Alive);
+        mutated_dead.control_addr = "127.0.0.1:26001".parse().unwrap();
+        mutated_dead.data_addr = "127.0.0.1:27001".parse().unwrap();
+        mutated_dead.shm_name = "/hijack".into();
+        mutated_dead.rkey = 0xDEAD;
+        // `new_id` evicts the oldest Dead member (id 2); the trailing mutated
+        // descriptor for id 2 must NOT re-admit it as a brand-new member.
+        t.merge_members_with_direct(
+            vec![
+                (desc(new_id, 1, NodeStatus::Alive), false),
+                (mutated_dead.clone(), false),
+            ],
+            false,
+        );
+        let snap = t.ring_snapshot();
+        assert!(snap.get_node(new_id).is_some(), "new member admitted");
+        assert!(
+            snap.get_node(2).is_none(),
+            "evicted member must not be re-admitted in the same batch"
+        );
+        assert_eq!(snap.get_node(3).unwrap().status, NodeStatus::Dead);
+        assert_eq!(snap.nodes.len(), MAX_MEMBERS);
+        assert!(t
+            .member_by_control_addr(mutated_dead.control_addr)
+            .is_none());
+    }
+
+    #[test]
+    fn indirect_gossip_cannot_promote_alive_or_suspect_to_dead() {
+        for status in [NodeStatus::Alive, NodeStatus::Suspect] {
+            let t = table();
+            assert!(t.merge_member(desc(2, 1, NodeStatus::Alive), true));
+            if status == NodeStatus::Suspect {
+                assert!(t.merge_member(desc(2, 1, NodeStatus::Suspect), false));
+            }
+            assert!(
+                !t.merge_member(desc(2, 1, NodeStatus::Dead), false),
+                "indirect {status:?} -> Dead promotion must be rejected"
+            );
+            let kept = t.ring_snapshot().get_node(2).unwrap().clone();
+            assert_eq!(kept.status, status);
+            assert_eq!(kept.incarnation, 1);
+            assert!(
+                t.merge_member(desc(2, 1, NodeStatus::Dead), true),
+                "direct contact may still mark {status:?} Dead"
+            );
+            assert_eq!(
+                t.ring_snapshot().get_node(2).unwrap().status,
+                NodeStatus::Dead
+            );
+        }
     }
 }

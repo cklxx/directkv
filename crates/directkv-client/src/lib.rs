@@ -2447,9 +2447,19 @@ mod tests {
                 &Mutex::new(UntrustedAdmission::new())
             )
             .unwrap(),
-            1,
-            "snapshot Dead report must remove node2 from alive ring"
+            2,
+            "indirect snapshot Dead report must not promote Alive -> Dead"
         );
+        assert_eq!(
+            table.member_by_node_id(2).unwrap().status,
+            NodeStatus::Alive,
+            "node2 must stay Alive until local/direct failure detection marks it Dead"
+        );
+        // Local failure detection (or direct contact) is the only path that
+        // may mark an Alive member Dead; stage that state to verify the
+        // restarted-Alive snapshot below revives a persistently Dead member.
+        assert!(table.merge_member(node2_dead, true));
+        assert_eq!(table.member_by_node_id(2).unwrap().status, NodeStatus::Dead);
         assert_eq!(
             refresh_topology_once(
                 &[srv_addr],
