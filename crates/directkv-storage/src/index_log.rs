@@ -609,6 +609,12 @@ impl IndexLog {
     /// tombstone/watermark state is dropped from snapshots. A failure poisons
     /// the log via `append_batch`, leaving older on-disk state intact.
     pub fn persist_gc_floor(&mut self, floor: u64) -> io::Result<()> {
+        if floor > crate::MAX_VALID_HLC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gc floor must not use a reserved HLC sentinel",
+            ));
+        }
         if floor <= self.gc_floor_hlc {
             return Ok(());
         }
@@ -1098,5 +1104,21 @@ mod tests {
         let parsed_v1 = parse_record(&v1).expect("v1 parse");
         assert_eq!(parsed_v1.seq, 9);
         assert_eq!(parsed_v1.hlc_ts, 0);
+    }
+
+    #[test]
+    fn persist_gc_floor_rejects_reserved_hlc_sentinels() {
+        let (slab, _guard) = temp_slab("floor-sentinels");
+        let (mut log, _) = IndexLog::recover(&slab, 100).unwrap();
+        for bad in [u64::MAX - 1, u64::MAX] {
+            let err = log
+                .persist_gc_floor(bad)
+                .expect_err("reserved HLC floor sentinel must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(log.gc_floor_hlc(), 0);
+        }
+        // The highest legal value is accepted.
+        log.persist_gc_floor(crate::MAX_VALID_HLC).unwrap();
+        assert_eq!(log.gc_floor_hlc(), crate::MAX_VALID_HLC);
     }
 }

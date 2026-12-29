@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace {
@@ -18,6 +19,21 @@ namespace {
 constexpr uint32_t kMaxUringEntries = 1u << 15; // 32768 (IORING_MAX_ENTRIES)
 // Bound enter retry loops so EINTR/zero-progress cannot spin forever.
 constexpr int kMaxEnterRetries = 100000;
+// Bound transient CQ-reap retries so a wedged/dead ring cannot hang callers
+// holding storage mutexes forever while still reaping live completions.
+constexpr int kMaxReapTransientRetries = 20000;
+constexpr long kReapBackoffNanos = 50 * 1000; // 50 microseconds
+
+inline void short_reap_backoff(int retries) {
+    if (retries < 8) {
+        sched_yield();
+        return;
+    }
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = kReapBackoffNanos;
+    nanosleep(&ts, nullptr);
+}
 
 static inline int sys_io_uring_setup(uint32_t entries, struct io_uring_params* p) {
     return static_cast<int>(syscall(__NR_io_uring_setup, entries, p));
@@ -119,11 +135,12 @@ int drain_pending_cqes(DkvUring* r) {
 }
 
 // Reap exactly `expected` completions from the CQ ring, waiting via
-// IORING_ENTER_GETEVENTS as needed. Once SQEs have been submitted to the
-// kernel this function NEVER returns early on a syscall error: returning while
-// DMA is still in flight would let the caller free/Fault buffers the kernel is
-// still reading or writing. Returns 0, or -EIO if an out-of-range CQE was seen
-// (all expected completions are still drained before returning).
+// IORING_ENTER_GETEVENTS as needed. Fatal ring errors (EBADF/ENXIO and any
+// other unexpected errno) poison the ring and return -EIO rather than spinning
+// forever; transient errors (EINTR/EAGAIN/EBUSY) back off briefly with a
+// bounded retry budget while draining any available completions. Returns 0,
+// or -EIO if an out-of-range CQE was seen or the ring became unusable (all
+// observable completions are drained before returning).
 int reap_expected_cqes(
     DkvUring* r,
     uint32_t expected,
@@ -135,8 +152,10 @@ int reap_expected_cqes(
     uint32_t chead = __atomic_load_n(r->cq_head, __ATOMIC_RELAXED);
     uint32_t reaped = 0;
     int err = 0;
+    int transient_retries = 0;
     while (reaped < expected) {
         uint32_t ctail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
+        bool made_progress = false;
         while (chead != ctail && reaped < expected) {
             const struct io_uring_cqe* cqe = &r->cqes[chead & cmask];
             if (!valid_cqe(cqe, valid_bound)) {
@@ -148,17 +167,47 @@ int reap_expected_cqes(
             }
             ++chead;
             ++reaped;
+            made_progress = true;
             if (r->pending_cqes > 0) --r->pending_cqes;
         }
         __atomic_store_n(r->cq_head, chead, __ATOMIC_RELEASE);
         if (reaped >= expected) break;
+        if (made_progress) transient_retries = 0;
         int ret = sys_io_uring_enter(r->ring_fd, 0, expected - reaped, IORING_ENTER_GETEVENTS);
         if (ret < 0) {
-            if (errno == EINTR) continue;
-            // Never bail out with live DMA even on unexpected ring errors:
-            // yield and keep draining the shared CQ ring until every submitted
-            // request has completed.
-            sched_yield();
+            int e = errno;
+            if (e == EBADF || e == ENXIO) {
+                *out_reaped = reaped;
+                poison_ring(r, -EIO);
+                return -EIO;
+            }
+            if (e == EINTR || e == EAGAIN || e == EBUSY) {
+                if (++transient_retries >= kMaxReapTransientRetries) {
+                    *out_reaped = reaped;
+                    poison_ring(r, -EIO);
+                    return -EIO;
+                }
+                short_reap_backoff(transient_retries);
+                continue;
+            }
+            // Unexpected ring error: treat as fatal so a dead ring cannot
+            // stall storage workers forever.
+            *out_reaped = reaped;
+            poison_ring(r, -EIO);
+            return -EIO;
+        }
+        if (ret == 0) {
+            // GETEVENTS can return 0 even as completions arrive; bound
+            // no-progress spins while still allowing live completions through
+            // the loop above to reset the counter.
+            if (++transient_retries >= kMaxReapTransientRetries) {
+                *out_reaped = reaped;
+                poison_ring(r, -EIO);
+                return -EIO;
+            }
+            if (transient_retries >= 8) short_reap_backoff(transient_retries);
+        } else {
+            transient_retries = 0;
         }
     }
     *out_reaped = reaped;
@@ -272,7 +321,17 @@ void dkv_uring_destroy(DkvUring* r) {
 int dkv_open_direct_file(const char* path, uint64_t prealloc_bytes, int* out_is_direct) {
     if (!path) return -EINVAL;
     struct stat pre_st;
-    bool existed = (stat(path, &pre_st) == 0);
+    bool existed = false;
+    if (stat(path, &pre_st) == 0) {
+        existed = true;
+    } else if (errno == ENOENT) {
+        existed = false;
+    } else {
+        // Distinguish a genuinely missing slab (ENOENT) from other stat
+        // failures (e.g. EACCES/EMFILE) which must not be misclassified as a
+        // fresh file that cleanup is allowed to unlink.
+        return -errno;
+    }
     // A pre-existing zero-byte slab is re-initialized in place below and must
     // be treated as fresh in failure cleanup so a retry starts clean.
     bool fresh_slab = !existed || (pre_st.st_size == 0);

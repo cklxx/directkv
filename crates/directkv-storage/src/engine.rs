@@ -21,7 +21,10 @@ use crate::striped::NvmeStripedTier;
 
 const KEY_SHARD_COUNT: usize = 64;
 const L1_RETRY_ATTEMPTS: usize = 8;
-const GET_RETRY_ATTEMPTS: usize = 8;
+/// Outer GET retry budget (L1 miss -> L2/in-flight source -> promotion). Kept
+/// generous so a reader racing continuous concurrent writers/evictions is not
+/// starved into a spurious `WouldBlock` after only a few generations.
+const GET_RETRY_ATTEMPTS: usize = 64;
 /// Generous bound on retained per-key LWW/tombstone state before GC prunes
 /// entries that are absent from L1, L2, and in-flight spills.
 const MAX_KEY_STATES: usize = 1 << 20;
@@ -452,16 +455,20 @@ impl StorageEngine {
         if hlc == 0 {
             return Ok(());
         }
-        if hlc == u64::MAX {
+        if hlc > crate::MAX_VALID_HLC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "gc floor must be strictly below u64::MAX",
+                "gc floor must not use a reserved HLC sentinel",
             ));
         }
         let cur = self.gc_floor_hlc.load(Ordering::Acquire);
         let new_floor = cur.max(hlc);
         if let Some(backend) = &self.nvme {
-            if backend.gc_floor_hlc() < new_floor {
+            // Compare against the MINIMUM tier floor so a striped backend with
+            // one lagging tier (e.g. after a partial earlier advance) is
+            // retried and caught up instead of being skipped because another
+            // tier already reached `new_floor`.
+            if backend.min_gc_floor_hlc() < new_floor {
                 backend.advance_gc_floor_hlc(new_floor)?;
             }
         }
@@ -652,7 +659,7 @@ impl StorageEngine {
         if !crate::valid_mutation_hlc(hlc_ts) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "put hlc_ts must be non-zero and not u64::MAX",
+                "put hlc_ts must be valid (non-zero and not a reserved sentinel)",
             ));
         }
         let capture = self.nvme.is_some();
@@ -801,6 +808,7 @@ impl StorageEngine {
                 drop(_handoff_wait);
                 let (cur_gen, cur_tomb) = self.key_state_snapshot(key);
                 if cur_gen != miss_gen || cur_tomb {
+                    thread::yield_now();
                     continue 'outer;
                 }
             }
@@ -821,6 +829,8 @@ impl StorageEngine {
                             || hlc_ts < cur_last_hlc
                             || cur_tomb_ts.is_some_and(|ts| ts >= hlc_ts);
                         if stale {
+                            drop(states);
+                            thread::yield_now();
                             None // Stale source: discard promotion and retry L1.
                         } else {
                             match self.slab.put(key, out_buf, Some(crc), hlc_ts, capture) {
@@ -933,7 +943,7 @@ impl StorageEngine {
         if !crate::valid_mutation_hlc(hlc_ts) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "delete hlc_ts must be non-zero and not u64::MAX",
+                "delete hlc_ts must be valid (non-zero and not a reserved sentinel)",
             ));
         }
         let _gate = self.commit_gate.lock();
@@ -1031,6 +1041,7 @@ mod tests {
         read_blocked: bool,
         read_release: bool,
         gc_floor: u64,
+        min_gc_floor: u64,
         advance_floor_calls: usize,
         fail_advance_floor: bool,
         read_calls: HashMap<BlockKey, usize>,
@@ -1058,6 +1069,7 @@ mod tests {
                     read_blocked: false,
                     read_release: false,
                     gc_floor: 0,
+                    min_gc_floor: 0,
                     advance_floor_calls: 0,
                     fail_advance_floor: false,
                     read_calls: HashMap::new(),
@@ -1159,6 +1171,16 @@ mod tests {
 
         fn set_fail_advance_floor(&self, fail: bool) {
             self.state.lock().unwrap().fail_advance_floor = fail;
+        }
+
+        fn set_floor_split(&self, min_floor: u64, max_floor: u64) {
+            let mut st = self.state.lock().unwrap();
+            st.min_gc_floor = min_floor;
+            st.gc_floor = max_floor;
+        }
+
+        fn min_gc_floor(&self) -> u64 {
+            self.state.lock().unwrap().min_gc_floor
         }
     }
 
@@ -1277,6 +1299,10 @@ mod tests {
             self.state.lock().unwrap().gc_floor
         }
 
+        fn min_gc_floor_hlc(&self) -> u64 {
+            self.state.lock().unwrap().min_gc_floor
+        }
+
         fn advance_gc_floor_hlc(&self, floor: u64) -> io::Result<()> {
             let mut st = self.state.lock().unwrap();
             st.advance_floor_calls += 1;
@@ -1285,6 +1311,9 @@ mod tests {
             }
             if floor > st.gc_floor {
                 st.gc_floor = floor;
+            }
+            if floor > st.min_gc_floor {
+                st.min_gc_floor = floor;
             }
             Ok(())
         }
@@ -1420,7 +1449,8 @@ mod tests {
         let key = fake.last_keys()[0];
 
         let engine_for_delete = engine.clone();
-        let deleter = std::thread::spawn(move || engine_for_delete.delete(key, u64::MAX - 1));
+        let deleter =
+            std::thread::spawn(move || engine_for_delete.delete(key, crate::MAX_VALID_HLC));
         // Pre-fix code reaches the backend delete immediately; fixed code
         // blocks on the commit gate until the blocked write is released.
         let delete_observed = fake.wait_delete(Duration::from_millis(300));
@@ -2395,7 +2425,7 @@ mod tests {
         let key = test_key(800);
         let payload = test_payload(800, 256);
 
-        for bad_hlc in [0u64, u64::MAX] {
+        for bad_hlc in [0u64, u64::MAX - 1, u64::MAX] {
             let err = engine
                 .put(key, &payload, None, bad_hlc)
                 .expect_err("poison/zero put HLC must be rejected");
@@ -2403,6 +2433,12 @@ mod tests {
             let err = engine
                 .delete(key, bad_hlc)
                 .expect_err("poison/zero delete HLC must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        for bad_floor in [u64::MAX - 1, u64::MAX] {
+            let err = engine
+                .raise_gc_floor(bad_floor)
+                .expect_err("reserved HLC floor sentinel must be rejected");
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
         assert_eq!(engine.tombstone_ts(key), None);
@@ -2474,6 +2510,26 @@ mod tests {
         // Stale put at the pruned tombstone HLC is rejected; newer succeeds.
         assert!(!engine.put(key, &payload, None, 200).unwrap().applied);
         assert!(engine.put(key, &payload, None, 201).unwrap().applied);
+    }
+
+    #[test]
+    fn p2_3_gc_floor_retry_catches_up_lagging_min_tier() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 4, 4);
+        // Simulate a striped backend where one tier already persisted 300 while
+        // a lagging tier is still at 100 (min floor 100, max floor 300).
+        fake.set_floor_split(100, 300);
+        engine
+            .raise_gc_floor(300)
+            .expect("retried gc floor advance must succeed");
+        assert_eq!(
+            fake.advance_floor_calls(),
+            1,
+            "min tier below new floor must trigger advance even when max tier matches"
+        );
+        assert_eq!(fake.min_gc_floor(), 300);
+        assert_eq!(fake.gc_floor_hlc(), 300);
+        assert_eq!(engine.gc_floor_hlc(), 300);
     }
 
     #[test]

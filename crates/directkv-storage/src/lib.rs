@@ -12,9 +12,13 @@ pub use nvme_tier::{NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeStats, NvmeTier,
 pub use striped::NvmeStripedTier;
 
 /// HLC timestamps are 64-bit nanosecond wall-clock values. `0` is reserved as
-/// the "no tombstone / no GC floor" sentinel and `u64::MAX` is reserved as a
-/// poison sentinel; neither may be accepted as a mutation timestamp.
+/// the "no tombstone / no GC floor" sentinel and the top two values
+/// (`u64::MAX - 1`, `u64::MAX`) are reserved as poison/saturation sentinels;
+/// none of these may be accepted as a mutation timestamp or GC floor.
+pub const MAX_VALID_HLC: u64 = u64::MAX - 2;
+
+/// True when `hlc` is a legal mutation timestamp / GC floor watermark.
 #[inline]
-pub(crate) fn valid_mutation_hlc(hlc: u64) -> bool {
-    hlc != 0 && hlc != u64::MAX
+pub fn valid_mutation_hlc(hlc: u64) -> bool {
+    hlc != 0 && hlc <= MAX_VALID_HLC
 }

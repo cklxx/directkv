@@ -24,10 +24,10 @@
 use std::io;
 use std::mem::{align_of, size_of};
 use std::ptr;
-use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use directkv_sys::{crc32c_hw, memcpy_crc32c_raw, OwnedMemRegion};
+use directkv_sys::{crc32c_hw, OwnedMemRegion};
 use parking_lot::Mutex;
 
 use crate::crc::SaltedSlotCrc;
@@ -41,6 +41,63 @@ pub const DIR_FLAG_VALID: u32 = 1 << 0;
 const LOCK_STRIPES: usize = 256;
 const SEQLOCK_SPIN_LIMIT: usize = 32;
 const READ_RETRY_ATTEMPTS: usize = 4;
+
+/// Copy `src` into the live seqlock payload region using relaxed atomic
+/// stores (word-sized where aligned, byte-wise head/tail) so concurrent
+/// lock-free readers never race non-atomically on shared memory.
+///
+/// # Safety
+/// `dst` must be valid for writes of `src.len()` bytes for the duration of
+/// the call and must not overlap `src`.
+unsafe fn atomic_store_bytes(dst: *mut u8, src: &[u8]) {
+    let align = align_of::<AtomicU64>();
+    let misalign = (dst as usize) & (align - 1);
+    let head = (align - misalign) & (align - 1);
+    let mut off = head.min(src.len());
+    let mut i = 0usize;
+    while i < off {
+        (*(dst.add(i) as *const AtomicU8)).store(*src.get_unchecked(i), Ordering::Relaxed);
+        i += 1;
+    }
+    while off + size_of::<AtomicU64>() <= src.len() {
+        let word = ptr::read_unaligned(src.as_ptr().add(off) as *const u64);
+        (*(dst.add(off) as *const AtomicU64)).store(word, Ordering::Relaxed);
+        off += 8;
+    }
+    while off < src.len() {
+        (*(dst.add(off) as *const AtomicU8)).store(*src.get_unchecked(off), Ordering::Relaxed);
+        off += 1;
+    }
+}
+
+/// Load from a live seqlock payload region into the private `dst` buffer using
+/// relaxed atomic loads (word-sized where aligned, byte-wise head/tail).
+///
+/// # Safety
+/// `src` must be valid for reads of `dst.len()` bytes for the duration of the
+/// call.
+unsafe fn atomic_load_bytes(src: *const u8, dst: &mut [u8]) {
+    let align = align_of::<AtomicU64>();
+    let misalign = (src as usize) & (align - 1);
+    let head = (align - misalign) & (align - 1);
+    let len = dst.len();
+    let mut off = head.min(len);
+    let dst_ptr = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i < off {
+        *dst_ptr.add(i) = (*(src.add(i) as *const AtomicU8)).load(Ordering::Relaxed);
+        i += 1;
+    }
+    while off + size_of::<AtomicU64>() <= len {
+        let word = (*(src.add(off) as *const AtomicU64)).load(Ordering::Relaxed);
+        ptr::write_unaligned(dst_ptr.add(off) as *mut u64, word);
+        off += 8;
+    }
+    while off < len {
+        *dst_ptr.add(off) = (*(src.add(off) as *const AtomicU8)).load(Ordering::Relaxed);
+        off += 1;
+    }
+}
 
 #[inline]
 pub const fn checked_align_up(v: usize, align: usize) -> Option<usize> {
@@ -705,16 +762,12 @@ impl SlabArena {
         trailer.ver_end.store(odd_ver, Ordering::SeqCst);
         fence(Ordering::SeqCst);
 
-        // Single-pass AVX-512 fused copy + hardware CRC32C
-        let non_temporal = payload.len() >= 131_072;
-        let computed_crc = unsafe {
-            memcpy_crc32c_raw(
-                dst_payload_ptr,
-                payload.as_ptr(),
-                payload.len(),
-                non_temporal,
-            )
-        };
+        // Copy payload with atomic stores into the live seqlock region and
+        // compute the exact CRC32C over the caller-provided source bytes.
+        let computed_crc = crc32c_hw(payload);
+        unsafe {
+            atomic_store_bytes(dst_payload_ptr, payload);
+        }
 
         let salted_crc = SaltedSlotCrc::compute(key, even_ver, computed_crc, payload.len());
         let subchunks = payload.len().div_ceil(self.config.subchunk_size).max(1);
@@ -1056,7 +1109,7 @@ impl SlabArena {
             if plen > 0 {
                 let payload_ptr = unsafe { slot_ptr.add(size_of::<SlotHeader>()) };
                 unsafe {
-                    ptr::copy_nonoverlapping(payload_ptr, buf.as_mut_ptr(), plen);
+                    atomic_load_bytes(payload_ptr, &mut buf);
                 }
             }
             // CRC is computed on the private copy, never re-reading shared memory.
@@ -1521,10 +1574,14 @@ impl RemoteSlabReaderView {
                 out_buf.truncate(plen);
             }
 
-            // Single-pass AVX-512 fused copy + hardware CRC32C directly from remote RDMA/SHM MR
+            // Atomic relaxed load of the live payload region + hardware CRC32C
             let payload_ptr = unsafe { slot_ptr.add(size_of::<SlotHeader>()) };
-            let computed_crc =
-                unsafe { memcpy_crc32c_raw(out_buf.as_mut_ptr(), payload_ptr, plen, false) };
+            if plen > 0 {
+                unsafe {
+                    atomic_load_bytes(payload_ptr, &mut out_buf[..plen]);
+                }
+            }
+            let computed_crc = crc32c_hw(&out_buf[..plen]);
 
             // Verify bookend trailer seqlock + key + salted CRC bridge!
             fence(Ordering::Acquire);

@@ -17,7 +17,7 @@ use directkv_core::protocol::{
     MAX_PREFIX_RESOLVE_KEYS,
 };
 use directkv_core::{BlockKey, DataFrameHeader, DataOp, DataStatus};
-use directkv_storage::StorageEngine;
+use directkv_storage::{valid_mutation_hlc, StorageEngine};
 use parking_lot::Mutex;
 
 /// Hard cap on concurrently handled data-plane connections.
@@ -35,6 +35,11 @@ fn connection_bucket(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => {
+            // IPv4-mapped IPv6 peers (e.g. from dual-stack sockets) must share
+            // the bucket of their IPv4 address, not collapse into ::/64.
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(v4);
+            }
             let s = v6.segments();
             IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
         }
@@ -351,7 +356,7 @@ fn handle_connection(
                     None
                 };
                 let mut resp = DataFrameHeader::new(DataOp::Put, req.req_id, key, 0, 0, req.hlc_ts);
-                if req.hlc_ts == 0 || req.hlc_ts == u64::MAX {
+                if !valid_mutation_hlc(req.hlc_ts) {
                     resp.status = DataStatus::BadRequest as u16;
                 } else {
                     match storage.put(key, &rx_payload[..plen], exp_crc, req.hlc_ts) {
@@ -445,7 +450,7 @@ fn handle_connection(
 
             DataOp::Delete => {
                 let mut resp = DataFrameHeader::new(DataOp::Delete, req.req_id, key, 0, 0, 0);
-                if req.hlc_ts == 0 || req.hlc_ts == u64::MAX {
+                if !valid_mutation_hlc(req.hlc_ts) {
                     resp.status = DataStatus::BadRequest as u16;
                 } else {
                     resp.status = match storage.delete(key, req.hlc_ts) {
@@ -715,7 +720,7 @@ mod tests {
         let key = BlockKey::from_bytes(78, b"server-hlc-sentinel");
         let payload = vec![0x5Au8; 128];
 
-        for bad_hlc in [0u64, u64::MAX] {
+        for bad_hlc in [0u64, u64::MAX - 1, u64::MAX] {
             let put_reply = send_put(addr, key, bad_hlc, &payload);
             assert_eq!(
                 DataStatus::from_u16(put_reply.status),
@@ -919,6 +924,21 @@ mod tests {
         assert_eq!(
             connection_bucket(a),
             "2001:db8:1:2::".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_peers_bucket_by_embedded_ipv4() {
+        let mapped: IpAddr = "::ffff:192.0.2.10".parse().unwrap();
+        let other: IpAddr = "::ffff:192.0.2.11".parse().unwrap();
+        assert_eq!(
+            connection_bucket(mapped),
+            IpAddr::V4("192.0.2.10".parse().unwrap())
+        );
+        assert_ne!(connection_bucket(mapped), connection_bucket(other));
+        assert_eq!(
+            connection_bucket(mapped),
+            connection_bucket("192.0.2.10".parse().unwrap())
         );
     }
 
