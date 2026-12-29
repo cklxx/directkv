@@ -75,10 +75,8 @@ impl ConsistentHashRing {
             None => true,
             Some(existing) => {
                 desc.incarnation > existing.incarnation
-                    || (desc.incarnation == existing.incarnation && desc.status != existing.status)
-                    || existing.shm_name != desc.shm_name
-                    || existing.arena_id != desc.arena_id
-                    || existing.data_addr != desc.data_addr
+                    || (desc.incarnation == existing.incarnation
+                        && (desc.status as u8) > (existing.status as u8))
             }
         };
         if changed {
@@ -126,6 +124,9 @@ impl ConsistentHashRing {
             return out;
         }
         let target_rf = rf.min(MAX_REPLICAS).min(self.alive_count());
+        if target_rf == 0 {
+            return out;
+        }
         let token = key.ring_token();
 
         let start = match self.vnodes.binary_search_by_key(&token, |&(t, _)| t) {
@@ -141,6 +142,13 @@ impl ConsistentHashRing {
         let n = self.vnodes.len();
         for step in 0..n {
             let (_, node_id) = self.vnodes[(start + step) % n];
+            if self
+                .nodes
+                .get(&node_id)
+                .is_none_or(|d| d.status != NodeStatus::Alive)
+            {
+                continue;
+            }
             if !out.contains(node_id) {
                 out.push(node_id);
                 if out.len >= target_rf {
@@ -149,5 +157,47 @@ impl ConsistentHashRing {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_desc(node_id: u32, incarnation: u64, status: NodeStatus, port: u16) -> NodeDescriptor {
+        let addr = format!("127.0.0.1:{port}").parse().unwrap();
+        NodeDescriptor {
+            node_id,
+            arena_id: incarnation,
+            incarnation,
+            status,
+            control_addr: addr,
+            data_addr: addr,
+            numa_node: 0,
+            rkey: 0,
+            arena_len: 0,
+            num_slots: 0,
+            slot_stride: 0,
+            shm_name: format!("shm-{incarnation}"),
+        }
+    }
+
+    #[test]
+    fn upsert_member_rejects_stale_incarnation_and_same_incarnation_resurrection() {
+        let mut ring = ConsistentHashRing::new(16);
+        assert!(ring.upsert_member(mk_desc(1, 5, NodeStatus::Dead, 9005)));
+        // Lower incarnation with different endpoint must not roll back.
+        assert!(!ring.upsert_member(mk_desc(1, 4, NodeStatus::Alive, 9004)));
+        assert_eq!(ring.get_node(1).unwrap().incarnation, 5);
+        assert_eq!(ring.get_node(1).unwrap().status, NodeStatus::Dead);
+        // Same incarnation must not resurrect Dead back to Alive.
+        assert!(!ring.upsert_member(mk_desc(1, 5, NodeStatus::Alive, 9005)));
+        assert_eq!(ring.get_node(1).unwrap().status, NodeStatus::Dead);
+        // Higher incarnation may revive and update endpoint.
+        assert!(ring.upsert_member(mk_desc(1, 6, NodeStatus::Alive, 9006)));
+        assert_eq!(ring.get_node(1).unwrap().data_addr.port(), 9006);
+        // Direct removal from public nodes map must not remain routable.
+        ring.nodes.remove(&1);
+        assert!(ring.preference_list(BlockKey::new(1, 2), 1).is_empty());
     }
 }

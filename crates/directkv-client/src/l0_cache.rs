@@ -50,16 +50,21 @@ impl Shard {
         now.saturating_duration_since(entry.inserted) >= self.ttl
     }
 
-    fn insert(&mut self, key: BlockKey, data: Vec<u8>, crc: u32, hlc_ts: u64) {
-        let cost = entry_cost(data.len());
-        if self.max_bytes == 0 || cost > self.max_bytes {
+    fn insert(&mut self, key: BlockKey, mut data: Vec<u8>, crc: u32, hlc_ts: u64) {
+        if self.max_bytes == 0 || entry_cost(data.len()) > self.max_bytes {
             // An oversized refresh must invalidate any stale cached entry for
             // this key rather than leaving the older value live.
             self.remove(key);
             return;
         }
+        data.shrink_to_fit();
+        let cost = entry_cost(data.capacity());
+        if cost > self.max_bytes {
+            self.remove(key);
+            return;
+        }
         if let Some(old) = self.map.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(entry_cost(old.data.len()));
+            self.bytes = self.bytes.saturating_sub(entry_cost(old.data.capacity()));
             // Refresh must move the key to MRU instead of leaving a stale
             // entry in `order` that would push out live MRU keys later.
             self.order.retain(|k| *k != key);
@@ -67,7 +72,7 @@ impl Shard {
         while self.bytes.saturating_add(cost) > self.max_bytes {
             if let Some(ev) = self.order.pop_front() {
                 if let Some(old) = self.map.remove(&ev) {
-                    self.bytes = self.bytes.saturating_sub(entry_cost(old.data.len()));
+                    self.bytes = self.bytes.saturating_sub(entry_cost(old.data.capacity()));
                 }
             } else {
                 break;
@@ -88,7 +93,7 @@ impl Shard {
 
     fn remove(&mut self, key: BlockKey) -> bool {
         if let Some(old) = self.map.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(entry_cost(old.data.len()));
+            self.bytes = self.bytes.saturating_sub(entry_cost(old.data.capacity()));
             self.order.retain(|k| *k != key);
             true
         } else {
@@ -270,5 +275,17 @@ mod tests {
         assert!(shard.map.is_empty());
         assert_eq!(shard.bytes, 0);
         assert!(shard.order.is_empty());
+    }
+
+    #[test]
+    fn insert_shrinks_spare_vec_capacity_to_match_budget() {
+        let cache = L0ClientCache::new(64 * 1024);
+        let key = BlockKey { lo: 1, hi: 2 };
+        let mut val = Vec::with_capacity(64 * 1024);
+        val.extend_from_slice(b"tiny");
+        cache.put(key, val, 1, 1);
+        let shard = cache.shards[L0ClientCache::shard_idx(key)].read();
+        let entry = shard.map.get(&key).expect("entry stored");
+        assert!(entry.data.capacity() < 1024);
     }
 }

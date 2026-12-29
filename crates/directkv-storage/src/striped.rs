@@ -135,7 +135,13 @@ impl NvmeStripedTier {
                 }));
             }
             for h in handles {
-                let _ = h.join();
+                if h.join().is_err() {
+                    if let Ok(mut g) = first_err.lock() {
+                        if g.is_none() {
+                            *g = Some(io::Error::other("disk worker panicked"));
+                        }
+                    }
+                }
             }
         });
         match first_err.into_inner().unwrap() {
