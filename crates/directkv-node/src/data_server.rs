@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, IoSlice, Read, Write};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -385,6 +385,25 @@ fn handle_connection(
                 Instant::now() + FRAME_TIMEOUT,
                 &shutdown,
             );
+            // Half-close before closing so the client can read BadRequest
+            // instead of seeing an RST caused by closing with unread body
+            // bytes, then drain the announced body within the frame deadline.
+            let _ = stream.shutdown(Shutdown::Write);
+            let mut remaining = plen;
+            while remaining > 0 {
+                let chunk = remaining.min(hdr_buf.len());
+                if read_exact_deadline(
+                    &mut stream,
+                    &mut hdr_buf[..chunk],
+                    &shutdown,
+                    frame_deadline,
+                )
+                .is_err()
+                {
+                    break;
+                }
+                remaining -= chunk;
+            }
             break;
         }
         // Reserve the announced body bytes before buffering them. On budget
@@ -871,6 +890,38 @@ mod tests {
         assert_eq!(reply.status, DataStatus::BadRequest as u16);
         assert_eq!(client.read(&mut [0]).unwrap(), 0);
         assert_eq!(exchange(DataOp::Ping, 0).1.status, DataStatus::Ok as u16);
+    }
+
+    #[test]
+    fn oversized_put_with_body_reads_bad_request_without_reset() {
+        let mut cfg = NodeConfig::local_default(1, 8, 4096);
+        cfg.enable_shm_rdma = false;
+        cfg.try_mlock = false;
+        let node = DirectKvNode::start(cfg).unwrap();
+        let mut client = TcpStream::connect(node.data_server.local_addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let payload = vec![0x5Au8; 32 * 1024];
+        let hdr = DataFrameHeader::new(
+            DataOp::Put,
+            1,
+            BlockKey::from_bytes(90, b"oversized-body"),
+            payload.len() as u32,
+            directkv_sys::crc32c_hw(&payload),
+            10,
+        );
+        let hb = hdr.to_bytes();
+        directkv_core::protocol::write_vectored_all(&mut client, &hb, &payload)
+            .expect("server must drain oversized body instead of resetting");
+        let mut reply = [0u8; DATA_HEADER_LEN];
+        client
+            .read_exact(&mut reply)
+            .expect("BadRequest header must be readable");
+        assert_eq!(
+            DataFrameHeader::from_bytes(&reply).unwrap().status,
+            DataStatus::BadRequest as u16
+        );
     }
 
     #[test]

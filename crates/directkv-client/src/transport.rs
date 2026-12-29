@@ -352,7 +352,10 @@ impl TcpPool {
         if res.is_ok() && !self.reset_deadline(&stream) {
             return res;
         }
-        if res.is_ok() || !from_pool {
+        if res.is_ok()
+            || !from_pool
+            || matches!(&res, Err(e) if e.kind() == io::ErrorKind::InvalidData)
+        {
             return self.finish_rpc(addr, stream, res);
         }
         // Drop the stale pooled socket; never return it to the pool.
@@ -425,11 +428,8 @@ impl TcpPool {
         );
         let hb = hdr.to_bytes();
         self.rpc_with_retry(addr, |stream| {
-            write_vectored_all(stream, &hb, payload)?;
-            let mut rh = [0u8; DATA_HEADER_LEN];
-            stream.read_exact(&mut rh)?;
-            let resp = DataFrameHeader::from_bytes(&rh)?;
-            validate_response(&resp, DataOp::Put, req_id, key)?;
+            let resp =
+                write_request_and_read_header(stream, &hb, payload, DataOp::Put, req_id, key)?;
             if resp.payload_len != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -450,11 +450,8 @@ impl TcpPool {
         let hdr = DataFrameHeader::new(DataOp::Delete, req_id, key, 0, 0, hlc_ts);
         let hb = hdr.to_bytes();
         self.rpc_with_retry(addr, |stream| {
-            stream.write_all(&hb)?;
-            let mut rh = [0u8; DATA_HEADER_LEN];
-            stream.read_exact(&mut rh)?;
-            let resp = DataFrameHeader::from_bytes(&rh)?;
-            validate_response(&resp, DataOp::Delete, req_id, key)?;
+            let resp =
+                write_request_and_read_header(stream, &hb, &[], DataOp::Delete, req_id, key)?;
             if resp.payload_len != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -526,11 +523,14 @@ impl TcpPool {
         );
         let hb = hdr.to_bytes();
         self.rpc_with_retry(addr, |stream| {
-            write_vectored_all(stream, &hb, &req_payload)?;
-            let mut rh = [0u8; DATA_HEADER_LEN];
-            stream.read_exact(&mut rh)?;
-            let resp = DataFrameHeader::from_bytes(&rh)?;
-            validate_response(&resp, DataOp::PrefixResolve, req_id, BlockKey::ZERO)?;
+            let resp = write_request_and_read_header(
+                stream,
+                &hb,
+                &req_payload,
+                DataOp::PrefixResolve,
+                req_id,
+                BlockKey::ZERO,
+            )?;
             if resp.status != DataStatus::Ok as u16 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -602,6 +602,38 @@ impl ResponseStatus for Vec<Option<(u32, u32)>> {
     fn response_status(&self) -> DataStatus {
         DataStatus::Ok
     }
+}
+
+/// Write a request frame and read its response header. If the server
+/// early-rejected the request (e.g. oversized body) and the write races with
+/// the close, still try to read the already-sent response header so a
+/// terminal status like `BadRequest` is surfaced instead of a retryable error.
+fn write_request_and_read_header(
+    stream: &mut DeadlineStream<'_>,
+    hb: &[u8],
+    payload: &[u8],
+    op: DataOp,
+    req_id: u64,
+    key: BlockKey,
+) -> io::Result<DataFrameHeader> {
+    let written = if payload.is_empty() {
+        stream.write_all(hb)
+    } else {
+        write_vectored_all(stream, hb, payload)
+    };
+    if let Err(e) = written {
+        if !matches!(
+            e.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        ) {
+            return Err(e);
+        }
+    }
+    let mut rh = [0u8; DATA_HEADER_LEN];
+    stream.read_exact(&mut rh)?;
+    let resp = DataFrameHeader::from_bytes(&rh)?;
+    validate_response(&resp, op, req_id, key)?;
+    Ok(resp)
 }
 
 fn validate_response(
