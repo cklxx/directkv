@@ -153,23 +153,44 @@ impl Shard {
         }
     }
 
-    fn remove(&mut self, key: BlockKey) -> bool {
-        self.remove_at(key, 0)
-    }
-
+    /// Remove `key` and record `hlc_ts` (plus any evicted entry's HLC) as a
+    /// monotonic removal watermark. An existing cached entry is only evicted
+    /// when its HLC is at or below `hlc_ts` (or when `hlc_ts == 0`, meaning an
+    /// unconditional explicit invalidation): an older tombstone/removal must
+    /// never evict a newer cached value.
     fn remove_at(&mut self, key: BlockKey, hlc_ts: u64) -> bool {
-        let entry_hlc = if let Some(old) = self.map.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(entry_cost(old.data.len()));
-            self.prune_order();
-            old.hlc_ts
+        let mut evicted = false;
+        let mut entry_hlc = 0u64;
+        if self
+            .map
+            .get(&key)
+            .is_some_and(|old| hlc_ts == 0 || old.hlc_ts <= hlc_ts)
+        {
+            if let Some(old) = self.map.remove(&key) {
+                self.bytes = self.bytes.saturating_sub(entry_cost(old.data.len()));
+                self.prune_order();
+                entry_hlc = old.hlc_ts;
+                evicted = true;
+            }
+        }
+        let watermark = if hlc_ts == 0 {
+            entry_hlc
         } else {
-            0
+            entry_hlc.max(hlc_ts)
         };
-        let watermark = entry_hlc.max(hlc_ts);
         if watermark > 0 {
             self.record_removed_hlc(key, watermark);
         }
-        entry_hlc > 0
+        evicted
+    }
+
+    /// Reclaim an entry (e.g. expired) without recording a removal watermark,
+    /// so an unchanged hot key at the same HLC can be cached again.
+    fn evict_entry(&mut self, key: BlockKey) -> Option<CacheEntry> {
+        let old = self.map.remove(&key)?;
+        self.bytes = self.bytes.saturating_sub(entry_cost(old.data.len()));
+        self.prune_order();
+        Some(old)
     }
 }
 
@@ -237,7 +258,7 @@ impl L0ClientCache {
                 Some((entry.crc, entry.hlc_ts))
             }
             Some(_) => {
-                g.remove(key);
+                g.evict_entry(key);
                 None
             }
             None => None,
@@ -374,6 +395,61 @@ mod tests {
         assert!(shard.map.is_empty());
         assert_eq!(shard.bytes, 0);
         assert!(shard.order.is_empty());
+    }
+
+    #[test]
+    fn expired_entry_can_be_recached_at_same_hlc() {
+        let cache = L0ClientCache::with_ttl(64 * 1024, Duration::from_millis(30));
+        let key = BlockKey { lo: 6, hi: 6 };
+        let payload = vec![0x5Au8; 48];
+        let crc = 0x1234;
+        let hlc = 777u64;
+        cache.put(key, payload.clone(), crc, hlc);
+        let mut out = Vec::new();
+        assert_eq!(cache.get(key, &mut out), Some((crc, hlc)));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            cache.get(key, &mut out).is_none(),
+            "expired entry must be served as a miss"
+        );
+        // TTL expiry is not a removal/tombstone: the unchanged hot key at the
+        // exact same HLC must be cacheable again.
+        cache.put(key, payload.clone(), crc, hlc);
+        assert_eq!(
+            cache.get(key, &mut out),
+            Some((crc, hlc)),
+            "expired key must be re-cacheable at the same HLC"
+        );
+        assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn older_remove_at_does_not_evict_newer_cached_entry() {
+        let cache = L0ClientCache::new(64 * 1024);
+        let key = BlockKey { lo: 8, hi: 8 };
+        let mut out = Vec::new();
+        cache.put(key, vec![7u8; 32], 77, 500);
+        assert_eq!(cache.get(key, &mut out), Some((77, 500)));
+
+        // An older removal/tombstone (@300) must not evict the newer value @500.
+        cache.remove_at(key, 300);
+        assert_eq!(
+            cache.get(key, &mut out),
+            Some((77, 500)),
+            "older remove_at must not evict a newer cached entry"
+        );
+        assert_eq!(out, vec![7u8; 32]);
+
+        // A matching newer removal does evict and records the watermark.
+        cache.remove_at(key, 500);
+        assert!(cache.get(key, &mut out).is_none());
+        cache.put(key, vec![8u8; 32], 88, 500);
+        assert!(
+            cache.get(key, &mut out).is_none(),
+            "insert at/below the removal watermark must be rejected"
+        );
+        cache.put(key, vec![9u8; 32], 99, 501);
+        assert_eq!(cache.get(key, &mut out), Some((99, 501)));
     }
 
     #[test]
