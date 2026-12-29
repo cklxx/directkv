@@ -1,0 +1,20 @@
+{
+  "schema": "cairn.proof.v1",
+  "backend": "clang-llvm",
+  "compiler": "clang version 18.1.8",
+  "sources": [
+    {"path": "swim_crdt.ca", "sha256": "727ab2f63c9d925028c20583cc8bd1b7c66824d74ab5e36b340979bbd276c6ed"}
+  ],
+  "canonical_ir_sha256": "465ebd642782807f5b0b22a0283663a1a5e3b2ce20613ef02119b3d615486823",
+  "verify_llvm_ir_sha256": "010214e06ba396e201f8ef4d0427367d471d76777d6c66540ca1f087e7367d4b",
+  "release_llvm_ir_sha256": "8c80b4898f382f13aca28d03f305d0aed0966d241898bf7fb33ced828b8eba07",
+  "header_sha256": "f679af0b7d4b8e61d756e1fbb3680f8d78540c953cd06ccc02b4074e523c3b3e",
+  "emitted_targets": ["rust"],
+  "rust_sha256": "f921943d99d673011dbc899280abede6e1a2aadcc7f4f0a4bb41bfff5fdfe054",
+  "native_archive_sha256": "f0c891aed4c3c7714727d99d48151c539bc43b05d337bc03529dc89811000cc0",
+  "verified_cases": 19776,
+  "extern_policy": "require_real",
+  "extern_stubbed": [],
+  "extern_inputs": [],
+  "extern_bindings": []
+}

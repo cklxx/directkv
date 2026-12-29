@@ -8,6 +8,12 @@ use directkv_core::protocol::MAX_SHM_NAME_LEN;
 use directkv_core::{ConsistentHashRing, NodeDescriptor, NodeStatus};
 use parking_lot::RwLock;
 
+use crate::swim_crdt_verified::{
+    directkv_swim_crdt_compute_self_refutation_incarnation, directkv_swim_crdt_decide_known_peer,
+    directkv_swim_crdt_decide_unseen_peer, DirectkvSwimCrdtGossipSource,
+    DirectkvSwimCrdtMemberStatus, DirectkvSwimCrdtPeerMergeDecision,
+};
+
 /// Hard cap on retained membership descriptors (including self). When full,
 /// the oldest Dead member is evicted; unverified new IDs are rejected if no
 /// dead entry can be reclaimed.
@@ -38,6 +44,22 @@ pub const MAX_INITIAL_INDIRECT_INCARNATION: u64 = 1 << 20;
 /// Hard cap on retained eviction tombstones so evicted node IDs cannot be
 /// re-bound to different endpoints during the dead-retention window.
 const MAX_EVICTED_TOMBSTONES: usize = MAX_MEMBERS * 4;
+
+fn member_status_of(status: NodeStatus) -> DirectkvSwimCrdtMemberStatus {
+    match status {
+        NodeStatus::Alive => DirectkvSwimCrdtMemberStatus::Alive,
+        NodeStatus::Suspect => DirectkvSwimCrdtMemberStatus::Suspect,
+        NodeStatus::Dead => DirectkvSwimCrdtMemberStatus::Dead,
+    }
+}
+
+fn gossip_source_of(direct_contact: bool) -> DirectkvSwimCrdtGossipSource {
+    if direct_contact {
+        DirectkvSwimCrdtGossipSource::Direct
+    } else {
+        DirectkvSwimCrdtGossipSource::Indirect
+    }
+}
 
 /// Canonicalize IPv4-mapped IPv6 socket addresses (`::ffff:a.b.c.d`) to plain
 /// IPv4 so endpoint ownership/collision checks cannot be bypassed by family
@@ -237,10 +259,13 @@ impl MembershipTable {
         let g = self.inner.read();
         let known = g.ring.nodes.contains_key(&desc.node_id);
         if !known {
-            if desc.status == NodeStatus::Dead
-                || (!direct
-                    && (desc.incarnation >= MAX_VALID_INCARNATION
-                        || desc.incarnation > MAX_INITIAL_INDIRECT_INCARNATION))
+            if directkv_swim_crdt_decide_unseen_peer(
+                gossip_source_of(direct),
+                member_status_of(desc.status),
+                desc.incarnation as i64,
+                MAX_VALID_INCARNATION as i64,
+                MAX_INITIAL_INDIRECT_INCARNATION as i64,
+            ) != DirectkvSwimCrdtPeerMergeDecision::AcceptUpdate
             {
                 return false;
             }
@@ -795,12 +820,6 @@ fn merge_one_locked(
 ) -> MergeOutcome {
     let allow_indirect_dead_revive = cfg.allow_indirect_dead_revive;
     let dead_timeout = cfg.dead_timeout;
-    // The top two incarnation values are reserved as poison/saturation
-    // sentinels: accepting them would pin a node permanently at the ceiling
-    // and leave no valid incarnation for a self-refutation bump.
-    if desc.incarnation > MAX_VALID_INCARNATION {
-        return MergeOutcome::REJECTED;
-    }
     if desc.shm_name.len() > MAX_SHM_NAME_LEN {
         return MergeOutcome::REJECTED;
     }
@@ -817,51 +836,28 @@ fn merge_one_locked(
         let Some(me) = g.ring.nodes.get_mut(&self_id) else {
             return MergeOutcome::REJECTED;
         };
-        if desc.status != NodeStatus::Alive {
-            // Refute suspicion only when it is at least as fresh as our state.
-            if desc.incarnation >= me.incarnation {
-                if desc.incarnation >= MAX_VALID_INCARNATION {
-                    // Cannot refute without overflowing into the reserved
-                    // ceiling.
-                    return MergeOutcome::REJECTED;
-                }
-                let new_inc = desc.incarnation + 1;
-                if !direct_contact
-                    && new_inc.saturating_sub(me.incarnation) > MAX_INDIRECT_SELF_REFUTATION_JUMP
-                {
-                    // A single forged indirect suspicion near the ceiling must
-                    // not jump self straight to MAX_VALID.
-                    return MergeOutcome::REJECTED;
-                }
-                // A restarted node must be able to refute a peer's stale high
-                // incarnation for us (e.g. Alive@5 when we restarted at 1),
-                // bounded by the indirect jump cap above.
-                me.incarnation = new_inc;
-                me.status = NodeStatus::Alive;
-                return MergeOutcome {
-                    accepted: true,
-                    changed: true,
-                };
-            }
-            return MergeOutcome::REJECTED;
-        }
+        // The Cairn kernel treats Alive at `<= self_incarnation` as unchanged;
+        // equal-incarnation Alive endpoint drift requires the same bounded
+        // refutation step as a suspicion at that incarnation.
         let self_endpoint_differs = endpoint_fields_differ(me, &desc);
-        if desc.incarnation > me.incarnation
-            || (desc.incarnation == me.incarnation && self_endpoint_differs)
-        {
-            if desc.incarnation >= MAX_VALID_INCARNATION {
-                return MergeOutcome::REJECTED;
+        let incoming_status = match desc.status {
+            NodeStatus::Alive if desc.incarnation == me.incarnation && self_endpoint_differs => {
+                DirectkvSwimCrdtMemberStatus::Suspect
             }
-            let new_inc = desc.incarnation + 1;
-            if !direct_contact
-                && new_inc.saturating_sub(me.incarnation) > MAX_INDIRECT_SELF_REFUTATION_JUMP
-            {
-                return MergeOutcome::REJECTED;
-            }
-            // A peer still remembers an older Alive incarnation (or endpoint)
-            // for us (e.g. we restarted with a fresh socket). Outbid it so
-            // peers accept our new descriptor instead of wedging on the stale
-            // high incarnation / endpoint.
+            status => member_status_of(status),
+        };
+        let new_inc = directkv_swim_crdt_compute_self_refutation_incarnation(
+            gossip_source_of(direct_contact),
+            me.incarnation as i64,
+            incoming_status,
+            desc.incarnation as i64,
+            MAX_VALID_INCARNATION as i64,
+            MAX_INDIRECT_SELF_REFUTATION_JUMP as i64,
+        ) as u64;
+        if new_inc > me.incarnation {
+            // A restarted node must be able to refute a peer's stale high
+            // incarnation or endpoint for us; the verified kernel bounds the
+            // jump and never steps into the reserved ceiling.
             me.incarnation = new_inc;
             me.status = NodeStatus::Alive;
             return MergeOutcome {
@@ -872,15 +868,34 @@ fn merge_one_locked(
         return MergeOutcome::REJECTED;
     }
 
-    // Wire descriptors may never self-declare or promote a member to Dead,
-    // even via direct contact or when `prev` is already locally Dead (which
-    // would let an Ack rewrite a Dead member's endpoints or raise its
-    // incarnation before tombstone capture); only local sweep_timeouts may do
-    // so.
-    if desc.status == NodeStatus::Dead {
+    let prev = g.ring.nodes.get(&desc.node_id).cloned();
+    let source = gossip_source_of(direct_contact);
+    let incoming_status = member_status_of(desc.status);
+    let decision = match &prev {
+        None => directkv_swim_crdt_decide_unseen_peer(
+            source,
+            incoming_status,
+            desc.incarnation as i64,
+            MAX_VALID_INCARNATION as i64,
+            MAX_INITIAL_INDIRECT_INCARNATION as i64,
+        ),
+        Some(cur) => directkv_swim_crdt_decide_known_peer(
+            source,
+            member_status_of(cur.status),
+            cur.incarnation as i64,
+            incoming_status,
+            desc.incarnation as i64,
+            MAX_VALID_INCARNATION as i64,
+            MAX_INDIRECT_INCARNATION_JUMP as i64,
+        ),
+    };
+    if !matches!(
+        decision,
+        DirectkvSwimCrdtPeerMergeDecision::AcceptUpdate
+            | DirectkvSwimCrdtPeerMergeDecision::KeepExisting
+    ) {
         return MergeOutcome::REJECTED;
     }
-    let prev = g.ring.nodes.get(&desc.node_id).cloned();
     if prev.is_none() {
         if !g.evicted.is_empty() {
             g.evicted
@@ -896,15 +911,6 @@ fn merge_one_locked(
                 return MergeOutcome::REJECTED;
             }
         }
-    }
-    if prev.is_none()
-        && !direct_contact
-        && (desc.incarnation >= MAX_VALID_INCARNATION
-            || desc.incarnation > MAX_INITIAL_INDIRECT_INCARNATION)
-    {
-        // An unseen identity may not be pre-seeded near the incarnation
-        // ceiling via unverified gossip.
-        return MergeOutcome::REJECTED;
     }
     for addr in [desc.control_addr, desc.data_addr] {
         if g.by_ctrl_addr
@@ -958,37 +964,24 @@ fn merge_one_locked(
                 // Suspect or take over the identity with a fresh endpoint.
                 return MergeOutcome::REJECTED;
             }
-            if desc.incarnation
-                > cur
-                    .incarnation
-                    .saturating_add(MAX_INDIRECT_INCARNATION_JUMP)
-            {
-                // Cap unverified indirect incarnation jumps so gossip cannot
-                // pin a peer at the saturation ceiling.
-                return MergeOutcome::REJECTED;
-            }
         }
     }
     let accept = match &prev {
-        None => true,
+        None => decision == DirectkvSwimCrdtPeerMergeDecision::AcceptUpdate,
         Some(cur) => {
-            if desc.incarnation > cur.incarnation {
-                true
-            } else if desc.incarnation == cur.incarnation {
-                if endpoint_changed && cur.status == NodeStatus::Alive {
-                    // Existing live node: reject equal-incarnation endpoint
-                    // hijack from a fresh socket.
-                    false
-                } else {
-                    // Equal incarnation: Dead > Suspect > Alive, plus direct
-                    // contact or unchanged-endpoint Alive lets a restarted
-                    // Suspect/Dead entry rejoin.
-                    (desc.status as u8) > (cur.status as u8)
-                        || (direct_contact && desc.status == NodeStatus::Alive)
-                        || revive_dead
-                }
-            } else {
+            let allowed = decision == DirectkvSwimCrdtPeerMergeDecision::AcceptUpdate
+                || (decision == DirectkvSwimCrdtPeerMergeDecision::KeepExisting && revive_dead);
+            if !allowed {
                 false
+            } else if desc.incarnation == cur.incarnation
+                && endpoint_changed
+                && cur.status == NodeStatus::Alive
+            {
+                // Existing live node: reject equal-incarnation endpoint hijack
+                // from a fresh socket.
+                false
+            } else {
+                true
             }
         }
     };
@@ -1049,6 +1042,10 @@ fn merge_one_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::swim_crdt_verified::{
+        directkv_swim_crdt_compute_self_refutation_incarnation,
+        directkv_swim_crdt_decide_known_peer, directkv_swim_crdt_decide_unseen_peer,
+    };
 
     fn desc(node_id: u32, incarnation: u64, status: NodeStatus) -> NodeDescriptor {
         NodeDescriptor {
@@ -2604,5 +2601,288 @@ mod tests {
         assert!(t
             .member_by_control_addr("127.0.0.1:0".parse().unwrap())
             .is_none());
+    }
+
+    use DirectkvSwimCrdtGossipSource::{Direct, Indirect};
+    use DirectkvSwimCrdtMemberStatus as MS;
+    use DirectkvSwimCrdtPeerMergeDecision as D;
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("sha256sum")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn sha256sum");
+        child
+            .stdin
+            .take()
+            .expect("sha256sum stdin")
+            .write_all(bytes)
+            .expect("write sha256sum input");
+        let out = child.wait_with_output().expect("sha256sum output");
+        assert!(out.status.success(), "sha256sum failed");
+        String::from_utf8(out.stdout)
+            .expect("sha256sum utf8")
+            .split_whitespace()
+            .next()
+            .expect("sha256sum digest")
+            .to_string()
+    }
+
+    fn json_string_field<'a>(raw: &'a str, key: &str) -> &'a str {
+        let needle = format!("\"{key}\"");
+        let rest = &raw[raw.find(&needle).expect("json key") + needle.len()..];
+        let rest = rest[rest.find(':').expect("json colon") + 1..].trim_start();
+        let rest = rest.strip_prefix('"').expect("json string start");
+        &rest[..rest.find('"').expect("json string end")]
+    }
+
+    #[test]
+    fn cairn_swim_crdt_proof_sha256_matches_source_and_rust_artifact() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("workspace root")
+            .to_path_buf();
+        let proof = std::fs::read_to_string(root.join("spec/cairn/swim_crdt.proof.json"))
+            .expect("read proof");
+        assert_eq!(json_string_field(&proof, "schema"), "cairn.proof.v1");
+        let sources = &proof[proof.find("\"sources\"").expect("sources")..];
+        assert_eq!(json_string_field(sources, "path"), "swim_crdt.ca");
+        let ca = std::fs::read(root.join("spec/cairn/swim_crdt.ca")).expect("read .ca");
+        assert_eq!(
+            json_string_field(sources, "sha256"),
+            sha256_hex(&ca),
+            "swim_crdt.ca drifted from proof.json"
+        );
+        let rs = std::fs::read(root.join("crates/directkv-cluster/src/swim_crdt_verified.rs"))
+            .expect("read generated rust");
+        assert_eq!(
+            json_string_field(&proof, "rust_sha256"),
+            sha256_hex(&rs),
+            "swim_crdt_verified.rs drifted from proof.json"
+        );
+    }
+
+    fn reference_unseen(direct: bool, status: NodeStatus, inc: u64, mv: u64, mi: u64) -> D {
+        if status == NodeStatus::Dead {
+            return D::RejectIndirectDead;
+        }
+        if inc > mv {
+            return D::RejectInvalid;
+        }
+        if !direct && (inc >= mv || inc > mi) {
+            return D::RejectIndirectJump;
+        }
+        D::AcceptUpdate
+    }
+
+    fn reference_known(
+        direct: bool,
+        cur_status: NodeStatus,
+        cur: u64,
+        status: NodeStatus,
+        inc: u64,
+        mv: u64,
+        jump: u64,
+    ) -> D {
+        if status == NodeStatus::Dead {
+            return D::RejectIndirectDead;
+        }
+        if inc > mv {
+            return D::RejectInvalid;
+        }
+        if !direct && inc > cur.saturating_add(jump) {
+            return D::RejectIndirectJump;
+        }
+        if inc > cur
+            || (inc == cur
+                && ((status as u8) > (cur_status as u8) || (direct && status == NodeStatus::Alive)))
+        {
+            return D::AcceptUpdate;
+        }
+        D::KeepExisting
+    }
+
+    fn reference_self(
+        direct: bool,
+        self_inc: u64,
+        status: NodeStatus,
+        inc: u64,
+        mv: u64,
+        jump: u64,
+    ) -> u64 {
+        if self_inc > mv {
+            return mv;
+        }
+        let needs_refute = if status == NodeStatus::Alive {
+            inc > self_inc
+        } else {
+            inc >= self_inc
+        };
+        if !needs_refute || inc >= mv {
+            return self_inc;
+        }
+        let new_inc = inc + 1;
+        if !direct && new_inc.saturating_sub(self_inc) > jump {
+            return self_inc;
+        }
+        new_inc
+    }
+
+    #[test]
+    fn cairn_swim_crdt_boundary_and_parity_invariants_hold() {
+        let max_valid = MAX_VALID_INCARNATION;
+        let max_initial = MAX_INITIAL_INDIRECT_INCARNATION;
+        let max_jump = MAX_INDIRECT_INCARNATION_JUMP;
+        let max_self = MAX_INDIRECT_SELF_REFUTATION_JUMP;
+
+        let (mv, mi, mj, ms) = (max_valid, max_initial, max_jump, max_self);
+        let unseen = |s: DirectkvSwimCrdtGossipSource, st: MS, i: u64, v: u64, m: u64| {
+            directkv_swim_crdt_decide_unseen_peer(s, st, i as i64, v as i64, m as i64)
+        };
+        assert_eq!(
+            unseen(Indirect, MS::Alive, mi + 1, mv, mi),
+            D::RejectIndirectJump
+        );
+        assert_eq!(
+            unseen(Indirect, MS::Alive, mv, mv, mv),
+            D::RejectIndirectJump
+        );
+        assert_eq!(unseen(Direct, MS::Alive, mv, mv, mi), D::AcceptUpdate);
+        assert_eq!(
+            unseen(Direct, MS::Suspect, mv + 1, mv, mi),
+            D::RejectInvalid
+        );
+        assert_eq!(
+            unseen(Direct, MS::Alive, u64::MAX, mv, mi),
+            D::RejectInvalid
+        );
+        assert_eq!(unseen(Direct, MS::Dead, 0, mv, mi), D::RejectIndirectDead);
+        assert_eq!(unseen(Indirect, MS::Dead, 0, mv, mi), D::RejectIndirectDead);
+        let known = |s: DirectkvSwimCrdtGossipSource, cs: MS, c: u64, st: MS, i: u64, j: u64| {
+            directkv_swim_crdt_decide_known_peer(s, cs, c as i64, st, i as i64, mv as i64, j as i64)
+        };
+        assert_eq!(
+            known(Indirect, MS::Alive, 7, MS::Suspect, 7, mj),
+            D::AcceptUpdate
+        );
+        assert_eq!(
+            known(Indirect, MS::Suspect, 7, MS::Alive, 7, mj),
+            D::KeepExisting
+        );
+        assert_eq!(
+            known(Direct, MS::Suspect, 7, MS::Alive, 7, mj),
+            D::AcceptUpdate
+        );
+        assert_eq!(
+            known(Indirect, MS::Alive, 7, MS::Alive, 7, mj),
+            D::KeepExisting
+        );
+        assert_eq!(
+            known(Direct, MS::Dead, 7, MS::Alive, 7, mj),
+            D::AcceptUpdate
+        );
+        assert_eq!(
+            known(Indirect, MS::Alive, 10, MS::Suspect, 12, mj),
+            D::RejectIndirectJump
+        );
+        assert_eq!(
+            known(Indirect, MS::Alive, 10, MS::Suspect, 11, mj),
+            D::AcceptUpdate
+        );
+        assert_eq!(
+            known(Indirect, MS::Alive, mv - 1, MS::Suspect, mv, mj),
+            D::AcceptUpdate
+        );
+        assert_eq!(
+            known(Direct, MS::Alive, 1, MS::Dead, 1, mj),
+            D::RejectIndirectDead
+        );
+        assert_eq!(
+            known(Indirect, MS::Alive, 1, MS::Dead, 1, mj),
+            D::RejectIndirectDead
+        );
+        let selfbump = |s: DirectkvSwimCrdtGossipSource, me: u64, st: MS, i: u64, v: u64| {
+            directkv_swim_crdt_compute_self_refutation_incarnation(
+                s, me as i64, st, i as i64, v as i64, ms as i64,
+            ) as u64
+        };
+        assert_eq!(selfbump(Direct, 1, MS::Suspect, mv - 1, mv), mv);
+        assert_eq!(selfbump(Indirect, 1, MS::Suspect, mv - 1, mv), 1);
+        assert_eq!(selfbump(Direct, 1, MS::Alive, u64::MAX, mv), 1);
+        assert_eq!(selfbump(Direct, mv, MS::Suspect, mv, mv), mv);
+        assert_eq!(selfbump(Indirect, 1, MS::Suspect, mi, mv), mi + 1);
+        assert_eq!(selfbump(Indirect, 1, MS::Suspect, mi + 1, mv), 1);
+        assert_eq!(selfbump(Indirect, 1, MS::Alive, 1, mv), 1);
+        let incs = [
+            0,
+            1,
+            2,
+            3,
+            max_initial - 1,
+            max_initial,
+            max_initial + 1,
+            max_valid - 2,
+            max_valid - 1,
+            max_valid,
+            max_valid + 1,
+            (1u64 << 63) - 1,
+            1u64 << 63,
+            (1u64 << 63) + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let statuses = [NodeStatus::Alive, NodeStatus::Suspect, NodeStatus::Dead];
+        for &mv in &[max_valid, u64::MAX, 4] {
+            for (direct, source) in [(true, Direct), (false, Indirect)] {
+                for &status in &statuses {
+                    for &inc in &incs {
+                        assert_eq!(
+                            directkv_swim_crdt_decide_unseen_peer(
+                                source,
+                                member_status_of(status),
+                                inc as i64,
+                                mv as i64,
+                                max_initial as i64
+                            ),
+                            reference_unseen(direct, status, inc, mv, max_initial),
+                            "unseen parity direct={direct} status={status:?} inc={inc} mv={mv}"
+                        );
+                        for &cur in &incs {
+                            for &cur_status in &statuses {
+                                for &jump in &[0, max_jump, max_self, u64::MAX] {
+                                    assert_eq!(
+                                        directkv_swim_crdt_decide_known_peer(
+                                            source, member_status_of(cur_status), cur as i64,
+                                            member_status_of(status), inc as i64, mv as i64,
+                                            jump as i64
+                                        ),
+                                        reference_known(
+                                            direct, cur_status, cur, status, inc, mv, jump
+                                        ),
+                                        "known parity direct={direct} cur={cur} status={status:?} inc={inc} mv={mv} jump={jump}"
+                                    );
+                                }
+                            }
+                        }
+                        for &self_inc in &incs {
+                            for &jump in &[0, max_jump, max_self, u64::MAX] {
+                                assert_eq!(
+                                    directkv_swim_crdt_compute_self_refutation_incarnation(
+                                        source, self_inc as i64, member_status_of(status),
+                                        inc as i64, mv as i64, jump as i64
+                                    ) as u64,
+                                    reference_self(direct, self_inc, status, inc, mv, jump),
+                                    "self parity direct={direct} self={self_inc} status={status:?} inc={inc} mv={mv} jump={jump}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

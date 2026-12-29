@@ -804,8 +804,7 @@ fn write_all_deadline(
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero")),
             Ok(n) => off += n,
             Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock
-                    || e.kind() == io::ErrorKind::TimedOut =>
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
                 // Re-check the absolute deadline and shutdown flag.
             }
@@ -845,8 +844,7 @@ fn write_vectored_all_deadline(
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero")),
             Ok(n) => n,
             Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock
-                    || e.kind() == io::ErrorKind::TimedOut =>
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
                 continue;
             }
@@ -1394,9 +1392,7 @@ mod tests {
         assert!(body.is_empty());
 
         // Releasing the budget allows normal requests and reservations drain.
-        node.data_server
-            .payload_budget
-            .store(0, Ordering::SeqCst);
+        node.data_server.payload_budget.store(0, Ordering::SeqCst);
         let ok = send_put(addr, key, 10, &payload);
         assert_eq!(DataStatus::from_u16(ok.status), DataStatus::Ok);
         let deadline = Instant::now() + Duration::from_secs(2);
