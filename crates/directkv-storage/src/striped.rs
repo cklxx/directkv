@@ -164,49 +164,37 @@ impl NvmeStripedTier {
         }
         let settled = Mutex::new(vec![false; items.len()]);
         let written = AtomicU64::new(0);
-        let first_err: Mutex<Option<io::Error>> = Mutex::new(None);
-        std::thread::scope(|scope| {
-            for (disk, indices) in groups.into_iter().enumerate() {
-                if indices.is_empty() {
-                    continue;
+        let error = self
+            .for_each_disk(groups, |tier, indices| {
+                let batch: Vec<NvmeBatchItem<'_>> = indices
+                    .iter()
+                    .map(|&i| NvmeBatchItem {
+                        key: items[i].key,
+                        payload: items[i].payload,
+                        payload_crc32c: items[i].payload_crc32c,
+                        hlc_ts: items[i].hlc_ts,
+                    })
+                    .collect();
+                let res = tier.write_spill_batch(&batch);
+                {
+                    let mut s = settled.lock().unwrap_or_else(|e| e.into_inner());
+                    for (pos, &orig) in indices.iter().enumerate() {
+                        if res.settled.get(pos).copied().unwrap_or(false) {
+                            s[orig] = true;
+                        }
+                    }
                 }
-                let tier = &self.tiers[disk];
-                let settled = &settled;
-                let written = &written;
-                let first_err = &first_err;
-                scope.spawn(move || {
-                    let batch: Vec<NvmeBatchItem<'_>> = indices
-                        .iter()
-                        .map(|&i| NvmeBatchItem {
-                            key: items[i].key,
-                            payload: items[i].payload,
-                            payload_crc32c: items[i].payload_crc32c,
-                            hlc_ts: items[i].hlc_ts,
-                        })
-                        .collect();
-                    let res = tier.write_spill_batch(&batch);
-                    {
-                        let mut s = settled.lock().unwrap();
-                        for (pos, &orig) in indices.iter().enumerate() {
-                            if res.settled.get(pos).copied().unwrap_or(false) {
-                                s[orig] = true;
-                            }
-                        }
-                    }
-                    written.fetch_add(res.written as u64, Ordering::Relaxed);
-                    if let Some(e) = res.error {
-                        let mut g = first_err.lock().unwrap();
-                        if g.is_none() {
-                            *g = Some(e);
-                        }
-                    }
-                });
-            }
-        });
+                written.fetch_add(res.written as u64, Ordering::Relaxed);
+                match res.error {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            })
+            .err();
         SpillWriteResult {
-            settled: settled.into_inner().unwrap(),
+            settled: settled.into_inner().unwrap_or_else(|e| e.into_inner()),
             written: written.load(Ordering::Relaxed) as usize,
-            error: first_err.into_inner().unwrap(),
+            error,
         }
     }
 

@@ -9,8 +9,8 @@
 //!
 //! **1-Hop One-Sided RDMA Read Safety Proof**:
 //! Writers acquire a striped bucket mutex (never blocking readers!), set BOTH
-//! `slot.header.ver_begin = 2k+1` and `slot.trailer.ver_end = 2k+1` with `SeqCst` fence BEFORE
-//! modifying any payload byte, then write payload + salted CRC32C, then publish
+//! `slot.header.ver_begin = 2k+1` and `slot.trailer.ver_end = 2k+1` followed by a `Release`
+//! fence BEFORE modifying any payload byte, then write payload + salted CRC32C, then publish
 //! `trailer.ver_end = 2k+2` and `header.ver_begin = 2k+2` (`Release`).
 //! A one-sided RDMA/SHM reader copies `[Header | Payload | Trailer]` with zero locks and zero
 //! server CPU cycles, then verifies:
@@ -24,7 +24,7 @@
 use std::io;
 use std::mem::{align_of, size_of};
 use std::ptr;
-use std::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use directkv_sys::{crc32c_hw, OwnedMemRegion};
@@ -409,6 +409,8 @@ pub struct SlabArena {
     slot_owners: Vec<Mutex<SlotOwner>>,
     /// Striped locks for concurrent writers; readers are 100% lock-free!
     bucket_locks: Vec<Mutex<()>>,
+    /// Approximate count of currently occupied DataSlots for fast non-evicting hints.
+    occupied_slots: AtomicUsize,
     /// Deterministic local rkey (or real IB rkey when HCA is registered).
     pub rkey: u32,
 }
@@ -509,6 +511,7 @@ impl SlabArena {
             data_offset,
             slot_owners,
             bucket_locks,
+            occupied_slots: AtomicUsize::new(0),
             rkey,
         })
     }
@@ -580,6 +583,29 @@ impl SlabArena {
         }
     }
 
+    /// Fast lock-free hint indicating whether `key` can likely be written
+    /// without evicting any slot (either the arena has free slots or `key`
+    /// already has a live directory entry for an in-place update).
+    #[inline]
+    pub fn can_put_without_eviction_hint(&self, key: BlockKey) -> bool {
+        self.occupied_slots.load(Ordering::Relaxed) < self.config.num_slots
+            || self.lookup_hint(key).is_some()
+    }
+
+    /// Attempt to insert or update a KV block without evicting any existing
+    /// directory entry or slot. Returns `Ok(None)` without mutating the arena
+    /// when an eviction would be required so callers can acquire eviction
+    /// fences only on actual eviction paths.
+    pub fn try_put_no_evict(
+        &self,
+        key: BlockKey,
+        payload: &[u8],
+        expected_crc: Option<u32>,
+        hlc_ts: u64,
+    ) -> io::Result<Option<SlabPutResult>> {
+        self.put_inner(key, payload, expected_crc, hlc_ts, false, false)
+    }
+
     /// Insert or update a KV block in DDR Slab Arena.
     /// Prefers deterministic `primary_slot = key.primary_slot(num_slots)` so fresh 1-hop RDMA
     /// readers hit in a SINGLE one-sided read without even consulting the directory!
@@ -592,6 +618,19 @@ impl SlabArena {
         hlc_ts: u64,
         capture_evicted: bool,
     ) -> io::Result<SlabPutResult> {
+        self.put_inner(key, payload, expected_crc, hlc_ts, capture_evicted, true)
+            .map(|opt| opt.expect("eviction-enabled put always produces a result"))
+    }
+
+    fn put_inner(
+        &self,
+        key: BlockKey,
+        payload: &[u8],
+        expected_crc: Option<u32>,
+        hlc_ts: u64,
+        capture_evicted: bool,
+        allow_evict: bool,
+    ) -> io::Result<Option<SlabPutResult>> {
         if payload.len() > self.config.max_payload_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -603,18 +642,17 @@ impl SlabArena {
             ));
         }
 
-        // Validate ingress CRC BEFORE taking the bucket lock or evicting any
-        // slot: a rejected write must neither overwrite an existing value nor
-        // discard a captured L1 victim. The fused copy below recomputes the
-        // same CRC for the slot header.
+        // Compute CRC32C ONCE outside the bucket lock and validate ingress CRC
+        // BEFORE taking any lock or evicting any slot: a rejected write must
+        // neither overwrite an existing value nor discard a captured L1 victim.
+        let computed_crc = crc32c_hw(payload);
         if let Some(expected) = expected_crc {
-            let actual = crc32c_hw(payload);
-            if expected != actual {
+            if expected != computed_crc {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
                         "CRC32C mismatch on ingress: expected {:#x}, got {:#x}",
-                        expected, actual
+                        expected, computed_crc
                     ),
                 ));
             }
@@ -665,20 +703,30 @@ impl SlabArena {
                 };
                 let entry = &bucket.ways[w];
                 let salted = trailer.salted_crc32c.load(Ordering::Relaxed);
-                return Ok(SlabPutResult {
+                return Ok(Some(SlabPutResult {
                     slot_idx: s as u32,
                     slot_gen: entry.slot_gen.load(Ordering::Relaxed),
                     payload_crc32c: entry.payload_crc32c.load(Ordering::Relaxed),
                     salted_crc32c: salted,
                     evicted: Vec::new(),
                     applied: false,
-                });
+                }));
             }
         }
 
         let mut evicted_blocks = Vec::new();
         let (way_idx, slot_idx) = if let Some((w, s)) = existing_slot {
             (w, s)
+        } else if !allow_evict {
+            let Some(fw) = free_way else {
+                return Ok(None);
+            };
+            let primary = key.primary_slot(self.config.num_slots);
+            let Some(chosen_slot) = self.acquire_free_slot_no_evict(primary, bucket_idx, fw, key)
+            else {
+                return Ok(None);
+            };
+            (fw, chosen_slot)
         } else {
             let (w, preacquired_slot) = match free_way {
                 Some(fw) => (fw, None),
@@ -757,6 +805,7 @@ impl SlabArena {
                                 }
                                 self.clear_slot_locked(old_slot);
                                 own.occupied = false;
+                                self.occupied_slots.fetch_sub(1, Ordering::Relaxed);
                             }
                         }
                         Self::invalidate_dir_entry(&bucket.ways[chosen]);
@@ -786,7 +835,8 @@ impl SlabArena {
             (w, slot_idx)
         };
 
-        // 2. Write payload into chosen DataSlot using bookend seqlock protocol + fused copy+CRC
+        // 2. Write payload into chosen DataSlot using bookend seqlock protocol,
+        //    reusing `computed_crc` computed outside the bucket lock.
         let slot_ptr = self.slot_base_ptr(slot_idx);
         let header = unsafe { &*(slot_ptr as *const SlotHeader) };
         let trailer = unsafe {
@@ -798,14 +848,12 @@ impl SlabArena {
         let odd_ver = (prev_ver & !1u64).wrapping_add(1);
         let even_ver = odd_ver.wrapping_add(1);
 
-        // Mark BOTH bookends odd BEFORE mutating a single payload byte!
-        header.ver_begin.store(odd_ver, Ordering::SeqCst);
-        trailer.ver_end.store(odd_ver, Ordering::SeqCst);
-        fence(Ordering::SeqCst);
+        // Mark BOTH bookends odd BEFORE mutating a single payload byte.
+        header.ver_begin.store(odd_ver, Ordering::Relaxed);
+        trailer.ver_end.store(odd_ver, Ordering::Relaxed);
+        fence(Ordering::Release);
 
-        // Copy payload with atomic stores into the live seqlock region and
-        // compute the exact CRC32C over the caller-provided source bytes.
-        let computed_crc = crc32c_hw(payload);
+        // Copy payload with atomic stores into the live seqlock region.
         let payload_capacity =
             self.slot_stride - size_of::<SlotHeader>() - size_of::<SlotTrailer>();
         unsafe {
@@ -845,8 +893,8 @@ impl SlabArena {
             .store(subchunks as u32, Ordering::Relaxed);
         trailer.bridge_digest.store(salted_crc, Ordering::Relaxed);
 
-        // Publish slot atomically
-        fence(Ordering::SeqCst);
+        // Publish slot atomically: Release stores order all preceding payload
+        // and metadata writes before the even version becomes visible.
         trailer.ver_end.store(even_ver, Ordering::Release);
         header.ver_begin.store(even_ver, Ordering::Release);
 
@@ -856,9 +904,9 @@ impl SlabArena {
         let d_odd = (d_prev & !1u64).wrapping_add(1);
         let d_even = d_odd.wrapping_add(1);
 
-        entry.ver_begin.store(d_odd, Ordering::SeqCst);
-        entry.ver_end.store(d_odd, Ordering::SeqCst);
-        fence(Ordering::SeqCst);
+        entry.ver_begin.store(d_odd, Ordering::Relaxed);
+        entry.ver_end.store(d_odd, Ordering::Relaxed);
+        fence(Ordering::Release);
 
         entry.key_lo.store(key.lo, Ordering::Relaxed);
         entry.key_hi.store(key.hi, Ordering::Relaxed);
@@ -874,20 +922,59 @@ impl SlabArena {
         entry.access_bit.store(1, Ordering::Relaxed);
         entry.flags.store(DIR_FLAG_VALID, Ordering::Relaxed);
 
-        fence(Ordering::SeqCst);
         entry.ver_end.store(d_even, Ordering::Release);
         entry.ver_begin.store(d_even, Ordering::Release);
 
         self.superblock().total_puts.fetch_add(1, Ordering::Relaxed);
 
-        Ok(SlabPutResult {
+        Ok(Some(SlabPutResult {
             slot_idx: slot_idx as u32,
             slot_gen: even_ver,
             payload_crc32c: computed_crc,
             salted_crc32c: salted_crc,
             evicted: evicted_blocks,
             applied: true,
-        })
+        }))
+    }
+
+    fn acquire_free_slot_no_evict(
+        &self,
+        primary: usize,
+        new_bucket: usize,
+        new_way: usize,
+        new_key: BlockKey,
+    ) -> Option<usize> {
+        {
+            let mut own = self.slot_owners[primary].lock();
+            if !own.occupied {
+                own.occupied = true;
+                own.key = new_key;
+                own.bucket_idx = new_bucket;
+                own.way_idx = new_way;
+                own.clock_ref = true;
+                self.occupied_slots.fetch_add(1, Ordering::Relaxed);
+                return Some(primary);
+            }
+        }
+        if self.occupied_slots.load(Ordering::Relaxed) >= self.config.num_slots {
+            return None;
+        }
+        let n = self.config.num_slots;
+        let sb = self.superblock();
+        for _ in 0..n {
+            let idx = (sb.clock_hand.fetch_add(1, Ordering::Relaxed) as usize) % n;
+            let mut own = self.slot_owners[idx].lock();
+            if !own.occupied {
+                own.occupied = true;
+                own.key = new_key;
+                own.bucket_idx = new_bucket;
+                own.way_idx = new_way;
+                own.clock_ref = true;
+                self.occupied_slots.fetch_add(1, Ordering::Relaxed);
+                return Some(idx);
+            }
+        }
+        None
     }
 
     fn acquire_slot(
@@ -908,6 +995,7 @@ impl SlabArena {
                 own.bucket_idx = new_bucket;
                 own.way_idx = new_way;
                 own.clock_ref = true;
+                self.occupied_slots.fetch_add(1, Ordering::Relaxed);
                 return Ok((primary, None));
             }
         }
@@ -925,6 +1013,7 @@ impl SlabArena {
                     own.bucket_idx = new_bucket;
                     own.way_idx = new_way;
                     own.clock_ref = true;
+                    self.occupied_slots.fetch_add(1, Ordering::Relaxed);
                     return Ok((idx, None));
                 }
                 if own.clock_ref {
@@ -1021,6 +1110,7 @@ impl SlabArena {
                 own.bucket_idx = new_bucket;
                 own.way_idx = new_way;
                 own.clock_ref = true;
+                self.occupied_slots.fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             }
         }
@@ -1199,13 +1289,12 @@ impl SlabArena {
         let prev = header.ver_begin.load(Ordering::Relaxed);
         let odd = (prev & !1u64).wrapping_add(1);
         let even = odd.wrapping_add(1);
-        header.ver_begin.store(odd, Ordering::SeqCst);
-        trailer.ver_end.store(odd, Ordering::SeqCst);
-        fence(Ordering::SeqCst);
+        header.ver_begin.store(odd, Ordering::Relaxed);
+        trailer.ver_end.store(odd, Ordering::Relaxed);
+        fence(Ordering::Release);
         header.magic.store(0, Ordering::Relaxed);
         header.key_lo.store(0, Ordering::Relaxed);
         header.key_hi.store(0, Ordering::Relaxed);
-        fence(Ordering::SeqCst);
         trailer.ver_end.store(even, Ordering::Release);
         header.ver_begin.store(even, Ordering::Release);
     }
@@ -1223,13 +1312,12 @@ impl SlabArena {
         let prev = entry.ver_begin.load(Ordering::Relaxed);
         let odd = (prev & !1u64).wrapping_add(1);
         let even = odd.wrapping_add(1);
-        entry.ver_begin.store(odd, Ordering::SeqCst);
-        entry.ver_end.store(odd, Ordering::SeqCst);
-        fence(Ordering::SeqCst);
+        entry.ver_begin.store(odd, Ordering::Relaxed);
+        entry.ver_end.store(odd, Ordering::Relaxed);
+        fence(Ordering::Release);
         entry.flags.store(0, Ordering::Relaxed);
         entry.key_lo.store(0, Ordering::Relaxed);
         entry.key_hi.store(0, Ordering::Relaxed);
-        fence(Ordering::SeqCst);
         entry.ver_end.store(even, Ordering::Release);
         entry.ver_begin.store(even, Ordering::Release);
     }
@@ -1285,6 +1373,7 @@ impl SlabArena {
                     let mut own = self.slot_owners[slot_idx].lock();
                     if own.occupied && own.key == key {
                         own.occupied = false;
+                        self.occupied_slots.fetch_sub(1, Ordering::Relaxed);
                     }
                 }
                 return true;
