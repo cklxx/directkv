@@ -2416,7 +2416,11 @@ mod tests {
             }
         });
 
-        let table = new_client_membership();
+        let table = MembershipTable::new_client_sentinel(
+            client_sentinel_descriptor(u32::MAX),
+            Duration::from_secs(60),
+            Duration::from_millis(20),
+        );
         let rdma = ShmRdmaFabric::new();
         let epoch = AtomicU64::new(0);
         let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
@@ -2455,10 +2459,13 @@ mod tests {
             NodeStatus::Alive,
             "node2 must stay Alive until local/direct failure detection marks it Dead"
         );
-        // Local failure detection (or direct contact) is the only path that
-        // may mark an Alive member Dead; stage that state to verify the
-        // restarted-Alive snapshot below revives a persistently Dead member.
-        assert!(table.merge_member(node2_dead, true));
+        // Only local failure detection (`sweep_timeouts`) may mark an Alive
+        // member Dead: stage Suspect and let the suspect timer expire.
+        let mut staged_suspect = node2_alive1.clone();
+        staged_suspect.status = NodeStatus::Suspect;
+        assert!(table.merge_member(staged_suspect, false));
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = table.sweep_timeouts();
         assert_eq!(table.member_by_node_id(2).unwrap().status, NodeStatus::Dead);
         assert_eq!(
             refresh_topology_once(

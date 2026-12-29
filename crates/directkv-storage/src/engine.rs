@@ -895,7 +895,6 @@ impl StorageEngine {
             || cur_tomb_ts.is_some()
             || hlc_ts < cur_last_hlc
             || (cur_last_hlc == hlc_ts && cur_last_crc.is_some_and(|c| c != source_crc))
-            || cur_tomb_ts.is_some_and(|ts| ts >= hlc_ts)
     }
 
     fn record_promotion_applied(
