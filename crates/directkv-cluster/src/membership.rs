@@ -160,6 +160,17 @@ impl MembershipTable {
             .collect()
     }
 
+    /// Number of currently Alive members including self (bounded by
+    /// `MAX_MEMBERS + 1`). Used to scale cluster-wide gossip Ack budgets.
+    pub fn alive_member_count(&self) -> usize {
+        let g = self.inner.read();
+        g.ring
+            .nodes
+            .values()
+            .filter(|n| n.status == NodeStatus::Alive)
+            .count()
+    }
+
     /// Look up a currently known member by node identity.
     pub fn member_by_node_id(&self, node_id: u32) -> Option<NodeDescriptor> {
         self.inner.read().ring.nodes.get(&node_id).cloned()
@@ -331,10 +342,15 @@ impl MembershipTable {
             if id == self_id {
                 continue;
             }
-            let last = g.last_heard.get(&id).copied().unwrap_or(now);
+            // Fail closed when liveness bookkeeping is missing for an Alive
+            // member: a missing timestamp must be treated as already expired,
+            // never as "heard just now" (which would make the member immortal).
+            let last = g.last_heard.get(&id).copied();
             let cur_status = g.ring.nodes[&id].status;
 
-            if cur_status == NodeStatus::Alive && now.duration_since(last) > self.suspect_timeout {
+            if cur_status == NodeStatus::Alive
+                && last.is_none_or(|t| now.duration_since(t) > self.suspect_timeout)
+            {
                 if let Some(m) = g.ring.nodes.get_mut(&id) {
                     m.status = NodeStatus::Suspect;
                     newly_suspected.push(m.clone());
@@ -342,8 +358,8 @@ impl MembershipTable {
                 g.suspect_since.insert(id, now);
                 changed = true;
             } else if cur_status == NodeStatus::Suspect {
-                let s_since = g.suspect_since.get(&id).copied().unwrap_or(last);
-                if now.duration_since(s_since) > self.dead_timeout {
+                let s_since = g.suspect_since.get(&id).copied().or(last);
+                if s_since.is_none_or(|t| now.duration_since(t) > self.dead_timeout) {
                     if let Some(m) = g.ring.nodes.get_mut(&id) {
                         m.status = NodeStatus::Dead;
                     }
@@ -356,9 +372,8 @@ impl MembershipTable {
                     .get(&id)
                     .copied()
                     .or_else(|| g.suspect_since.get(&id).copied())
-                    .or_else(|| g.last_heard.get(&id).copied())
-                    .unwrap_or(now);
-                if now.duration_since(dead_at) > dead_retention {
+                    .or_else(|| g.last_heard.get(&id).copied());
+                if dead_at.is_none_or(|t| now.duration_since(t) > dead_retention) {
                     remove_member_locked(&mut g, id);
                     changed = true;
                 }
@@ -667,20 +682,23 @@ fn merge_one_locked(
         return MergeOutcome::REJECTED;
     }
 
+    if prev.is_none() {
+        // Every newly admitted member - regardless of the initial status - gets
+        // a bootstrap liveness timestamp so a later indirect Alive transition
+        // cannot leave an Alive member with no last_heard entry (which would
+        // previously be treated as freshly heard forever).
+        g.last_heard.insert(desc.node_id, now);
+    }
     if desc.status == NodeStatus::Alive {
         if direct_contact {
             // Only direct contact (or an explicit `mark_heard`/Ping/Ack from
-            // this node) may refresh liveness.
-            g.last_heard.insert(desc.node_id, now);
-        } else if prev.is_none() {
-            // Indirect Alive may admit a brand-new member with a fresh
-            // bootstrap liveness timestamp. Indirect Alive for ANY existing
-            // member (including Suspect -> Alive at any incarnation and
-            // Dead -> Alive revival) must NEVER insert or refresh last_heard,
-            // otherwise repeated +1 indirect Alive gossip/snapshots can
-            // defeat sweep_timeouts forever.
+            // this node) may refresh liveness after admission.
             g.last_heard.insert(desc.node_id, now);
         }
+        // Indirect Alive for ANY existing member (including Suspect -> Alive
+        // at any incarnation and Dead -> Alive revival) must NEVER insert or
+        // refresh last_heard, otherwise repeated +1 indirect Alive
+        // gossip/snapshots can defeat sweep_timeouts forever.
         g.suspect_since.remove(&desc.node_id);
         g.dead_since.remove(&desc.node_id);
     } else if desc.status == NodeStatus::Suspect {
@@ -1369,6 +1387,94 @@ mod tests {
             t2.ring_snapshot().get_node(2).unwrap().status,
             NodeStatus::Suspect,
             "repeated indirect Alive snapshots must not defeat sweep_timeouts"
+        );
+    }
+
+    #[test]
+    fn suspect_then_indirect_alive_does_not_create_immortal_zombie() {
+        for single_packet in [false, true] {
+            let t = MembershipTable::new(
+                desc(1, 1, NodeStatus::Alive),
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+            );
+            let suspect = desc(2, 1, NodeStatus::Suspect);
+            let alive = desc(2, 2, NodeStatus::Alive);
+            if single_packet {
+                // Single-packet dual-descriptor shape: Suspect@1 then Alive@2.
+                t.merge_members(vec![suspect, alive], None);
+            } else {
+                // Two-packet shape: Suspect@1 packet followed by Alive@2 packet.
+                assert!(t.merge_member(suspect, false));
+                let admitted = t
+                    .last_heard_at(2)
+                    .expect("newly admitted Suspect must initialize last_heard");
+                assert!(t.merge_member(alive, false));
+                assert_eq!(
+                    t.last_heard_at(2),
+                    Some(admitted),
+                    "indirect Alive@2 must not refresh the admission timestamp"
+                );
+            }
+            assert!(
+                t.last_heard_contains(2),
+                "single_packet={single_packet}: admitted member must track last_heard"
+            );
+            let snap = t.ring_snapshot();
+            let member = snap.get_node(2).expect("member admitted");
+            assert_eq!(member.status, NodeStatus::Alive);
+            assert_eq!(member.incarnation, 2);
+
+            // Simulate the timeout window elapsing: the member must be swept
+            // Alive -> Suspect -> Dead -> removed, never kept immortal by a
+            // missing liveness timestamp.
+            let old = Instant::now() - Duration::from_secs(5);
+            t.set_last_heard(2, old);
+            t.sweep_timeouts();
+            assert_eq!(
+                t.ring_snapshot().get_node(2).unwrap().status,
+                NodeStatus::Suspect,
+                "single_packet={single_packet}: zombie must transition to Suspect"
+            );
+            t.inner.write().suspect_since.insert(2, old);
+            t.sweep_timeouts();
+            assert_eq!(
+                t.ring_snapshot().get_node(2).unwrap().status,
+                NodeStatus::Dead,
+                "single_packet={single_packet}: zombie must transition to Dead"
+            );
+            t.inner.write().dead_since.insert(2, old);
+            t.sweep_timeouts();
+            assert!(
+                t.ring_snapshot().get_node(2).is_none(),
+                "single_packet={single_packet}: dead zombie must be swept"
+            );
+        }
+    }
+
+    #[test]
+    fn sweep_fails_closed_when_alive_member_missing_last_heard() {
+        let t = table();
+        assert!(t.merge_member(desc(2, 1, NodeStatus::Alive), false));
+        t.inner.write().last_heard.remove(&2);
+        t.sweep_timeouts();
+        assert_eq!(
+            t.ring_snapshot().get_node(2).unwrap().status,
+            NodeStatus::Suspect,
+            "missing last_heard must fail closed to Suspect, not act as heard-now"
+        );
+        t.inner.write().suspect_since.remove(&2);
+        t.sweep_timeouts();
+        assert_eq!(
+            t.ring_snapshot().get_node(2).unwrap().status,
+            NodeStatus::Dead,
+            "missing suspect timestamp must fail closed to Dead"
+        );
+        t.inner.write().dead_since.remove(&2);
+        t.sweep_timeouts();
+        assert!(
+            t.ring_snapshot().get_node(2).is_none(),
+            "missing dead timestamp must fail closed and prune the entry"
         );
     }
 

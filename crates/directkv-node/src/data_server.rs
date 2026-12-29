@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use directkv_core::protocol::{
     tune_tcp_socket, write_vectored_all, DATA_HEADER_LEN, MAX_DP_PAYLOAD, MAX_PREFIX_RESOLVE_BYTES,
@@ -27,6 +27,28 @@ pub const MAX_CONCURRENT_CONNECTIONS: usize = 256;
 /// default leaves at least half of the server's slots for other sources while
 /// preventing a single source from exhausting all 256 slots.
 pub const DEFAULT_MAX_CONNS_PER_SOURCE: usize = MAX_CONCURRENT_CONNECTIONS / 2;
+
+/// Maximum future clock skew accepted for inbound wire `Put`/`Delete` HLCs
+/// relative to the server's wall clock (5 minutes). Rejects far-future
+/// `MAX_VALID_HLC`-style timestamps that could poison LWW ordering / GC floors
+/// while tolerating small clock skew between cluster nodes.
+pub const MAX_HLC_FUTURE_SKEW_NS: u64 = 300 * 1_000_000_000;
+
+fn current_time_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+/// Validate a wire mutation HLC: structurally valid AND not unreasonably far
+/// in the future relative to the server wall clock.
+fn valid_wire_mutation_hlc(hlc_ts: u64) -> bool {
+    if !valid_mutation_hlc(hlc_ts) {
+        return false;
+    }
+    hlc_ts <= current_time_ns().saturating_add(MAX_HLC_FUTURE_SKEW_NS)
+}
 
 /// Bucket a peer address for per-source connection accounting. IPv6 peers are
 /// grouped by their high 64 bits (`/64` prefix) so address rotation within a
@@ -350,13 +372,11 @@ fn handle_connection(
 
         match op {
             DataOp::Put => {
-                let exp_crc = if req.payload_crc32c != 0 {
-                    Some(req.payload_crc32c)
-                } else {
-                    None
-                };
+                // Always verify the wire CRC32C, including a forged zero on a
+                // non-empty body. Empty payloads legitimately hash to 0.
+                let exp_crc = Some(req.payload_crc32c);
                 let mut resp = DataFrameHeader::new(DataOp::Put, req.req_id, key, 0, 0, req.hlc_ts);
-                if !valid_mutation_hlc(req.hlc_ts) {
+                if !valid_wire_mutation_hlc(req.hlc_ts) {
                     resp.status = DataStatus::BadRequest as u16;
                 } else {
                     match storage.put(key, &rx_payload[..plen], exp_crc, req.hlc_ts) {
@@ -369,13 +389,15 @@ fn handle_connection(
                         Ok(_) => {
                             resp.status = DataStatus::Stale as u16;
                             // Report the target's exact per-key authoritative
-                            // HLC (0 only when rejected solely by the global
-                            // GC floor on an absent key with no per-key
-                            // tombstone/state). This lets quorum read-repair
-                            // skip best-effort floor rejections without
-                            // failing an established read, while still failing
-                            // closed on genuine per-key conflicts/tombstones.
-                            resp.hlc_ts = storage.put_rejection_hlc(key);
+                            // conflict HLC ONLY when it is >= attempted HLC;
+                            // 0 means floor-only rejection or retained state
+                            // older than the attempted write (e.g. pruned
+                            // tombstone superseded by a higher global floor).
+                            // This lets quorum read-repair skip best-effort
+                            // rejections without failing an established read,
+                            // while still failing closed on genuine per-key
+                            // conflicts/tombstones.
+                            resp.hlc_ts = storage.put_rejection_hlc(key, req.hlc_ts);
                         }
                         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                             resp.status = DataStatus::CrcMismatch as u16;
@@ -460,7 +482,7 @@ fn handle_connection(
 
             DataOp::Delete => {
                 let mut resp = DataFrameHeader::new(DataOp::Delete, req.req_id, key, 0, 0, 0);
-                if !valid_mutation_hlc(req.hlc_ts) {
+                if !valid_wire_mutation_hlc(req.hlc_ts) {
                     resp.status = DataStatus::BadRequest as u16;
                 } else {
                     resp.status = match storage.delete(key, req.hlc_ts) {
@@ -836,6 +858,82 @@ mod tests {
         let reply = send_put(addr, tomb_key, 250, &[0x33u8; 64]);
         assert_eq!(DataStatus::from_u16(reply.status), DataStatus::Stale);
         assert_eq!(reply.hlc_ts, 300);
+    }
+
+    #[test]
+    fn far_future_wire_hlc_mutations_are_rejected_as_bad_request() {
+        let mut cfg = NodeConfig::local_default(1, 8, 4096);
+        cfg.enable_shm_rdma = false;
+        cfg.try_mlock = false;
+        let node = DirectKvNode::start(cfg).unwrap();
+        let addr = node.data_server.local_addr;
+        let key = BlockKey::from_bytes(82, b"server-future-hlc");
+        let payload = vec![0x44u8; 128];
+
+        // Structurally valid but far beyond wall-clock + allowed skew.
+        for bad in [
+            directkv_storage::MAX_VALID_HLC,
+            current_time_ns() + MAX_HLC_FUTURE_SKEW_NS + 1_000_000_000,
+        ] {
+            let put_reply = send_put(addr, key, bad, &payload);
+            assert_eq!(
+                DataStatus::from_u16(put_reply.status),
+                DataStatus::BadRequest,
+                "put hlc={bad} far in the future must be BadRequest"
+            );
+            let del_reply = send_delete(addr, key, bad);
+            assert_eq!(
+                DataStatus::from_u16(del_reply.status),
+                DataStatus::BadRequest,
+                "delete hlc={bad} far in the future must be BadRequest"
+            );
+        }
+        let (resp, _) = send_get(addr, key);
+        assert_eq!(DataStatus::from_u16(resp.status), DataStatus::NotFound);
+
+        // A modest future skew within the configured window is accepted.
+        let within_skew = current_time_ns() + 60 * 1_000_000_000;
+        let ok = send_put(addr, key, within_skew, &payload);
+        assert_eq!(DataStatus::from_u16(ok.status), DataStatus::Ok);
+    }
+
+    #[test]
+    fn put_with_forged_zero_crc_on_non_empty_body_is_rejected() {
+        let mut cfg = NodeConfig::local_default(1, 8, 4096);
+        cfg.enable_shm_rdma = false;
+        cfg.try_mlock = false;
+        let node = DirectKvNode::start(cfg).unwrap();
+        let addr = node.data_server.local_addr;
+        let key = BlockKey::from_bytes(83, b"server-forged-zero-crc");
+        let payload = vec![0x5Au8; 128];
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let hdr = DataFrameHeader::new(DataOp::Put, 1, key, payload.len() as u32, 0, 10);
+        client.write_all(&hdr.to_bytes()).unwrap();
+        client.write_all(&payload).unwrap();
+        let mut reply = [0u8; DATA_HEADER_LEN];
+        client.read_exact(&mut reply).unwrap();
+        let resp = DataFrameHeader::from_bytes(&reply).unwrap();
+        assert_eq!(
+            DataStatus::from_u16(resp.status),
+            DataStatus::CrcMismatch,
+            "forged payload_crc32c=0 on non-empty body must be rejected"
+        );
+        let (resp, body) = send_get(addr, key);
+        assert_eq!(DataStatus::from_u16(resp.status), DataStatus::NotFound);
+        assert!(body.is_empty());
+
+        // Empty payload legitimately hashes to CRC32C 0 and must still pass.
+        let ok = send_put(addr, key, 11, &[]);
+        assert_eq!(DataStatus::from_u16(ok.status), DataStatus::Ok);
+        assert_eq!(ok.payload_crc32c, 0);
+        let (resp, body) = send_get(addr, key);
+        assert_eq!(DataStatus::from_u16(resp.status), DataStatus::Ok);
+        assert_eq!(resp.payload_len, 0);
+        assert!(body.is_empty());
     }
 
     #[test]

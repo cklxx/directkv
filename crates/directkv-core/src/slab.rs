@@ -17,7 +17,7 @@
 //!   1) `ver_b == ver_e` && `ver_b != 0` && `(ver_b & 1) == 0`
 //!   2) `header.key == key && trailer.key == key`
 //!   3) `crc32c(payload) == header.payload_crc32c`
-//!   4) `SaltedSlotCrc(key, ver_b, payload_crc, payload_len) == header.salted_crc32c`
+//!   4) `SaltedSlotCrc(key, ver_b, hlc_ts, payload_crc, payload_len) == header.salted_crc32c`
 //!      Even under completely reordered PCIe/RDMA DMA bursts, a torn read is
 //!      detected with 100% certainty.
 
@@ -812,7 +812,7 @@ impl SlabArena {
             atomic_store_bytes(dst_payload_ptr, payload_capacity, payload);
         }
 
-        let salted_crc = SaltedSlotCrc::compute(key, even_ver, computed_crc, payload.len());
+        let salted_crc = SaltedSlotCrc::compute(key, even_ver, hlc_ts, computed_crc, payload.len());
         let subchunks = payload.len().div_ceil(self.config.subchunk_size).max(1);
 
         // Populate header + trailer metadata (atomics: lock-free readers race
@@ -1170,7 +1170,7 @@ impl SlabArena {
                 Self::backoff_spin(attempt);
                 continue;
             }
-            if SaltedSlotCrc::compute(expected_key, ver_b, crc, plen) != exp_salted {
+            if SaltedSlotCrc::compute(expected_key, ver_b, hlc_ts, crc, plen) != exp_salted {
                 Self::backoff_spin(attempt);
                 continue;
             }
@@ -1642,7 +1642,7 @@ impl RemoteSlabReaderView {
                 SlabArena::backoff_spin(attempt);
                 continue;
             }
-            let computed_salted = SaltedSlotCrc::compute(key, ver_b, computed_crc, plen);
+            let computed_salted = SaltedSlotCrc::compute(key, ver_b, hlc_ts, computed_crc, plen);
             if computed_salted != exp_salted {
                 SlabArena::backoff_spin(attempt);
                 continue;

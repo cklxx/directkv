@@ -59,6 +59,22 @@ pub struct SpillWriteResult {
     pub error: Option<io::Error>,
 }
 
+/// Outcome of a durable delete request against an L2 NVMe tier/backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NvmeDeleteOutcome {
+    /// Tombstone was durably persisted (or was already durably satisfied) and
+    /// any live NVMe index entry was removed.
+    Deleted { had_live: bool },
+    /// Request was ignored as stale/no-op relative to retained durable state;
+    /// durable state was not changed and callers must not fabricate a newer
+    /// in-memory tombstone.
+    Stale,
+    /// Request was rejected solely by the durable GC HLC floor on an absent key
+    /// with no retained durable state. Nothing was written to NVMe; callers
+    /// must not record an in-memory tombstone that would diverge on restart.
+    FloorRejected,
+}
+
 /// Common storage surface used by [`crate::engine::StorageEngine`], implemented
 /// by both a single [`NvmeTier`] and a multi-disk [`crate::striped::NvmeStripedTier`].
 pub trait NvmeBackend: Send + Sync {
@@ -70,6 +86,12 @@ pub trait NvmeBackend: Send + Sync {
     fn write_spill_batch(&self, items: &[NvmeBatchItem<'_>]) -> SpillWriteResult;
     fn read_one(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<Option<(u32, u64)>>;
     fn delete(&self, key: BlockKey, hlc_ts: u64) -> io::Result<bool>;
+    /// Distinguishes floor rejection from durable deletion. Default preserves
+    /// legacy bool semantics for simple/test backends.
+    fn delete_with_outcome(&self, key: BlockKey, hlc_ts: u64) -> io::Result<NvmeDeleteOutcome> {
+        let had_live = self.delete(key, hlc_ts)?;
+        Ok(NvmeDeleteOutcome::Deleted { had_live })
+    }
     fn stats(&self) -> NvmeStats;
     fn contains(&self, key: BlockKey) -> bool;
     /// Persisted LWW state for every known key: `(key, last_hlc, tombstone_ts)`.
@@ -109,6 +131,9 @@ impl NvmeBackend for NvmeTier {
     }
     fn delete(&self, key: BlockKey, hlc_ts: u64) -> io::Result<bool> {
         NvmeTier::delete(self, key, hlc_ts)
+    }
+    fn delete_with_outcome(&self, key: BlockKey, hlc_ts: u64) -> io::Result<NvmeDeleteOutcome> {
+        NvmeTier::delete_with_outcome(self, key, hlc_ts)
     }
     fn stats(&self) -> NvmeStats {
         NvmeTier::stats(self)
@@ -182,6 +207,12 @@ pub struct NvmeStats {
     pub compact_errors: u64,
     /// Number of committed keys durably evicted to recycle a full ring slot.
     pub slot_evictions: u64,
+    /// Number of exact LWW tombstones pruned because the hard LWW state cap
+    /// was exceeded even after eviction-only watermarks were pruned. Each such
+    /// prune advances the durable GC floor to the pruned tombstone HLC (lossy
+    /// tombstone pruning: eviction is safe because the floor blocks stale
+    /// resurrection, but exact per-key tombstone timestamps are lost).
+    pub tombstone_prunes: u64,
 }
 
 struct RingWorker {
@@ -210,6 +241,7 @@ pub struct NvmeTier {
     total_bytes_read: AtomicU64,
     compact_errors: AtomicU64,
     slot_evictions: AtomicU64,
+    tombstone_prunes: AtomicU64,
     /// Durable GC HLC floor: any put/write_batch/delete with `hlc_ts <= floor`
     /// is rejected so pruned tombstones/watermarks can never be resurrected.
     gc_floor_hlc: AtomicU64,
@@ -272,13 +304,17 @@ fn submit_batch(
     Ok(done)
 }
 
-/// Validate a completed slot read against `key`, then fused copy+CRC the
+/// Validate a completed slot read against `key` AND the indexed
+/// `expected_payload_len` / `expected_hlc_ts`, then fused copy+CRC the
 /// payload into `dst` (`grow_only` keeps `dst` at least `plen` long; otherwise
 /// it is sized exactly to `plen`). Returns `InvalidData` when the indexed slot
 /// no longer holds a valid header for `key` (slot corruption, never a clean miss).
+#[allow(clippy::too_many_arguments)]
 fn decode_verify_block(
     slot_buf: *mut u8,
     key: BlockKey,
+    expected_payload_len: u32,
+    expected_hlc_ts: u64,
     io_len: usize,
     max_payload_len: usize,
     dst: &mut Vec<u8>,
@@ -304,6 +340,36 @@ fn decode_verify_block(
             format!(
                 "NVMe {what}slot key mismatch: index maps {:?} to slot holding {:?}",
                 key, held
+            ),
+        ));
+    }
+    if !crate::valid_mutation_hlc(hdr.hlc_ts) {
+        let what = if batch { "batch " } else { "" };
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "NVMe {what}slot header hlc_ts {} is invalid for indexed key {:?}",
+                hdr.hlc_ts, key
+            ),
+        ));
+    }
+    if hdr.payload_len != expected_payload_len {
+        let what = if batch { "batch " } else { "" };
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "NVMe {what}slot payload_len mismatch: header {} != index {} for {:?}",
+                hdr.payload_len, expected_payload_len, key
+            ),
+        ));
+    }
+    if hdr.hlc_ts != expected_hlc_ts {
+        let what = if batch { "batch " } else { "" };
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "NVMe {what}slot hlc_ts mismatch: header {} != index {} for {:?}",
+                hdr.hlc_ts, expected_hlc_ts, key
             ),
         ));
     }
@@ -489,20 +555,42 @@ fn read_disk_slot_hlc(
     Some(hdr.hlc_ts)
 }
 
+/// Result of planning an LWW state GC pass.
+struct LwwGcPlan {
+    keys_to_prune: Vec<BlockKey>,
+    /// Highest pruned HLC watermark; the durable GC floor must be persisted to
+    /// at least this value BEFORE any tombstone/watermark is dropped.
+    max_pruned_hlc: u64,
+    /// Number of exact tombstones in the plan. Normally `0`: eviction-only
+    /// watermarks are pruned first. If nonzero, the hard cap forced lossy
+    /// tombstone pruning; `max_pruned_hlc` still advances the durable floor so
+    /// the pruned tombstones' keys cannot be resurrected by stale mutations,
+    /// at the cost of losing their exact per-key tombstone timestamps.
+    pruned_tombstones: usize,
+}
+
 /// Plan which LWW states absent from the live index to prune once over `cap`
-/// without mutating `lww`. Returns `(keys_to_prune, max_pruned_hlc)` so the
-/// durable GC floor can be persisted BEFORE any tombstone/watermark is dropped.
+/// without mutating `lww`. Non-tombstone eviction watermarks are always
+/// prioritized ahead of exact tombstones so tombstones are preserved as long
+/// as possible; if tombstones must exceed the hard cap, the plan surfaces the
+/// lossy `pruned_tombstones` count and `max_pruned_hlc` floor so callers can
+/// persist the durable GC floor before applying the lossy prune.
 fn plan_lww_gc(
     index: &HashMap<BlockKey, NvmeIndexEntry>,
     lww: &HashMap<BlockKey, LwwState>,
     cap: usize,
-) -> (Vec<BlockKey>, u64) {
+) -> LwwGcPlan {
     if lww.len() <= cap {
-        return (Vec::new(), 0);
+        return LwwGcPlan {
+            keys_to_prune: Vec::new(),
+            max_pruned_hlc: 0,
+            pruned_tombstones: 0,
+        };
     }
     let mut excess = lww.len() - cap;
     let mut keys_to_prune = Vec::with_capacity(excess);
     let mut max_pruned_hlc = 0u64;
+    let mut pruned_tombstones = 0usize;
     // Prune eviction-only watermarks first; only drop active tombstones once
     // no non-tombstone candidates remain.
     for tombstone_phase in [false, true] {
@@ -523,6 +611,9 @@ fn plan_lww_gc(
             }
             keys_to_prune.push(k);
             excess -= 1;
+            if tombstone_phase {
+                pruned_tombstones += 1;
+            }
             if let Some(st) = lww.get(&k) {
                 max_pruned_hlc = max_pruned_hlc
                     .max(st.last_hlc)
@@ -530,7 +621,11 @@ fn plan_lww_gc(
             }
         }
     }
-    (keys_to_prune, max_pruned_hlc)
+    LwwGcPlan {
+        keys_to_prune,
+        max_pruned_hlc,
+        pruned_tombstones,
+    }
 }
 
 /// Apply a previously planned LWW GC list, returning how many entries were
@@ -554,9 +649,9 @@ fn gc_lww_with_cap(
     lww: &mut HashMap<BlockKey, LwwState>,
     cap: usize,
 ) -> (usize, u64) {
-    let (keys, max_pruned_hlc) = plan_lww_gc(index, lww, cap);
-    let removed = apply_lww_gc(lww, &keys);
-    (removed, max_pruned_hlc)
+    let plan = plan_lww_gc(index, lww, cap);
+    let removed = apply_lww_gc(lww, &plan.keys_to_prune);
+    (removed, plan.max_pruned_hlc)
 }
 
 impl NvmeTier {
@@ -820,8 +915,8 @@ impl NvmeTier {
             }
         }
         drop(hdr_scratch);
-        let (gc_keys_to_prune, gc_pruned_max) = plan_lww_gc(&index, &lww, MAX_LWW_STATES);
-        let gc_floor = replayed.gc_floor_hlc.max(gc_pruned_max);
+        let gc_plan = plan_lww_gc(&index, &lww, MAX_LWW_STATES);
+        let gc_floor = replayed.gc_floor_hlc.max(gc_plan.max_pruned_hlc);
         if gc_floor > crate::MAX_VALID_HLC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -832,7 +927,7 @@ impl NvmeTier {
         if gc_floor > index_log.gc_floor_hlc() {
             index_log.persist_gc_floor(gc_floor)?;
         }
-        let _gc_pruned = apply_lww_gc(&mut lww, &gc_keys_to_prune);
+        let _gc_pruned = apply_lww_gc(&mut lww, &gc_plan.keys_to_prune);
 
         let mut free_slots: Vec<usize> = (0..config.num_slots)
             .filter(|&slot| slot_keys[slot].is_none())
@@ -875,6 +970,7 @@ impl NvmeTier {
             total_bytes_read: AtomicU64::new(0),
             compact_errors: AtomicU64::new(0),
             slot_evictions: AtomicU64::new(0),
+            tombstone_prunes: AtomicU64::new(gc_plan.pruned_tombstones as u64),
             gc_floor_hlc: AtomicU64::new(gc_floor),
             io_dead: AtomicBool::new(false),
             #[cfg(test)]
@@ -979,20 +1075,26 @@ impl NvmeTier {
         lww: &mut HashMap<BlockKey, LwwState>,
         cap: usize,
     ) -> io::Result<usize> {
-        let (keys_to_prune, max_pruned) = {
+        let plan = {
             let idx_map = self.index.read();
             plan_lww_gc(&idx_map, lww, cap)
         };
-        if keys_to_prune.is_empty() {
+        if plan.keys_to_prune.is_empty() {
             return Ok(0);
         }
         // Persist the floor first; on failure keep all tombstones/watermarks
         // and the in-memory floor untouched so a retry can still persist them.
-        if let Err(e) = self.advance_floor_locked(log, max_pruned) {
+        if let Err(e) = self.advance_floor_locked(log, plan.max_pruned_hlc) {
             self.compact_errors.fetch_add(1, Ordering::Relaxed);
             return Err(e);
         }
-        Ok(apply_lww_gc(lww, &keys_to_prune))
+        if plan.pruned_tombstones > 0 {
+            // Hard-cap lossy tombstone pruning: the floor above fences stale
+            // resurrection, but exact per-key tombstone timestamps are gone.
+            self.tombstone_prunes
+                .fetch_add(plan.pruned_tombstones as u64, Ordering::Relaxed);
+        }
+        Ok(apply_lww_gc(lww, &plan.keys_to_prune))
     }
 
     pub fn stats(&self) -> NvmeStats {
@@ -1005,6 +1107,7 @@ impl NvmeTier {
             stored_keys: self.index.read().len(),
             compact_errors: self.compact_errors.load(Ordering::Relaxed),
             slot_evictions: self.slot_evictions.load(Ordering::Relaxed),
+            tombstone_prunes: self.tombstone_prunes.load(Ordering::Relaxed),
         }
     }
 
@@ -1218,7 +1321,7 @@ impl NvmeTier {
                         false,
                     )
                 };
-                if item.payload_crc32c != 0 && crc != item.payload_crc32c {
+                if crc != item.payload_crc32c {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "nvme ingress CRC mismatch",
@@ -1537,6 +1640,8 @@ impl NvmeTier {
         let (computed_crc, hlc_ts) = decode_verify_block(
             buf_ptr,
             key,
+            entry.payload_len,
+            entry.hlc_ts,
             io_len,
             self.config.max_payload_len,
             out_buf,
@@ -1592,7 +1697,7 @@ impl NvmeTier {
                         is_write: 0,
                         pad: [0; 7],
                     });
-                    map_back.push((keys[cursor], io_len));
+                    map_back.push((keys[cursor], io_len, loc));
                 }
                 cursor += 1;
             }
@@ -1618,7 +1723,7 @@ impl NvmeTier {
                     return Err(io::Error::from_raw_os_error(-cqe.res));
                 }
                 let slot_i = validate_cqe_user_data(cqe, map_back.len())?;
-                let (key, io_len) = map_back[slot_i];
+                let (key, io_len, loc) = map_back[slot_i];
                 if (cqe.res as usize) != io_len {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -1632,6 +1737,8 @@ impl NvmeTier {
                 let (crc, _) = decode_verify_block(
                     buf_ptr,
                     key,
+                    loc.payload_len,
+                    loc.hlc_ts,
                     io_len,
                     self.config.max_payload_len,
                     scratch,
@@ -1685,7 +1792,7 @@ impl NvmeTier {
                         is_write: 0,
                         pad: [0; 7],
                     });
-                    map_back.push((cursor, keys[cursor], io_len));
+                    map_back.push((cursor, keys[cursor], io_len, loc));
                 }
                 cursor += 1;
             }
@@ -1711,7 +1818,7 @@ impl NvmeTier {
                     return Err(io::Error::from_raw_os_error(-cqe.res));
                 }
                 let slot_i = validate_cqe_user_data(cqe, map_back.len())?;
-                let (orig_idx, key, io_len) = map_back[slot_i];
+                let (orig_idx, key, io_len, loc) = map_back[slot_i];
                 if (cqe.res as usize) != io_len {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -1726,6 +1833,8 @@ impl NvmeTier {
                 let (crc, _) = decode_verify_block(
                     buf_ptr,
                     key,
+                    loc.payload_len,
+                    loc.hlc_ts,
                     io_len,
                     self.config.max_payload_len,
                     &mut out,
@@ -1745,6 +1854,15 @@ impl NvmeTier {
     /// the in-memory maps, so a restart cannot resurrect the block or accept a
     /// stale put older than the tombstone.
     pub fn delete(&self, key: BlockKey, hlc_ts: u64) -> io::Result<bool> {
+        match self.delete_with_outcome(key, hlc_ts)? {
+            NvmeDeleteOutcome::Deleted { had_live } => Ok(had_live),
+            NvmeDeleteOutcome::Stale | NvmeDeleteOutcome::FloorRejected => Ok(false),
+        }
+    }
+
+    /// Durable delete returning an explicit outcome so callers can distinguish
+    /// a floor-rejected no-op from a durable tombstone (or stale duplicate).
+    pub fn delete_with_outcome(&self, key: BlockKey, hlc_ts: u64) -> io::Result<NvmeDeleteOutcome> {
         if self.io_dead.load(Ordering::Acquire) {
             return Err(Self::io_dead_error());
         }
@@ -1774,15 +1892,15 @@ impl NvmeTier {
         let live_entry = self.index.read().get(&key).copied();
         let has_retained = stored_state.is_some() || live_entry.is_some();
         if floor_hlc > 0 && hlc_ts <= floor_hlc && !has_retained {
-            return Ok(false);
+            return Ok(NvmeDeleteOutcome::FloorRejected);
         }
         let state = stored_state.unwrap_or_default();
         if hlc_ts < state.last_hlc {
             // Stale delete must not wipe a newer put or newer tombstone.
-            return Ok(false);
+            return Ok(NvmeDeleteOutcome::Stale);
         }
         if live_entry.is_none() && state.tombstone_ts.is_some_and(|ts| hlc_ts <= ts) {
-            return Ok(false);
+            return Ok(NvmeDeleteOutcome::Stale);
         }
         let should_append = live_entry.is_some()
             || state.tombstone_ts.is_none_or(|ts| hlc_ts > ts)
@@ -1818,7 +1936,7 @@ impl NvmeTier {
         if self.gc_lww_locked(&mut log, &mut lww, lww_cap).is_ok() {
             self.compact_if_needed(&mut log, &lww);
         }
-        Ok(had_live)
+        Ok(NvmeDeleteOutcome::Deleted { had_live })
     }
 }
 
@@ -1905,7 +2023,7 @@ mod tests {
         NvmeBatchItem {
             key,
             payload,
-            payload_crc32c: 0,
+            payload_crc32c: directkv_sys::crc32c_hw(payload),
             hlc_ts,
         }
     }
@@ -1927,7 +2045,7 @@ mod tests {
                 .write_batch(&[NvmeBatchItem {
                     key: k0,
                     payload: &p0,
-                    payload_crc32c: 0,
+                    payload_crc32c: directkv_sys::crc32c_hw(&p0),
                     hlc_ts: 1,
                 }])
                 .unwrap();
@@ -1937,7 +2055,7 @@ mod tests {
             tier.write_batch(&[NvmeBatchItem {
                 key: k1,
                 payload: &p1,
-                payload_crc32c: 0,
+                payload_crc32c: directkv_sys::crc32c_hw(&p1),
                 hlc_ts: 2,
             }])
             .expect_err("WAL append failure must fail write_batch");
@@ -1949,7 +2067,7 @@ mod tests {
             tier.write_batch(&[NvmeBatchItem {
                 key: k2,
                 payload: &p2,
-                payload_crc32c: 0,
+                payload_crc32c: directkv_sys::crc32c_hw(&p2),
                 hlc_ts: 3,
             }])
             .expect_err("poisoned tier must reject subsequent write_batch");
@@ -1988,7 +2106,7 @@ mod tests {
             .write_batch(&[NvmeBatchItem {
                 key,
                 payload: &payload,
-                payload_crc32c: 0,
+                payload_crc32c: directkv_sys::crc32c_hw(&payload),
                 hlc_ts: 10,
             }])
             .unwrap();
@@ -2022,13 +2140,13 @@ mod tests {
                 NvmeBatchItem {
                     key: k0,
                     payload: &p0,
-                    payload_crc32c: 0,
+                    payload_crc32c: directkv_sys::crc32c_hw(&p0),
                     hlc_ts: 10,
                 },
                 NvmeBatchItem {
                     key: k1,
                     payload: &p1,
-                    payload_crc32c: 0,
+                    payload_crc32c: directkv_sys::crc32c_hw(&p1),
                     hlc_ts: 20,
                 },
             ])
@@ -2039,7 +2157,7 @@ mod tests {
             tier.write_batch(&[NvmeBatchItem {
                 key: k2,
                 payload: &p2,
-                payload_crc32c: 0,
+                payload_crc32c: directkv_sys::crc32c_hw(&p2),
                 hlc_ts: 30,
             }])
             .expect_err("eviction WAL append failure must fail write_batch");
@@ -2065,7 +2183,7 @@ mod tests {
             tier.write_batch(&[NvmeBatchItem {
                 key: k2,
                 payload: &p2,
-                payload_crc32c: 0,
+                payload_crc32c: directkv_sys::crc32c_hw(&p2),
                 hlc_ts: 30,
             }])
             .unwrap();
@@ -2081,7 +2199,7 @@ mod tests {
                 .write_batch(&[NvmeBatchItem {
                     key: k0,
                     payload: &p0,
-                    payload_crc32c: 0,
+                    payload_crc32c: directkv_sys::crc32c_hw(&p0),
                     hlc_ts: 5,
                 }])
                 .unwrap();
@@ -2112,7 +2230,7 @@ mod tests {
             tier.write_batch(&[NvmeBatchItem {
                 key,
                 payload: &payload,
-                payload_crc32c: 0,
+                payload_crc32c: directkv_sys::crc32c_hw(&payload),
                 hlc_ts: 1,
             }])
             .unwrap();
@@ -2158,7 +2276,7 @@ mod tests {
                 tier.write_batch(&[NvmeBatchItem {
                     key,
                     payload: &old_payload,
-                    payload_crc32c: 0,
+                    payload_crc32c: directkv_sys::crc32c_hw(&old_payload),
                     hlc_ts: high,
                 }])
                 .unwrap(),
@@ -2169,7 +2287,7 @@ mod tests {
                 tier.write_batch(&[NvmeBatchItem {
                     key,
                     payload: &new_payload,
-                    payload_crc32c: 0,
+                    payload_crc32c: directkv_sys::crc32c_hw(&new_payload),
                     hlc_ts: high - 10,
                 }])
                 .unwrap(),
@@ -2183,7 +2301,7 @@ mod tests {
                 tier.write_batch(&[NvmeBatchItem {
                     key,
                     payload: &new_payload,
-                    payload_crc32c: 0,
+                    payload_crc32c: directkv_sys::crc32c_hw(&new_payload),
                     hlc_ts: high + 10,
                 }])
                 .unwrap(),
@@ -2198,7 +2316,7 @@ mod tests {
                 tier.write_batch(&[NvmeBatchItem {
                     key,
                     payload: &old_payload,
-                    payload_crc32c: 0,
+                    payload_crc32c: directkv_sys::crc32c_hw(&old_payload),
                     hlc_ts: high + 19,
                 }])
                 .unwrap(),
@@ -2224,7 +2342,7 @@ mod tests {
             tier.write_batch(&[NvmeBatchItem {
                 key,
                 payload: &new_payload,
-                payload_crc32c: 0,
+                payload_crc32c: directkv_sys::crc32c_hw(&new_payload),
                 hlc_ts: high + 20,
             }])
             .unwrap(),
@@ -2235,7 +2353,7 @@ mod tests {
             tier.write_batch(&[NvmeBatchItem {
                 key,
                 payload: &new_payload,
-                payload_crc32c: 0,
+                payload_crc32c: directkv_sys::crc32c_hw(&new_payload),
                 hlc_ts: high + 30,
             }])
             .unwrap(),
@@ -2296,7 +2414,7 @@ mod tests {
             tier.write_batch(&[NvmeBatchItem {
                 key: k0,
                 payload: &p0,
-                payload_crc32c: 0,
+                payload_crc32c: directkv_sys::crc32c_hw(&p0),
                 hlc_ts: 10,
             }])
             .unwrap();
@@ -2307,7 +2425,7 @@ mod tests {
                 .write_batch(&[NvmeBatchItem {
                     key: k1,
                     payload: &p1,
-                    payload_crc32c: 0,
+                    payload_crc32c: directkv_sys::crc32c_hw(&p1),
                     hlc_ts: 20,
                 }])
                 .expect_err("io-dead tier must reject write_batch before eviction");
@@ -2340,7 +2458,7 @@ mod tests {
         tier.write_batch(&[NvmeBatchItem {
             key: active,
             payload: &active_payload,
-            payload_crc32c: 0,
+            payload_crc32c: directkv_sys::crc32c_hw(&active_payload),
             hlc_ts: 1_000,
         }])
         .unwrap();
@@ -2350,7 +2468,7 @@ mod tests {
             tier.write_batch(&[NvmeBatchItem {
                 key: k,
                 payload: &p,
-                payload_crc32c: 0,
+                payload_crc32c: directkv_sys::crc32c_hw(&p),
                 hlc_ts: 100 + i,
             }])
             .unwrap();
@@ -2370,7 +2488,7 @@ mod tests {
             tier.write_batch(&[NvmeBatchItem {
                 key: active,
                 payload: &active_payload,
-                payload_crc32c: 0,
+                payload_crc32c: directkv_sys::crc32c_hw(&active_payload),
                 hlc_ts: 5,
             }])
             .unwrap(),
@@ -2380,7 +2498,7 @@ mod tests {
             tier.write_batch(&[NvmeBatchItem {
                 key: active,
                 payload: &active_payload,
-                payload_crc32c: 0,
+                payload_crc32c: directkv_sys::crc32c_hw(&active_payload),
                 hlc_ts: 2_000,
             }])
             .unwrap(),
@@ -2400,7 +2518,7 @@ mod tests {
             tier.write_batch(&[NvmeBatchItem {
                 key,
                 payload: &payload,
-                payload_crc32c: 0,
+                payload_crc32c: directkv_sys::crc32c_hw(&payload),
                 hlc_ts: 777,
             }])
             .unwrap();
@@ -2435,7 +2553,7 @@ mod tests {
             tier.write_batch(&[NvmeBatchItem {
                 key,
                 payload: &payload,
-                payload_crc32c: 0,
+                payload_crc32c: directkv_sys::crc32c_hw(&payload),
                 hlc_ts: 500,
             }])
             .unwrap(),
@@ -2446,7 +2564,7 @@ mod tests {
             tier.write_batch(&[NvmeBatchItem {
                 key,
                 payload: &payload,
-                payload_crc32c: 0,
+                payload_crc32c: directkv_sys::crc32c_hw(&payload),
                 hlc_ts: 800,
             }])
             .unwrap(),
@@ -2467,7 +2585,7 @@ mod tests {
                 tier.write_batch(&[NvmeBatchItem {
                     key,
                     payload: &payload,
-                    payload_crc32c: 0,
+                    payload_crc32c: directkv_sys::crc32c_hw(&payload),
                     hlc_ts: 777,
                 }])
                 .unwrap();
@@ -2803,7 +2921,7 @@ mod tests {
                 .map(|(i, (k, p))| NvmeBatchItem {
                     key: *k,
                     payload: p,
-                    payload_crc32c: 0,
+                    payload_crc32c: directkv_sys::crc32c_hw(p),
                     hlc_ts: 100 + i as u64,
                 })
                 .collect();
@@ -2844,7 +2962,7 @@ mod tests {
             .map(|(i, (k, p))| NvmeBatchItem {
                 key: *k,
                 payload: p,
-                payload_crc32c: 0,
+                payload_crc32c: directkv_sys::crc32c_hw(p),
                 hlc_ts: 104 + i as u64,
             })
             .collect();
@@ -3047,13 +3165,13 @@ mod tests {
             NvmeBatchItem {
                 key: k0,
                 payload: &p0,
-                payload_crc32c: 0,
+                payload_crc32c: directkv_sys::crc32c_hw(&p0),
                 hlc_ts: 10,
             },
             NvmeBatchItem {
                 key: k1,
                 payload: &p1,
-                payload_crc32c: 0,
+                payload_crc32c: directkv_sys::crc32c_hw(&p1),
                 hlc_ts: 20,
             },
         ];
@@ -3358,5 +3476,135 @@ mod tests {
             assert_eq!(lww.get(&victim).unwrap().tombstone_ts, Some(200));
         }
         assert!(tier.is_poisoned());
+    }
+
+    #[test]
+    fn p2_2_delete_outcome_distinguishes_floor_rejection_from_durable_delete() {
+        let (dir, _guard) = unique_dir("delete-outcome");
+        let cfg = small_cfg(dir.join("node.slab"), 8, 0);
+        let tier = NvmeTier::open(cfg).unwrap();
+        let payload = sample_payload(1);
+        let unrelated = BlockKey::new(0x31, 1);
+        let key = BlockKey::new(0x31, 2);
+        tier.write_batch(&[batch_item(unrelated, &payload, 150)])
+            .unwrap();
+        assert_eq!(
+            tier.delete_with_outcome(unrelated, 200).unwrap(),
+            NvmeDeleteOutcome::Deleted { had_live: true }
+        );
+        assert_eq!(
+            tier.delete_with_outcome(unrelated, 200).unwrap(),
+            NvmeDeleteOutcome::Stale,
+            "equal-HLC duplicate delete is a stale no-op"
+        );
+        {
+            let mut log = tier.log.lock();
+            let mut lww = tier.lww.lock();
+            tier.gc_lww_locked(&mut log, &mut lww, 0).unwrap();
+        }
+        assert_eq!(tier.gc_floor_hlc(), 200);
+        assert_eq!(
+            tier.delete_with_outcome(key, 100).unwrap(),
+            NvmeDeleteOutcome::FloorRejected,
+            "floor-only rejection on absent key must be distinguishable"
+        );
+        assert!(!tier.delete(key, 150).unwrap());
+        assert_eq!(tier.exact_tombstone_hlc(key), None);
+        assert_eq!(
+            tier.delete_with_outcome(key, 250).unwrap(),
+            NvmeDeleteOutcome::Deleted { had_live: false }
+        );
+        assert_eq!(tier.exact_tombstone_hlc(key), Some(250));
+    }
+
+    #[test]
+    fn p2_2_lww_gc_prunes_watermarks_before_exact_tombstones() {
+        let index: HashMap<BlockKey, NvmeIndexEntry> = HashMap::new();
+        let mut lww: HashMap<BlockKey, LwwState> = HashMap::new();
+        let tombstones = [BlockKey::new(0x20, 1), BlockKey::new(0x20, 2)];
+        let watermarks = [
+            BlockKey::new(0x21, 1),
+            BlockKey::new(0x21, 2),
+            BlockKey::new(0x21, 3),
+        ];
+        for (i, k) in watermarks.iter().enumerate() {
+            lww.insert(
+                *k,
+                LwwState {
+                    last_hlc: 100 + i as u64,
+                    tombstone_ts: None,
+                },
+            );
+        }
+        for (i, k) in tombstones.iter().enumerate() {
+            let ts = 500 + i as u64;
+            lww.insert(
+                *k,
+                LwwState {
+                    last_hlc: ts,
+                    tombstone_ts: Some(ts),
+                },
+            );
+        }
+        let plan = plan_lww_gc(&index, &lww, 3);
+        assert_eq!(plan.keys_to_prune.len(), 2);
+        assert_eq!(plan.pruned_tombstones, 0);
+        assert!(plan.keys_to_prune.iter().all(|k| watermarks.contains(k)));
+        assert_eq!(plan.max_pruned_hlc, 101);
+        let plan = plan_lww_gc(&index, &lww, 2);
+        assert_eq!(plan.keys_to_prune.len(), 3);
+        assert_eq!(plan.pruned_tombstones, 0);
+        assert!(plan.keys_to_prune.iter().all(|k| watermarks.contains(k)));
+        // Hard cap forces lossy tombstone pruning only after all non-tombstone
+        // watermarks are gone; lossy count + floor are surfaced cleanly.
+        let plan = plan_lww_gc(&index, &lww, 1);
+        assert_eq!(plan.keys_to_prune.len(), 4);
+        assert_eq!(plan.pruned_tombstones, 1);
+        assert_eq!(plan.max_pruned_hlc, 500);
+        assert!(plan.keys_to_prune.contains(&tombstones[0]));
+        assert!(!plan.keys_to_prune.contains(&tombstones[1]));
+    }
+
+    #[test]
+    fn p2_4_disk_header_hlc_bitflip_is_rejected_on_read() {
+        let (dir, _guard) = unique_dir("hlc-flip");
+        let path = dir.join("node.slab");
+        let cfg = small_cfg(path.clone(), 4, 0);
+        let key = BlockKey::new(0x77, 0x88);
+        let payload = sample_payload(5);
+        {
+            let tier = NvmeTier::open(cfg.clone()).unwrap();
+            assert_eq!(
+                tier.write_batch(&[batch_item(key, &payload, 777)]).unwrap(),
+                1
+            );
+        }
+        // Flip DiskSlotHeader.hlc_ts in slot 0 (offset 32) to another valid
+        // timestamp without updating the index/WAL.
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.seek(SeekFrom::Start(32)).unwrap();
+            f.write_all(&778u64.to_le_bytes()).unwrap();
+            f.sync_all().unwrap();
+        }
+        let tier = NvmeTier::open(cfg).unwrap();
+        let mut buf = Vec::new();
+        let err = tier
+            .read_one(key, &mut buf)
+            .expect_err("on-disk hlc_ts bit-flip must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("hlc"),
+            "expected hlc mismatch error, got: {err}"
+        );
+        let err = tier
+            .read_batch(&[key])
+            .expect_err("batch read must reject hlc_ts bit-flip");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let err = tier
+            .read_batch_verify(&[key], &mut Vec::new())
+            .expect_err("batch verify must reject hlc_ts bit-flip");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

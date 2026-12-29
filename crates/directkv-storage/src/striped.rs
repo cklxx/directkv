@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 use directkv_core::BlockKey;
 
 use crate::nvme_tier::{
-    NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeStats, NvmeTier, SpillWriteResult,
+    NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeDeleteOutcome, NvmeStats, NvmeTier,
+    SpillWriteResult,
 };
 
 pub struct NvmeStripedTier {
@@ -281,6 +282,10 @@ impl NvmeBackend for NvmeStripedTier {
         self.tiers[self.placement_disk(key)].delete(key, hlc_ts)
     }
 
+    fn delete_with_outcome(&self, key: BlockKey, hlc_ts: u64) -> io::Result<NvmeDeleteOutcome> {
+        self.tiers[self.placement_disk(key)].delete_with_outcome(key, hlc_ts)
+    }
+
     fn contains(&self, key: BlockKey) -> bool {
         self.tiers[self.placement_disk(key)].contains(key)
     }
@@ -339,6 +344,7 @@ impl NvmeBackend for NvmeStripedTier {
             agg.stored_keys += s.stored_keys;
             agg.compact_errors += s.compact_errors;
             agg.slot_evictions += s.slot_evictions;
+            agg.tombstone_prunes += s.tombstone_prunes;
         }
         agg
     }

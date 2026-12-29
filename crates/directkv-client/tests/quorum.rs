@@ -8,6 +8,15 @@ use directkv_core::BlockKey;
 use directkv_node::{DirectKvNode, NodeConfig};
 use std::sync::atomic::Ordering;
 
+fn near_future_hlc() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos() as u64;
+    now_ns.saturating_add(60 * 1_000_000_000)
+}
+
 fn start_node(node_id: u32, seeds: Vec<SocketAddr>) -> DirectKvNode {
     let mut cfg = NodeConfig::local_default(node_id, 32, 4096);
     cfg.control_addr = "127.0.0.1:0".parse().unwrap();
@@ -212,7 +221,7 @@ fn read_quorum_counts_tombstone_responses_and_repairs_without_resurrection() {
     let ring = client.ring_snapshot();
     let replicas = ring.preference_list(key, 2);
     assert_eq!(replicas.len, 2);
-    let tomb_ts = u64::MAX - 7;
+    let tomb_ts = near_future_hlc();
     let tomb_node = nodes
         .iter()
         .find(|n| n.node_id == replicas.ids[0])
@@ -386,7 +395,7 @@ fn quorum_read_does_not_resurrect_deleted_key_after_tombstone_gc_pruning() {
         .iter()
         .find(|n| n.node_id == replicas.ids[1])
         .expect("replica 1");
-    let tomb_ts = u64::MAX - 100;
+    let tomb_ts = near_future_hlc();
     // Delete on one replica only, then prune its tombstone key-state via GC.
     // The other replica still holds the older live value.
     assert!(tomb_node.storage.delete(key, tomb_ts).unwrap());
@@ -495,6 +504,78 @@ fn audit99_unrelated_gc_floor_does_not_delete_live_key_on_other_replica() {
     assert_eq!(got.hlc_ts, 100);
     assert_eq!(live_node.storage.tombstone_ts(key), None);
     assert_eq!(gc_node.storage.tombstone_ts(key), None);
+    client.shutdown();
+}
+
+#[test]
+fn pruned_older_tombstone_with_higher_global_floor_does_not_fail_quorum_read() {
+    let node1 = start_node(1, Vec::new());
+    let seed = node1.control_addr();
+    let node2 = start_node(2, vec![seed]);
+    let nodes = [node1, node2];
+
+    let mut cfg = ClientConfig::new(vec![seed]);
+    cfg.replication_factor = 2;
+    cfg.write_quorum = 2;
+    cfg.read_quorum = 2;
+    cfg.transport_mode = TransportMode::TcpOnly;
+    let client = DirectKvClient::connect(cfg).expect("client connect");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while client.alive_nodes() < 2 && Instant::now() < deadline {
+        let _ = client.refresh_topology();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(client.alive_nodes(), 2);
+
+    let key = BlockKey::from_bytes(990, b"audit114-pruned-tombstone-floor");
+    let other = BlockKey::from_bytes(991, b"audit114-unrelated-floor");
+    let payload = vec![0x5Du8; 512];
+    let ring = client.ring_snapshot();
+    let replicas = ring.preference_list(key, 2);
+    assert_eq!(replicas.len, 2);
+    let live_node = nodes
+        .iter()
+        .find(|n| n.node_id == replicas.ids[0])
+        .expect("replica A");
+    let gc_node = nodes
+        .iter()
+        .find(|n| n.node_id == replicas.ids[1])
+        .expect("replica B");
+
+    // Replica B: pruned tombstone K@150 plus unrelated delete X@500 whose GC
+    // advances the global floor to 500 while preserving K's exact tombstone
+    // HLC 150. Replica A holds live K@300.
+    assert!(!gc_node.storage.delete(key, 150).unwrap());
+    assert!(
+        gc_node
+            .storage
+            .put(other, &vec![0x7Au8; 256], None, 400)
+            .unwrap()
+            .applied
+    );
+    assert!(gc_node.storage.delete(other, 500).unwrap());
+    assert!(gc_node.storage.gc_key_states_with_cap(0) >= 1);
+    assert_eq!(gc_node.storage.gc_floor_hlc(), 500);
+    assert_eq!(gc_node.storage.exact_tombstone_hlc(key), 150);
+    assert!(
+        live_node
+            .storage
+            .put(key, &payload, None, 300)
+            .unwrap()
+            .applied
+    );
+
+    // Repair of B at HLC 300 is rejected only by B's global floor 500; B's
+    // older pruned tombstone HLC 150 must NOT be reported as a conflict and
+    // the already-established quorum read must return K@300 cleanly.
+    let mut out = vec![0xAAu8; 16];
+    let res = client
+        .get_quorum_with_repair(key, &mut out)
+        .expect("older pruned tombstone must not fail quorum read")
+        .expect("live K@300 must be returned");
+    assert_eq!(out, payload);
+    assert_eq!(res.hlc_ts, 300);
+    assert_eq!(live_node.storage.tombstone_ts(key), None);
     client.shutdown();
 }
 
@@ -719,7 +800,7 @@ fn tombstone_repair_treats_delete_not_found_with_matching_tombstone_as_success()
         .iter()
         .find(|n| n.node_id == replicas.ids[1])
         .expect("replica 1 node");
-    let tomb_ts = u64::MAX - 11;
+    let tomb_ts = near_future_hlc();
     // Winning replica has a tombstone but no value; the other replica has
     // neither key nor tombstone (NotFound hlc=0). Repairing the other replica
     // with Delete at tomb_ts sets its tombstone but returns NotFound + matching

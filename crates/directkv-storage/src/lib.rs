@@ -8,7 +8,9 @@ pub use index_log::{
     encode_record, log_path_for, parse_record, snapshot_path_for, IndexLog, IndexRecord,
     SnapshotEntry, INDEX_RECORD_LEN,
 };
-pub use nvme_tier::{NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeStats, NvmeTier, PAYLOAD_OFFSET};
+pub use nvme_tier::{
+    NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeDeleteOutcome, NvmeStats, NvmeTier, PAYLOAD_OFFSET,
+};
 pub use striped::NvmeStripedTier;
 
 /// HLC timestamps are 64-bit nanosecond wall-clock values. `0` is reserved as

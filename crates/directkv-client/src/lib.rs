@@ -531,8 +531,18 @@ impl DirectKvClient {
             {
                 Ok(resp) => match DataStatus::from_u16(resp.status) {
                     DataStatus::Ok => {
-                        acks += 1;
-                        self.put_hint(key, node_id, resp.slot_idx);
+                        if resp.payload_crc32c != payload_crc {
+                            last_err = Some(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "node {} returned mismatched payload CRC {:#x} (expected {:#x})",
+                                    node_id, resp.payload_crc32c, payload_crc
+                                ),
+                            ));
+                        } else {
+                            acks += 1;
+                            self.put_hint(key, node_id, resp.slot_idx);
+                        }
                     }
                     DataStatus::Stale => {
                         saw_stale = true;
@@ -1015,16 +1025,18 @@ impl DirectKvClient {
                                 self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
                             }
                             DataStatus::Stale => {
-                                if resp.hlc_ts == 0 {
+                                if resp.hlc_ts == 0 || resp.hlc_ts < best_hlc {
                                     // Rejected solely by the replica's global
-                                    // GC floor on a key with no retained
-                                    // per-key state/tombstone. The quorum
+                                    // GC floor, or its retained per-key
+                                    // state/tombstone is older than the best
+                                    // HLC we are repairing with. The quorum
                                     // read is already established: treat this
                                     // repair as a best-effort skip instead of
                                     // failing the read or deleting live data.
                                 } else {
                                     // Exact per-key tombstone/newer version
-                                    // conflict: fail closed.
+                                    // conflict at or above the winning HLC:
+                                    // fail closed.
                                     return Err(io::Error::new(
                                         io::ErrorKind::InvalidData,
                                         format!(
@@ -2795,6 +2807,22 @@ mod tests {
             drop(client);
             h1.join().unwrap();
         }
+    }
+
+    #[test]
+    fn put_rejects_ok_response_with_mismatched_payload_crc() {
+        let ops: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // Fake node replies DataStatus::Ok with payload_crc32c = 0 for Put.
+        let (n1, h1) = spawn_fake_data_node(1, FakeGetReply::NotFound { hlc: 0 }, ops);
+        let client = fake_quorum_client(vec![n1]);
+        let key = BlockKey::from_bytes(955, b"put-crc-mismatch");
+        let payload = vec![0xABu8; 32];
+        let err = client
+            .put(key, &payload)
+            .expect_err("Ok PUT response with mismatched payload CRC must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        drop(client);
+        h1.join().unwrap();
     }
 
     #[test]
