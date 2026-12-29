@@ -49,6 +49,13 @@ pub const MAX_ACK_REPLIES_PER_SEC: u32 = 32;
 /// membership table. Stops an unauthenticated sender from filling all member
 /// slots with self-admitted `Ping` descriptors.
 pub const MAX_NEW_MEMBER_ADMISSIONS_PER_SEC: u32 = 32;
+/// Maximum number of brand-new member descriptors an inbound `Ack` may admit
+/// in a single packet. Even an authenticated/verified sender cannot drain the
+/// whole per-second admission budget with one maximal Ack, so a couple of Acks
+/// can never fill `MAX_MEMBERS` or poison consistent-hash rings.
+pub const MAX_NEW_MEMBERS_PER_ACK: usize = MAX_NEW_MEMBER_ADMISSIONS_PER_SEC as usize;
+/// Bound on the retained outbound-handshake verified-peer address set.
+const MAX_VERIFIED_PEERS: usize = crate::membership::MAX_MEMBERS * 2;
 /// Additional per-config-cluster-member Ack allowance for peers whose
 /// endpoint was verified by an outbound `Ping -> Ack` round trip (or is a
 /// configured seed). Keeps 16+ node clusters and their bootstrap seed from
@@ -117,7 +124,11 @@ struct GossipState {
     /// (helper addr, seq) -> (expected target node_id, sent_at).
     pending_relays: HashMap<(SocketAddr, u64), (u32, Instant)>,
     snapshot_rate: RateWindow,
+    /// Global per-second cap for Ack replies to unverified sources.
     ack_rate: RateWindow,
+    /// Separate global per-second budget for verified member / trusted seed
+    /// Ack replies so exempt cluster traffic never starves unverified nodes.
+    member_ack_rate: RateWindow,
     admission_rate: RateWindow,
     pingreq_rate: RateWindow,
     source_ping_rate: HashMap<SocketAddr, SourceRate>,
@@ -144,6 +155,7 @@ impl GossipState {
             pending_relays: HashMap::new(),
             snapshot_rate: RateWindow::new(MAX_SNAPSHOT_RESPONSES_PER_SEC),
             ack_rate: RateWindow::new(MAX_ACK_REPLIES_PER_SEC),
+            member_ack_rate: RateWindow::new(MAX_ACK_REPLIES_PER_SEC),
             admission_rate: RateWindow::new(MAX_NEW_MEMBER_ADMISSIONS_PER_SEC),
             pingreq_rate: RateWindow::new(MAX_PINGREQ_PER_SEC),
             source_ping_rate: HashMap::new(),
@@ -205,29 +217,96 @@ impl GossipState {
     }
 
     /// True when `src` is allowed the cluster-scaled Ack allowance: a
-    /// configured seed, or a peer verified via a completed outbound Ping->Ack
-    /// handshake that is still a live (non-evicted/non-Dead) member.
+    /// configured seed or a peer verified via a completed outbound Ping->Ack
+    /// handshake, BUT only while that endpoint is still a live (non-Dead)
+    /// member. Dead/evicted/spoofed seed sources never earn the exemption.
     fn is_ack_exempt(
         &self,
         src: SocketAddr,
         owner: Option<&NodeDescriptor>,
         is_known_member: bool,
     ) -> bool {
-        if self.trusted_seeds.contains(&src) {
-            return true;
+        let live_member = is_known_member && owner.is_some_and(|m| m.status != NodeStatus::Dead);
+        live_member && (self.trusted_seeds.contains(&src) || self.verified_peers.contains(&src))
+    }
+
+    /// Record a peer whose control endpoint completed an outbound Ping->Ack
+    /// round trip, bounding the retained set even before the next sweep.
+    fn record_verified_peer(&mut self, src: SocketAddr) {
+        if !self.verified_peers.contains(&src) && self.verified_peers.len() >= MAX_VERIFIED_PEERS {
+            if let Some(victim) = self.verified_peers.iter().next().copied() {
+                self.verified_peers.remove(&victim);
+            }
         }
-        self.verified_peers.contains(&src)
-            && is_known_member
-            && owner.is_some_and(|m| m.status != NodeStatus::Dead)
+        self.verified_peers.insert(src);
+    }
+
+    /// Retain only verified addresses backed by a live (non-Dead) membership
+    /// entry, respecting the hard cap on the retained set.
+    fn prune_verified_peers(&mut self, membership: &MembershipTable) {
+        self.verified_peers.retain(|addr| {
+            membership
+                .member_by_control_addr(*addr)
+                .is_some_and(|m| m.status != NodeStatus::Dead)
+        });
+        if self.verified_peers.len() > MAX_VERIFIED_PEERS {
+            let excess = self.verified_peers.len() - MAX_VERIFIED_PEERS;
+            let victims: Vec<SocketAddr> =
+                self.verified_peers.iter().take(excess).copied().collect();
+            for victim in victims {
+                self.verified_peers.remove(&victim);
+            }
+        }
+    }
+
+    /// Drop per-source rate buckets that are past their one-second window so
+    /// stale entries never permanently occupy the bounded bucket table.
+    fn prune_stale_source_buckets(&mut self, now: Instant) {
+        self.source_ping_rate
+            .retain(|_, b| now.saturating_duration_since(b.window.window_start) < RATE_WINDOW);
+        self.source_snapshot_rate
+            .retain(|_, b| now.saturating_duration_since(b.window.window_start) < RATE_WINDOW);
+    }
+
+    /// Filter inbound `Ack` member descriptors: known members pass through,
+    /// while every previously-unknown `node_id` must consume a token from the
+    /// global admission rate and respect the per-Ack new-admission cap.
+    fn filter_ack_members(
+        &mut self,
+        membership: &MembershipTable,
+        members: Vec<NodeDescriptor>,
+        now: Instant,
+    ) -> Vec<NodeDescriptor> {
+        let mut out = Vec::with_capacity(members.len());
+        let mut seen_unknown: HashSet<u32> = HashSet::new();
+        let mut new_admitted = 0usize;
+        for m in members {
+            if membership.member_by_node_id(m.node_id).is_some() {
+                out.push(m);
+                continue;
+            }
+            if !seen_unknown.insert(m.node_id) {
+                continue;
+            }
+            if new_admitted >= MAX_NEW_MEMBERS_PER_ACK || !self.admission_rate.allow(now) {
+                continue;
+            }
+            new_admitted += 1;
+            out.push(m);
+        }
+        out
     }
 
     /// Bounded per-source rate limit for inbound `Ping` handling / `Ack` replies.
+    /// Trusted seed endpoints are privileged for bucket reclamation too, so a
+    /// flood of fresh unauthenticated buckets cannot lock a seed out.
     fn allow_ping_from(&mut self, src: SocketAddr, now: Instant, is_known_member: bool) -> bool {
+        let privileged = is_known_member || self.trusted_seeds.contains(&src);
         Self::allow_source(
             &mut self.source_ping_rate,
             src,
             now,
-            is_known_member,
+            privileged,
             MAX_PINGS_PER_SOURCE_PER_SEC,
         )
     }
@@ -413,6 +492,11 @@ impl GossipAgent {
                                 send_ctrl_bytes(&sock, &ping_bytes, seed);
                             }
                         }
+
+                        // Prune stale source buckets and verified-peer
+                        // handshake entries whose membership is gone/Dead.
+                        state.prune_stale_source_buckets(Instant::now());
+                        state.prune_verified_peers(&m_arc);
 
                         // Failure detection + SWIM indirect PingReq for newly suspected peers
                         let newly_suspected = m_arc.sweep_timeouts();
@@ -633,15 +717,18 @@ fn handle_control_msg(
                 }
             }
             let now = Instant::now();
-            if !state.allow_ping_from(src, now, is_known_member) {
+            // Rate-limit brand-new member admission BEFORE touching the
+            // per-source bucket map or mutating membership: an unauthenticated
+            // sender must not be able to fill member slots, earn privileges, or
+            // permanently allocate source buckets by flooding unique
+            // self-admitting Ping descriptors. Configured bootstrap seeds are
+            // exempt from the admission gate (still bounded per-source below).
+            let is_new_member = membership.member_by_node_id(from_id).is_none() && owner.is_none();
+            let trusted_seed = state.trusted_seeds.contains(&src);
+            if is_new_member && !trusted_seed && !state.admission_rate.allow(now) {
                 return;
             }
-            // Rate-limit brand-new member admission BEFORE mutating the
-            // membership table: an unauthenticated sender must not be able to
-            // fill member slots (or earn member-only privileges) by flooding
-            // unique self-admitting Ping descriptors.
-            let is_new_member = membership.member_by_node_id(from_id).is_none() && owner.is_none();
-            if is_new_member && !state.admission_rate.allow(now) {
+            if !state.allow_ping_from(src, now, is_known_member) {
                 return;
             }
             // Never let an unrelated control endpoint hijack an existing
@@ -663,15 +750,23 @@ fn handle_control_msg(
             // allowance; a self-admitted inbound Ping never earns an unbounded
             // exemption. Applied after accepting the direct Ping so liveness
             // still advances, before constructing/sending Ack.
-            let ack_limit = if state.is_ack_exempt(src, owner.as_ref(), is_known_member) {
+            let owner_after = membership.member_by_control_addr(src);
+            let is_known_after = owner_after
+                .as_ref()
+                .is_some_and(|m| m.status != NodeStatus::Dead);
+            let exempt = state.is_ack_exempt(src, owner_after.as_ref(), is_known_after);
+            let ack_allowed = if exempt {
                 let cluster_members = membership.alive_member_count().max(1) as u32;
-                MAX_ACK_REPLIES_PER_SEC.saturating_add(
+                let ack_limit = MAX_ACK_REPLIES_PER_SEC.saturating_add(
                     MAX_MEMBER_ACK_REPLIES_PER_MEMBER_PER_SEC.saturating_mul(cluster_members),
-                )
+                );
+                // Exempt cluster traffic uses its own budget so it can never
+                // starve unverified/new-node Ack replies.
+                state.member_ack_rate.allow_with_limit(now, ack_limit)
             } else {
-                MAX_ACK_REPLIES_PER_SEC
+                state.ack_rate.allow(now)
             };
-            if !state.ack_rate.allow_with_limit(now, ack_limit) {
+            if !ack_allowed {
                 return;
             }
             // Always Ack (even when the descriptor was rejected) so a restarted
@@ -693,6 +788,11 @@ fn handle_control_msg(
             members,
             ..
         } => {
+            // Fail closed on an oversized inbound Ack member list before
+            // consuming pending-probe state or mutating membership.
+            if members.len() > MAX_ACK_MEMBERS {
+                return;
+            }
             let src_owner = membership.member_by_control_addr(src);
             // Relayed Ack answering one of our outbound PingReq probes: the
             // helper must be a known member endpoint and the Ack's from_id must
@@ -702,6 +802,8 @@ fn handle_control_msg(
                 if src_owner.is_some() && from_id == expected_target {
                     state.pending_relays.remove(&(src, seq));
                     membership.mark_heard(from_id);
+                    let now = Instant::now();
+                    let members = state.filter_ack_members(membership, members, now);
                     membership.merge_members(members, None);
                 }
                 return;
@@ -727,9 +829,11 @@ fn handle_control_msg(
             if had_outbound {
                 // A matching Ack to our outbound Ping proves the endpoint is
                 // reachable and answers as the claimed node identity.
-                state.verified_peers.insert(src);
+                state.record_verified_peer(src);
             }
             membership.mark_heard(from_id);
+            let now = Instant::now();
+            let members = state.filter_ack_members(membership, members, now);
             membership.merge_members(members, Some(from_id));
             // Relay liveness to the requester if this Ack answers an indirect PingReq.
             let pending_key = (src, seq);
@@ -2416,5 +2520,368 @@ mod tests {
         }
         first.shutdown();
         restarted.shutdown();
+    }
+    #[test]
+    fn oversized_inbound_ack_is_rejected_on_direct_and_relayed_paths() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let helper_addr: SocketAddr = "127.0.0.1:48001".parse().unwrap();
+        assert!(table.merge_member(desc(2, helper_addr), false));
+        let mut state = GossipState::new();
+        let too_many: Vec<NodeDescriptor> = (100..100 + MAX_ACK_MEMBERS as u32 + 1)
+            .map(|id| desc(id, format!("127.0.0.1:{}", 12000 + id).parse().unwrap()))
+            .collect();
+        assert_eq!(too_many.len(), MAX_ACK_MEMBERS + 1);
+
+        // Direct path.
+        state.insert_pending_outbound(helper_addr, 7, Instant::now());
+        let direct = ControlMsg::Ack {
+            from_id: 2,
+            seq: 7,
+            epoch: 1,
+            members: too_many.clone(),
+        };
+        handle_control_msg(&sock, &table, helper_addr, direct, &mut state);
+        assert!(
+            !table
+                .ring_snapshot()
+                .nodes
+                .values()
+                .any(|m| m.node_id >= 100),
+            "oversized direct Ack must not admit members"
+        );
+        assert_eq!(
+            state.pending_outbound.len(),
+            1,
+            "rejected oversized Ack must not consume pending outbound state"
+        );
+
+        // Relayed path.
+        state.insert_pending_relay(helper_addr, 9, 2, Instant::now());
+        let relayed = ControlMsg::Ack {
+            from_id: 2,
+            seq: 9,
+            epoch: 1,
+            members: too_many,
+        };
+        handle_control_msg(&sock, &table, helper_addr, relayed, &mut state);
+        assert!(
+            !table
+                .ring_snapshot()
+                .nodes
+                .values()
+                .any(|m| m.node_id >= 100),
+            "oversized relayed Ack must not admit members"
+        );
+        assert_eq!(
+            state.pending_relays.len(),
+            1,
+            "rejected oversized relayed Ack must not consume pending relay state"
+        );
+    }
+
+    #[test]
+    fn inbound_ack_admission_is_per_ack_and_globally_rate_limited() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let helper_addr: SocketAddr = "127.0.0.1:48101".parse().unwrap();
+        assert!(table.merge_member(desc(2, helper_addr), false));
+        let mut state = GossipState::new();
+
+        let send_ack =
+            |state: &mut GossipState, table: &MembershipTable, seq: u64, base_id: u32| {
+                let members: Vec<NodeDescriptor> = (0..MAX_ACK_MEMBERS as u32)
+                    .map(|i| {
+                        let id = base_id + i;
+                        desc(id, format!("127.0.0.1:{}", 12000 + id).parse().unwrap())
+                    })
+                    .collect();
+                state.insert_pending_outbound(helper_addr, seq, Instant::now());
+                let ack = ControlMsg::Ack {
+                    from_id: 2,
+                    seq,
+                    epoch: 1,
+                    members,
+                };
+                handle_control_msg(&sock, table, helper_addr, ack, state);
+            };
+
+        // First maximal Ack admits at most the per-Ack cap even though plenty
+        // of global admission budget remains.
+        send_ack(&mut state, &table, 1, 100);
+        let after_first = table.ring_snapshot().nodes.len() - 2;
+        assert_eq!(
+            after_first, MAX_NEW_MEMBERS_PER_ACK,
+            "one Ack must not admit more than MAX_NEW_MEMBERS_PER_ACK new members"
+        );
+
+        // Repeated Acks cannot bypass the global admission budget.
+        send_ack(&mut state, &table, 2, 200);
+        send_ack(&mut state, &table, 3, 300);
+        let admitted = table.ring_snapshot().nodes.len() - 2;
+        assert_eq!(
+            admitted, MAX_NEW_MEMBER_ADMISSIONS_PER_SEC as usize,
+            "inbound Ack member admission must be charged against admission_rate"
+        );
+        assert!(admitted < crate::membership::MAX_MEMBERS);
+    }
+
+    #[test]
+    fn relayed_ack_member_admission_is_rate_limited() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let helper_addr: SocketAddr = "127.0.0.1:48102".parse().unwrap();
+        assert!(table.merge_member(desc(2, helper_addr), false));
+        let mut state = GossipState::new();
+        let now = Instant::now();
+        for _ in 0..MAX_NEW_MEMBER_ADMISSIONS_PER_SEC {
+            assert!(state.admission_rate.allow(now));
+        }
+        state.insert_pending_relay(helper_addr, 5, 2, now);
+        let ack = ControlMsg::Ack {
+            from_id: 2,
+            seq: 5,
+            epoch: 1,
+            members: vec![desc(77, "127.0.0.1:48177".parse().unwrap())],
+        };
+        handle_control_msg(&sock, &table, helper_addr, ack, &mut state);
+        assert!(
+            table.ring_snapshot().get_node(77).is_none(),
+            "relayed Ack must not bypass admission_rate for unknown members"
+        );
+        assert!(state.pending_relays.is_empty());
+    }
+
+    #[test]
+    fn trusted_seed_ping_bypasses_saturated_admission_and_recycles_stale_buckets() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let seed_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        seed_sock
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let seed_addr = seed_sock.local_addr().unwrap();
+        let table = MembershipTable::new(
+            desc(1, server.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let mut state = GossipState::new();
+        state.trusted_seeds.insert(seed_addr);
+        let now = Instant::now();
+        for _ in 0..MAX_NEW_MEMBER_ADMISSIONS_PER_SEC {
+            assert!(state.admission_rate.allow(now));
+        }
+        assert!(!state.admission_rate.allow(now), "admission rate saturated");
+        // Fill the source-bucket table with stale entries that must be recycled.
+        let stale_now = now - Duration::from_secs(10);
+        for i in 0..MAX_SOURCE_RATE_BUCKETS {
+            let addr: SocketAddr = format!("127.0.0.1:{}", 10000 + i).parse().unwrap();
+            state.source_ping_rate.insert(
+                addr,
+                SourceRate {
+                    window: RateWindow {
+                        window_start: stale_now,
+                        count: 1,
+                        limit: MAX_PINGS_PER_SOURCE_PER_SEC,
+                    },
+                    known_member: false,
+                },
+            );
+        }
+        let ping = ControlMsg::Ping {
+            from_id: 42,
+            seq: 1,
+            epoch: 0,
+            sender_desc: desc(42, seed_addr),
+        };
+        handle_control_msg(&server, &table, seed_addr, ping, &mut state);
+        assert!(
+            table
+                .ring_snapshot()
+                .get_node(42)
+                .is_some_and(|d| d.status == NodeStatus::Alive),
+            "configured seed must be admitted even when admission_rate is saturated"
+        );
+        assert!(state.source_ping_rate.contains_key(&seed_addr));
+        assert_eq!(
+            state.source_ping_rate.len(),
+            1,
+            "stale source buckets must be recycled"
+        );
+        let mut buf = [0u8; 2048];
+        let (n, _) = seed_sock
+            .recv_from(&mut buf)
+            .expect("trusted seed must still receive Ack");
+        assert!(matches!(
+            ControlMsg::decode(&buf[..n]).unwrap(),
+            ControlMsg::Ack { .. }
+        ));
+    }
+
+    #[test]
+    fn admission_rejected_ping_does_not_create_source_bucket() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, server.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let mut state = GossipState::new();
+        let now = Instant::now();
+        for _ in 0..MAX_NEW_MEMBER_ADMISSIONS_PER_SEC {
+            assert!(state.admission_rate.allow(now));
+        }
+        let attacker: SocketAddr = "127.0.0.1:55551".parse().unwrap();
+        let ping = ControlMsg::Ping {
+            from_id: 77,
+            seq: 1,
+            epoch: 0,
+            sender_desc: desc(77, attacker),
+        };
+        handle_control_msg(&server, &table, attacker, ping, &mut state);
+        assert!(table.ring_snapshot().get_node(77).is_none());
+        assert!(
+            !state.source_ping_rate.contains_key(&attacker),
+            "admission-rejected unauthenticated Ping must not allocate a source bucket"
+        );
+    }
+
+    #[test]
+    fn exempt_member_ping_burst_does_not_starve_new_node_ack() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let known = UdpSocket::bind("127.0.0.1:0").unwrap();
+        known.set_nonblocking(true).unwrap();
+        let known_src = known.local_addr().unwrap();
+        let newcomer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        newcomer
+            .set_read_timeout(Some(Duration::from_millis(400)))
+            .unwrap();
+        let newcomer_src = newcomer.local_addr().unwrap();
+        let table = MembershipTable::new(
+            desc(1, server.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        assert!(table.merge_member(desc(2, known_src), false));
+        let mut state = GossipState::new();
+        state.record_verified_peer(known_src);
+        for seq in 1..=100u64 {
+            let msg = ControlMsg::Ping {
+                from_id: 2,
+                seq,
+                epoch: 0,
+                sender_desc: desc(2, known_src),
+            };
+            handle_control_msg(&server, &table, known_src, msg, &mut state);
+        }
+        let mut buf = [0u8; 4096];
+        let mut known_replies = 0usize;
+        while let Ok((n, _)) = known.recv_from(&mut buf) {
+            if matches!(
+                ControlMsg::decode(&buf[..n]).unwrap(),
+                ControlMsg::Ack { .. }
+            ) {
+                known_replies += 1;
+            }
+        }
+        assert_eq!(
+            known_replies, 100,
+            "verified member burst should use its separate exempt Ack budget"
+        );
+        let new_msg = ControlMsg::Ping {
+            from_id: 100,
+            seq: 1,
+            epoch: 0,
+            sender_desc: desc(100, newcomer_src),
+        };
+        handle_control_msg(&server, &table, newcomer_src, new_msg, &mut state);
+        let (n, _) = newcomer
+            .recv_from(&mut buf)
+            .expect("exempt member burst must not suppress a new node's Ack reply");
+        assert!(matches!(
+            ControlMsg::decode(&buf[..n]).unwrap(),
+            ControlMsg::Ack { .. }
+        ));
+    }
+
+    #[test]
+    fn trusted_seed_ack_exemption_requires_live_non_dead_member() {
+        let alive_addr: SocketAddr = "127.0.0.1:48201".parse().unwrap();
+        let dead_addr: SocketAddr = "127.0.0.1:48202".parse().unwrap();
+        let absent_addr: SocketAddr = "127.0.0.1:48203".parse().unwrap();
+        let mut state = GossipState::new();
+        state.trusted_seeds.insert(alive_addr);
+        state.trusted_seeds.insert(dead_addr);
+        state.trusted_seeds.insert(absent_addr);
+        let alive = desc(2, alive_addr);
+        let mut dead = desc(3, dead_addr);
+        dead.status = NodeStatus::Dead;
+        assert!(state.is_ack_exempt(alive_addr, Some(&alive), true));
+        assert!(
+            !state.is_ack_exempt(dead_addr, Some(&dead), false),
+            "Dead seed must not earn authenticated Ack exemption"
+        );
+        assert!(
+            !state.is_ack_exempt(dead_addr, Some(&dead), true),
+            "Dead owner must not earn authenticated Ack exemption"
+        );
+        assert!(
+            !state.is_ack_exempt(absent_addr, None, false),
+            "evicted seed must not earn authenticated Ack exemption"
+        );
+        assert!(
+            !state.is_ack_exempt(absent_addr, None, true),
+            "missing owner descriptor must not earn authenticated Ack exemption"
+        );
+    }
+
+    #[test]
+    fn gossip_sweep_prunes_verified_peers_and_caps_retained_set() {
+        let alive_addr: SocketAddr = "127.0.0.1:48301".parse().unwrap();
+        let dead_addr: SocketAddr = "127.0.0.1:48302".parse().unwrap();
+        let evicted_addr: SocketAddr = "127.0.0.1:48303".parse().unwrap();
+        let table = MembershipTable::new(
+            desc(1, "127.0.0.1:48300".parse().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        assert!(table.merge_member(desc(2, alive_addr), false));
+        assert!(table.merge_member(desc(3, dead_addr), false));
+        let mut dead = desc(3, dead_addr);
+        dead.status = NodeStatus::Dead;
+        assert!(table.merge_member(dead, false));
+        let mut state = GossipState::new();
+        state.verified_peers.insert(alive_addr);
+        state.verified_peers.insert(dead_addr);
+        state.verified_peers.insert(evicted_addr);
+        state.prune_verified_peers(&table);
+        assert!(state.verified_peers.contains(&alive_addr));
+        assert!(!state.verified_peers.contains(&dead_addr));
+        assert!(!state.verified_peers.contains(&evicted_addr));
+        assert_eq!(state.verified_peers.len(), 1);
+
+        let mut state = GossipState::new();
+        for i in 0..(MAX_VERIFIED_PEERS + 100) {
+            let addr: SocketAddr = format!("127.0.0.1:{}", 1024 + i).parse().unwrap();
+            state.record_verified_peer(addr);
+        }
+        assert!(
+            state.verified_peers.len() <= MAX_VERIFIED_PEERS,
+            "verified_peers must be hard-capped: {} > {}",
+            state.verified_peers.len(),
+            MAX_VERIFIED_PEERS
+        );
     }
 }

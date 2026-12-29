@@ -85,13 +85,9 @@ pub trait NvmeBackend: Send + Sync {
     /// never silently deleted from the in-flight spill map.
     fn write_spill_batch(&self, items: &[NvmeBatchItem<'_>]) -> SpillWriteResult;
     fn read_one(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<Option<(u32, u64)>>;
-    fn delete(&self, key: BlockKey, hlc_ts: u64) -> io::Result<bool>;
-    /// Distinguishes floor rejection from durable deletion. Default preserves
-    /// legacy bool semantics for simple/test backends.
-    fn delete_with_outcome(&self, key: BlockKey, hlc_ts: u64) -> io::Result<NvmeDeleteOutcome> {
-        let had_live = self.delete(key, hlc_ts)?;
-        Ok(NvmeDeleteOutcome::Deleted { had_live })
-    }
+    /// Durable delete returning an explicit outcome so callers can distinguish
+    /// a floor-rejected no-op from a durable tombstone or stale duplicate.
+    fn delete_with_outcome(&self, key: BlockKey, hlc_ts: u64) -> io::Result<NvmeDeleteOutcome>;
     fn stats(&self) -> NvmeStats;
     fn contains(&self, key: BlockKey) -> bool;
     /// Persisted LWW state for every known key: `(key, last_hlc, tombstone_ts)`.
@@ -128,9 +124,6 @@ impl NvmeBackend for NvmeTier {
     }
     fn read_one(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<Option<(u32, u64)>> {
         NvmeTier::read_one(self, key, out_buf)
-    }
-    fn delete(&self, key: BlockKey, hlc_ts: u64) -> io::Result<bool> {
-        NvmeTier::delete(self, key, hlc_ts)
     }
     fn delete_with_outcome(&self, key: BlockKey, hlc_ts: u64) -> io::Result<NvmeDeleteOutcome> {
         NvmeTier::delete_with_outcome(self, key, hlc_ts)
@@ -1852,16 +1845,9 @@ impl NvmeTier {
 
     /// Persist a deletion tombstone with `hlc_ts` before removing the key from
     /// the in-memory maps, so a restart cannot resurrect the block or accept a
-    /// stale put older than the tombstone.
-    pub fn delete(&self, key: BlockKey, hlc_ts: u64) -> io::Result<bool> {
-        match self.delete_with_outcome(key, hlc_ts)? {
-            NvmeDeleteOutcome::Deleted { had_live } => Ok(had_live),
-            NvmeDeleteOutcome::Stale | NvmeDeleteOutcome::FloorRejected => Ok(false),
-        }
-    }
-
-    /// Durable delete returning an explicit outcome so callers can distinguish
-    /// a floor-rejected no-op from a durable tombstone (or stale duplicate).
+    /// stale put older than the tombstone. Returns an explicit outcome so
+    /// callers can distinguish a floor-rejected no-op from a durable tombstone
+    /// (or stale duplicate).
     pub fn delete_with_outcome(&self, key: BlockKey, hlc_ts: u64) -> io::Result<NvmeDeleteOutcome> {
         if self.io_dead.load(Ordering::Acquire) {
             return Err(Self::io_dead_error());
@@ -2071,9 +2057,9 @@ mod tests {
                 hlc_ts: 3,
             }])
             .expect_err("poisoned tier must reject subsequent write_batch");
-            tier.delete(k0, 0)
+            tier.delete_with_outcome(k0, 0)
                 .expect_err("poisoned tier must reject subsequent delete on existing key");
-            tier.delete(k2, 0)
+            tier.delete_with_outcome(k2, 0)
                 .expect_err("poisoned tier must reject subsequent delete on missing key");
         }
 
@@ -2113,9 +2099,9 @@ mod tests {
 
         let owner = striped.placement_disk(key);
         striped.tier(owner).log.lock().faults.fail_append_sync = true;
-        striped
-            .delete(key, 20)
-            .expect_err("WAL tombstone I/O error must propagate through NvmeStripedTier::delete");
+        striped.delete_with_outcome(key, 20).expect_err(
+            "WAL tombstone I/O error must propagate through NvmeStripedTier::delete_with_outcome",
+        );
         assert!(striped.tier(owner).is_poisoned());
         assert!(
             striped.contains(key),
@@ -2308,9 +2294,15 @@ mod tests {
                 1
             );
             // Durable tombstone; snapshot records the tombstone marker + hlc.
-            assert!(tier.delete(key, high + 20).unwrap());
+            assert_eq!(
+                tier.delete_with_outcome(key, high + 20).unwrap(),
+                NvmeDeleteOutcome::Deleted { had_live: true }
+            );
             // Stale delete ignored.
-            assert!(!tier.delete(key, high + 5).unwrap());
+            assert_eq!(
+                tier.delete_with_outcome(key, high + 5).unwrap(),
+                NvmeDeleteOutcome::Stale
+            );
             // Stale put older than tombstone ignored.
             assert_eq!(
                 tier.write_batch(&[NvmeBatchItem {
@@ -2431,7 +2423,7 @@ mod tests {
                 .expect_err("io-dead tier must reject write_batch before eviction");
             assert!(err.to_string().contains("poisoned"));
             let err = tier
-                .delete(k0, 30)
+                .delete_with_outcome(k0, 30)
                 .expect_err("io-dead tier must reject delete");
             assert!(err.to_string().contains("poisoned"));
             assert!(tier.contains(k0), "live victim must remain indexed");
@@ -2472,7 +2464,7 @@ mod tests {
                 hlc_ts: 100 + i,
             }])
             .unwrap();
-            tier.delete(k, 500 + i).unwrap();
+            tier.delete_with_outcome(k, 500 + i).unwrap();
         }
         {
             let mut lww = tier.lww.lock();
@@ -2695,7 +2687,8 @@ mod tests {
             let runner = tier.clone();
             if hold_log {
                 let log_guard = tier.log.lock();
-                let handle = std::thread::spawn(move || runner.delete(k0, 20).map(|_| ()));
+                let handle =
+                    std::thread::spawn(move || runner.delete_with_outcome(k0, 20).map(|_| ()));
                 std::thread::sleep(Duration::from_millis(50));
                 tier.mark_io_dead();
                 drop(log_guard);
@@ -2709,7 +2702,8 @@ mod tests {
                 );
             } else {
                 let worker_guard = tier.worker.lock();
-                let handle = std::thread::spawn(move || runner.delete(k0, 20).map(|_| ()));
+                let handle =
+                    std::thread::spawn(move || runner.delete_with_outcome(k0, 20).map(|_| ()));
                 let deadline = Instant::now() + Duration::from_secs(2);
                 loop {
                     if tier.log.try_lock().is_none() {
@@ -2761,7 +2755,10 @@ mod tests {
                         .unwrap(),
                     1
                 );
-                assert!(tier.delete(victim, floor_hlc).unwrap());
+                assert_eq!(
+                    tier.delete_with_outcome(victim, floor_hlc).unwrap(),
+                    NvmeDeleteOutcome::Deleted { had_live: true }
+                );
 
                 {
                     let mut log = tier.log.lock();
@@ -2791,8 +2788,9 @@ mod tests {
                         .unwrap(),
                     0
                 );
-                assert!(
-                    !tier.delete(victim, floor_hlc).unwrap(),
+                assert_eq!(
+                    tier.delete_with_outcome(victim, floor_hlc).unwrap(),
+                    NvmeDeleteOutcome::FloorRejected,
                     "stale delete at floor must be rejected"
                 );
                 assert!(!tier.contains(victim));
@@ -2816,7 +2814,10 @@ mod tests {
                     .unwrap(),
                 0
             );
-            assert!(!reopened.delete(victim, floor_hlc).unwrap());
+            assert!(matches!(
+                reopened.delete_with_outcome(victim, floor_hlc).unwrap(),
+                NvmeDeleteOutcome::Stale | NvmeDeleteOutcome::FloorRejected
+            ));
             assert!(!reopened.contains(victim));
             let mut buf = Vec::new();
             assert!(reopened.read_one(victim, &mut buf).unwrap().is_none());
@@ -3206,7 +3207,7 @@ mod tests {
                 .expect_err("poison/zero write_batch HLC must be rejected");
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
             let err = tier
-                .delete(key, bad_hlc)
+                .delete_with_outcome(key, bad_hlc)
                 .expect_err("poison/zero delete HLC must be rejected");
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
@@ -3249,8 +3250,9 @@ mod tests {
         let (_, hlc) = tier.read_one(key, &mut buf).unwrap().unwrap();
         assert_eq!(hlc, 150);
         assert_eq!(buf, v2);
-        assert!(
-            tier.delete(key, 160).unwrap(),
+        assert_eq!(
+            tier.delete_with_outcome(key, 160).unwrap(),
+            NvmeDeleteOutcome::Deleted { had_live: true },
             "live pre-floor NVMe key must remain deletable"
         );
         assert!(!tier.contains(key));
@@ -3261,7 +3263,10 @@ mod tests {
             tier.write_batch(&[batch_item(absent, &v1, 150)]).unwrap(),
             0
         );
-        assert!(!tier.delete(absent, 150).unwrap());
+        assert_eq!(
+            tier.delete_with_outcome(absent, 150).unwrap(),
+            NvmeDeleteOutcome::FloorRejected
+        );
     }
 
     #[test]
@@ -3374,9 +3379,10 @@ mod tests {
         tier.write_batch(&[batch_item(k1, &payload, 20)]).unwrap();
         tier.set_lww_gc_cap_for_test(0);
         tier.inject_gc_floor_persist_failure_for_test();
-        assert!(
-            tier.delete(k0, 30)
+        assert_eq!(
+            tier.delete_with_outcome(k0, 30)
                 .expect("post-commit GC failure must not fail delete"),
+            NvmeDeleteOutcome::Deleted { had_live: true },
             "delete must report the committed tombstone"
         );
         assert!(!tier.contains(k0), "committed NVMe delete must stick");
@@ -3394,7 +3400,7 @@ mod tests {
         }
         // Subsequent mutations fail closed because the log is poisoned.
         let err = tier
-            .delete(k1, 40)
+            .delete_with_outcome(k1, 40)
             .expect_err("poisoned tier must reject later delete");
         assert!(err.to_string().contains("poisoned"));
 
@@ -3405,7 +3411,10 @@ mod tests {
         let a = BlockKey::new(0xA2, 1);
         let b = BlockKey::new(0xA2, 2);
         tier2.write_batch(&[batch_item(a, &payload, 10)]).unwrap();
-        assert!(tier2.delete(a, 20).unwrap());
+        assert_eq!(
+            tier2.delete_with_outcome(a, 20).unwrap(),
+            NvmeDeleteOutcome::Deleted { had_live: true }
+        );
         tier2.set_lww_gc_cap_for_test(0);
         tier2.inject_gc_floor_persist_failure_for_test();
         assert_eq!(
@@ -3446,7 +3455,10 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert!(tier.delete(victim, 200).unwrap());
+        assert_eq!(
+            tier.delete_with_outcome(victim, 200).unwrap(),
+            NvmeDeleteOutcome::Deleted { had_live: true }
+        );
 
         // Inject WAL append sync failure so persist_gc_floor fails.
         tier.log.lock().faults.fail_append_sync = true;
@@ -3508,7 +3520,10 @@ mod tests {
             NvmeDeleteOutcome::FloorRejected,
             "floor-only rejection on absent key must be distinguishable"
         );
-        assert!(!tier.delete(key, 150).unwrap());
+        assert_eq!(
+            tier.delete_with_outcome(key, 150).unwrap(),
+            NvmeDeleteOutcome::FloorRejected
+        );
         assert_eq!(tier.exact_tombstone_hlc(key), None);
         assert_eq!(
             tier.delete_with_outcome(key, 250).unwrap(),

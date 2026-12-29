@@ -278,10 +278,6 @@ impl NvmeBackend for NvmeStripedTier {
         self.tiers[self.placement_disk(key)].read_one(key, out_buf)
     }
 
-    fn delete(&self, key: BlockKey, hlc_ts: u64) -> io::Result<bool> {
-        self.tiers[self.placement_disk(key)].delete(key, hlc_ts)
-    }
-
     fn delete_with_outcome(&self, key: BlockKey, hlc_ts: u64) -> io::Result<NvmeDeleteOutcome> {
         self.tiers[self.placement_disk(key)].delete_with_outcome(key, hlc_ts)
     }

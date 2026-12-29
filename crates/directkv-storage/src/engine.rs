@@ -1043,12 +1043,23 @@ impl StorageEngine {
             NvmeDeleteOutcome::FloorRejected => {
                 // Durable NVMe refused to persist a below-floor tombstone on a
                 // key with no retained durable state. Mirror that by dropping
-                // any live in-memory copy/state WITHOUT fabricating an
+                // any live in-memory copy/state WITHOUT fabricating a NEW
                 // in-memory tombstone that would vanish on restart; the durable
-                // GC floor already fences stale resurrection.
+                // GC floor already fences stale resurrection. However, any
+                // exact per-key tombstone already retained in memory (either on
+                // the live KeyState or already pruned/preserved here) MUST stay
+                // authoritative so a repeated Delete at the same HLC cannot
+                // erase it and allow read-quorum resurrection of an older value.
+                let prior_tombstone = states.get(&key).and_then(|s| s.tombstone_ts);
+                let existing_pruned = self.pruned_tombstones.lock().get(&key).copied();
                 let had_live_state = states.get(&key).is_some_and(|s| s.tombstone_ts.is_none());
                 states.remove(&key);
-                self.pruned_tombstones.lock().remove(&key);
+                match prior_tombstone.into_iter().chain(existing_pruned).max() {
+                    Some(ts) => self.record_pruned_tombstone_locked(key, ts),
+                    None => {
+                        self.pruned_tombstones.lock().remove(&key);
+                    }
+                }
                 let d1 = self.slab.delete(key, hlc_ts);
                 let d_inf = self.in_flight_spills.write().remove(&key).is_some();
                 drop(states);
@@ -1372,14 +1383,20 @@ mod tests {
             }
         }
 
-        fn delete(&self, key: BlockKey, _hlc_ts: u64) -> io::Result<bool> {
+        fn delete_with_outcome(
+            &self,
+            key: BlockKey,
+            _hlc_ts: u64,
+        ) -> io::Result<NvmeDeleteOutcome> {
             let mut st = self.state.lock().unwrap();
             st.delete_calls += 1;
             self.cv.notify_all();
             if st.fail_delete {
                 return Err(io::Error::other("fake NVMe delete WAL I/O failure"));
             }
-            Ok(st.store.remove(&key).is_some())
+            Ok(NvmeDeleteOutcome::Deleted {
+                had_live: st.store.remove(&key).is_some(),
+            })
         }
 
         fn stats(&self) -> NvmeStats {
@@ -2617,6 +2634,62 @@ mod tests {
         );
         assert!(engine.put(key, &payload, None, 201).unwrap().applied);
         assert_eq!(engine.exact_tombstone_hlc(key), 0);
+    }
+
+    #[test]
+    fn floor_rejected_repeat_delete_preserves_exact_tombstone_hlc() {
+        let (dir, _guard) = unique_engine_dir("floor-rejected-tombstone");
+        let tier = Arc::new(
+            NvmeTier::open(NvmeConfig {
+                path: dir.join("node.slab"),
+                extra_dirs: Vec::new(),
+                num_slots: 8,
+                max_payload_len: 4096,
+                queue_depth: 8,
+                numa_node: None,
+                remove_on_drop: false,
+                snapshot_every: 0,
+            })
+            .expect("nvme tier"),
+        );
+        // Force NVMe LWW GC to prune the tombstone immediately after the first
+        // delete and advance the durable GC floor to 500.
+        tier.set_lww_gc_cap_for_test(0);
+        let slab = Arc::new(
+            SlabArena::create(SlabConfig {
+                node_id: 1,
+                num_slots: 8,
+                max_payload_len: 4096,
+                subchunk_size: 65_536,
+                numa_node: None,
+                try_mlock: false,
+                shm_name: None,
+            })
+            .expect("slab"),
+        );
+        let backend: Arc<dyn NvmeBackend> = tier.clone();
+        let engine = Arc::new(StorageEngine::build(slab, Some(backend), 4).expect("engine"));
+        let key = test_key(850);
+        let payload = test_payload(850, 256);
+        assert!(engine.put(key, &payload, None, 300).unwrap().applied);
+        assert!(engine.delete(key, 500).unwrap());
+        assert_eq!(engine.exact_tombstone_hlc(key), 500);
+        // NVMe LWW GC pruned the tombstone, so the second delete at the same
+        // HLC is rejected solely by the durable floor.
+        assert_eq!(tier.gc_floor_hlc(), 500);
+        assert_eq!(tier.exact_tombstone_hlc(key), None);
+
+        let _ = engine.delete(key, 500).unwrap();
+        assert_eq!(
+            engine.exact_tombstone_hlc(key),
+            500,
+            "FloorRejected repeat delete must preserve the exact per-key tombstone HLC"
+        );
+        // Wire NotFound carries 500, outranking the stale value@300 replica in
+        // a read quorum, and stale conflict reporting remains exact.
+        assert_eq!(engine.put_rejection_hlc(key, 300), 500);
+        let mut buf = Vec::new();
+        assert!(engine.get(key, &mut buf).unwrap().is_none());
     }
 
     #[test]
