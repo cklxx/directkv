@@ -155,10 +155,6 @@ impl MembershipTable {
         self.inner.read().ring.epoch
     }
 
-    pub fn all_members(&self) -> Vec<NodeDescriptor> {
-        self.inner.read().ring.nodes.values().cloned().collect()
-    }
-
     pub fn alive_peers(&self) -> Vec<NodeDescriptor> {
         let g = self.inner.read();
         g.ring

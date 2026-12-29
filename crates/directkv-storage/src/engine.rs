@@ -74,6 +74,10 @@ struct KeyState {
     tombstone_ts: Option<u64>,
     /// Highest HLC accepted into L1/L2 state for this key.
     last_hlc: u64,
+    /// Payload CRC32C of the latest accepted value at `last_hlc` (None when
+    /// deleted/unknown), used to detect an equal-HLC overwrite that supersedes
+    /// an older evicted victim with the same HLC.
+    last_crc: Option<u32>,
 }
 
 #[derive(Default)]
@@ -152,7 +156,7 @@ fn key_shard_idx(key: BlockKey) -> usize {
 }
 
 #[inline]
-fn is_superseded(state: Option<&KeyState>, victim_hlc: u64) -> bool {
+fn is_superseded(state: Option<&KeyState>, victim_hlc: u64, victim_crc: u32) -> bool {
     match state {
         None => false,
         Some(s) => {
@@ -161,7 +165,13 @@ fn is_superseded(state: Option<&KeyState>, victim_hlc: u64) -> bool {
                     return true;
                 }
             }
-            s.last_hlc > victim_hlc
+            if s.last_hlc > victim_hlc {
+                return true;
+            }
+            // Equal-HLC overwrite: a newer write at the same HLC replaced the
+            // victim with a different payload, so the older victim must be
+            // dropped instead of spilling over the newer value.
+            s.last_hlc == victim_hlc && s.last_crc.is_some_and(|crc| crc != victim_crc)
         }
     }
 }
@@ -290,6 +300,7 @@ impl StorageEngine {
                     gen: 1,
                     tombstone_ts: None,
                     last_hlc: 0,
+                    last_crc: None,
                 });
                 if st.gen == 0 {
                     st.gen = 1;
@@ -363,7 +374,11 @@ impl StorageEngine {
                         for sp in collected {
                             let superseded = {
                                 let shard = states[key_shard_idx(sp.ev.key)].lock();
-                                is_superseded(shard.states.get(&sp.ev.key), sp.ev.hlc_ts)
+                                is_superseded(
+                                    shard.states.get(&sp.ev.key),
+                                    sp.ev.hlc_ts,
+                                    sp.ev.payload_crc32c,
+                                )
                             };
                             if superseded {
                                 dropped.push((sp.ev.key, sp.gen));
@@ -467,9 +482,6 @@ impl StorageEngine {
     /// in-memory floor, so a persistence failure leaves memory and tombstones
     /// intact (callers must not prune any state that relies on it).
     fn raise_gc_floor(&self, hlc: u64) -> io::Result<()> {
-        if hlc == 0 {
-            return Ok(());
-        }
         if hlc > crate::MAX_VALID_HLC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -477,7 +489,19 @@ impl StorageEngine {
             ));
         }
         let cur = self.gc_floor_hlc.load(Ordering::Acquire);
-        let new_floor = cur.max(hlc);
+        let new_floor = match &self.nvme {
+            Some(backend) => cur.max(hlc).max(backend.gc_floor_hlc()),
+            None => cur.max(hlc),
+        };
+        if new_floor == 0 {
+            return Ok(());
+        }
+        if new_floor > crate::MAX_VALID_HLC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gc floor must not use a reserved HLC sentinel",
+            ));
+        }
         if let Some(backend) = &self.nvme {
             // Compare against the MINIMUM tier floor so a striped backend with
             // one lagging tier (e.g. after a partial earlier advance) is
@@ -703,7 +727,7 @@ impl StorageEngine {
             let Some(st) = shard.states.get_mut(&ev.key) else {
                 continue;
             };
-            if is_superseded(Some(st), ev.hlc_ts) {
+            if is_superseded(Some(st), ev.hlc_ts, ev.payload_crc32c) {
                 continue;
             }
             // Per-key generation fence: bumps the evicted victim's generation
@@ -754,7 +778,7 @@ impl StorageEngine {
         floor_hlc > 0 && hlc_ts <= floor_hlc && !has_state && !self.key_live_outside_state(key)
     }
 
-    fn record_put_applied(shard: &mut KeyShard, key: BlockKey, hlc_ts: u64) {
+    fn record_put_applied(shard: &mut KeyShard, key: BlockKey, hlc_ts: u64, payload_crc: u32) {
         let st = shard.states.entry(key).or_default();
         st.gen = st.gen.wrapping_add(1);
         if st.gen == 0 {
@@ -764,6 +788,7 @@ impl StorageEngine {
         if hlc_ts > st.last_hlc {
             st.last_hlc = hlc_ts;
         }
+        st.last_crc = Some(payload_crc);
         // Only clear the preserved tombstone watermark when this applied put
         // is strictly newer; an older watermark must stay authoritative.
         if shard
@@ -786,7 +811,12 @@ impl StorageEngine {
             || cur_tomb_ts.is_some_and(|ts| ts >= hlc_ts)
     }
 
-    fn record_promotion_applied(shard: &mut KeyShard, key: BlockKey, hlc_ts: u64) {
+    fn record_promotion_applied(
+        shard: &mut KeyShard,
+        key: BlockKey,
+        hlc_ts: u64,
+        payload_crc: u32,
+    ) {
         let st = shard.states.entry(key).or_default();
         if st.gen == 0 {
             st.gen = 1;
@@ -794,6 +824,7 @@ impl StorageEngine {
         if hlc_ts > st.last_hlc {
             st.last_hlc = hlc_ts;
         }
+        st.last_crc = Some(payload_crc);
     }
 
     pub fn put(
@@ -827,7 +858,7 @@ impl StorageEngine {
             };
             if let Some(res) = fast_res {
                 if res.applied {
-                    Self::record_put_applied(&mut shard, key, hlc_ts);
+                    Self::record_put_applied(&mut shard, key, hlc_ts, res.payload_crc32c);
                 }
                 drop(shard);
                 self.maybe_gc_key_states();
@@ -848,7 +879,7 @@ impl StorageEngine {
             }
             let mut res = self.slab.put(key, payload, expected_crc, hlc_ts, capture)?;
             if res.applied {
-                Self::record_put_applied(&mut shard, key, hlc_ts);
+                Self::record_put_applied(&mut shard, key, hlc_ts, res.payload_crc32c);
             }
             let evicted = std::mem::take(&mut res.evicted);
             (res, evicted)
@@ -1006,7 +1037,12 @@ impl StorageEngine {
                     Ok(Some(pr)) => {
                         fast_attempted = true;
                         if pr.applied {
-                            Self::record_promotion_applied(&mut shard, key, hlc_ts);
+                            Self::record_promotion_applied(
+                                &mut shard,
+                                key,
+                                hlc_ts,
+                                pr.payload_crc32c,
+                            );
                             drop(shard);
                             self.l2_promotions.fetch_add(1, Ordering::Relaxed);
                             return Ok(Some(GetResult {
@@ -1050,7 +1086,12 @@ impl StorageEngine {
                         Err(e) => return Err(e),
                         Ok(mut pr) => {
                             if pr.applied {
-                                Self::record_promotion_applied(&mut shard, key, hlc_ts);
+                                Self::record_promotion_applied(
+                                    &mut shard,
+                                    key,
+                                    hlc_ts,
+                                    pr.payload_crc32c,
+                                );
                                 let evicted = std::mem::take(&mut pr.evicted);
                                 Some((pr, evicted))
                             } else {
@@ -1107,17 +1148,6 @@ impl StorageEngine {
             }
             thread::sleep(Duration::from_millis(5));
         }
-    }
-
-    pub fn lookup_or_promote_hint(&self, key: BlockKey) -> io::Result<Option<(u32, u64, u32)>> {
-        if let Some(hit) = self.slab.lookup_hint(key) {
-            return Ok(Some(hit));
-        }
-        let mut tmp = Vec::new();
-        if let Some(gr) = self.get(key, &mut tmp)? {
-            return Ok(Some((gr.slot_idx, gr.slot_gen, gr.len as u32)));
-        }
-        Ok(None)
     }
 
     pub fn delete(&self, key: BlockKey, hlc_ts: u64) -> io::Result<bool> {
@@ -1213,6 +1243,7 @@ impl StorageEngine {
             if hlc_ts > s.last_hlc {
                 s.last_hlc = hlc_ts;
             }
+            s.last_crc = None;
             shard.pruned_tombstones.remove(&key);
         }
         let d1 = self.slab.delete(key, hlc_ts);
@@ -2989,6 +3020,7 @@ mod tests {
                     gen: 1,
                     tombstone_ts: Some(500),
                     last_hlc: 500,
+                    last_crc: None,
                 },
             );
         }
@@ -3000,6 +3032,7 @@ mod tests {
                     gen: 1,
                     tombstone_ts: None,
                     last_hlc: 100,
+                    last_crc: None,
                 },
             );
         }
@@ -3175,6 +3208,102 @@ mod tests {
             engine.get(victim, &mut buf).unwrap().is_none(),
             "deleted victim must remain absent after eviction handoff"
         );
+    }
+
+    #[test]
+    fn raise_gc_floor_folds_lagging_backend_max_floor_into_watermark() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 4, 4);
+        // Backend's highest tier already persisted 300 while the lagging tier
+        // sits at 100. A lower requested floor (200) must still fold the
+        // backend max into the new floor and catch the lagging tier up to 300.
+        fake.set_floor_split(100, 300);
+        engine
+            .raise_gc_floor(200)
+            .expect("gc floor advance must converge split tiers");
+        assert_eq!(fake.advance_floor_calls(), 1);
+        assert_eq!(fake.min_gc_floor(), 300);
+        assert_eq!(fake.gc_floor_hlc(), 300);
+        assert_eq!(engine.gc_floor_hlc(), 300);
+    }
+
+    #[test]
+    fn equal_hlc_older_eviction_victim_is_not_spilled_after_newer_equal_hlc_put() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 1, 4);
+
+        // Victim @100 with payload P1.
+        let victim = test_key(970);
+        let p1 = test_payload(970, 256);
+        let p2 = test_payload(971, 256);
+        assert!(engine.put(victim, &p1, None, 100).unwrap().applied);
+
+        // Simulate the eviction handoff gap: slab.put captures victim@100
+        // before engine.enqueue_evicted runs.
+        let pr = engine
+            .slab
+            .put(test_key(972), &test_payload(972, 256), None, 200, true)
+            .unwrap();
+        assert_eq!(pr.evicted.len(), 1);
+        let old_victim = pr.evicted.into_iter().next().unwrap();
+        assert_eq!(old_victim.key, victim);
+        assert_eq!(old_victim.hlc_ts, 100);
+
+        // A newer equal-HLC write replaces the victim with payload P2 while
+        // the old victim is still pending enqueue.
+        let res = engine
+            .put(victim, &p2, None, 100)
+            .expect("equal-HLC overwrite is accepted");
+        assert!(res.applied);
+        engine.enqueue_evicted(vec![old_victim]);
+        assert!(
+            !engine.in_flight_spills.read().contains_key(&victim),
+            "older equal-HLC victim must be dropped instead of spilling"
+        );
+        engine.flush_spills().unwrap();
+        assert!(
+            !fake.state.lock().unwrap().store.contains_key(&victim),
+            "older equal-HLC victim must not reach NVMe"
+        );
+        let mut out = Vec::new();
+        let got = engine.get(victim, &mut out).unwrap().expect("newer value");
+        assert_eq!(got.hlc_ts, 100);
+        assert_eq!(out, p2);
+
+        // Spiller pre-write filter must also drop an in-flight equal-HLC
+        // victim superseded by a newer equal-HLC write with different payload.
+        let key2 = test_key(973);
+        let newer = test_payload(974, 256);
+        let older = test_payload(975, 256);
+        assert!(engine.put(key2, &newer, None, 400).unwrap().applied);
+        let gen = engine
+            .next_spill_gen
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        {
+            let mut map = engine.in_flight_spills.write();
+            let mut q = engine.spill_q.buf.lock();
+            map.insert(
+                key2,
+                InFlightSpill {
+                    ev: EvictedBlock {
+                        key: key2,
+                        payload_crc32c: crc32c_hw(&older),
+                        payload: older,
+                        hlc_ts: 400,
+                    },
+                    gen,
+                },
+            );
+            q.push_back(key2);
+        }
+        engine.spill_q.cv.notify_one();
+        engine.flush_spills().unwrap();
+        assert!(
+            !fake.state.lock().unwrap().store.contains_key(&key2),
+            "superseded equal-HLC spill must never be written to NVMe"
+        );
+        assert!(engine.in_flight_spills.read().is_empty());
     }
 
     #[test]

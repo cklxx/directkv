@@ -99,10 +99,14 @@ pub struct ClientMetrics {
 const RDMA_RETRY_ATTEMPTS: usize = 4;
 /// Hard cap on descriptors merged from one topology refresh round.
 const MAX_TOPOLOGY_MEMBERS: usize = 2048;
-/// Maximum number of new, previously-unseen node IDs a single refresh may
-/// admit from non-seed/learned responders combined. Configured seeds are
-/// trusted full-snapshot sources and are not subject to this budget.
+/// Maximum number of new, previously-unseen node IDs admitted from non-seed
+/// / non-direct SnapshotResp responders within one sliding admission window.
+/// Configured seeds are trusted full-snapshot sources and are not subject to
+/// this budget.
 const MAX_UNTRUSTED_NEW_NODES_PER_REFRESH: usize = 8;
+/// Persistent admission window for untrusted new node IDs, so an adversarial
+/// responder cannot reset its budget on every topology refresh.
+const UNTRUSTED_ADMISSION_WINDOW_NS: u64 = 10 * 1_000_000_000;
 /// Hard cap on control endpoints probed per topology refresh so a large or
 /// ghost-filled membership cannot serialize 150ms timeouts across every node.
 const MAX_REFRESH_TARGETS: usize = 16;
@@ -181,6 +185,81 @@ fn rdma_outcome_hit(outcome: SlabReadOutcome, node_id: u32) -> Option<(u32, Clie
 
 const HINT_SHARDS: usize = 64;
 
+/// Persistent rate-based admission state for brand-new node IDs introduced by
+/// non-seed / non-direct SnapshotResp responders. Survives topology refreshes
+/// so adversarial relays cannot reset the budget every refresh interval.
+pub(crate) struct UntrustedAdmission {
+    window_start_ns: Option<u64>,
+    admitted_ids: HashSet<u32>,
+}
+
+impl UntrustedAdmission {
+    fn new() -> Self {
+        Self {
+            window_start_ns: None,
+            admitted_ids: HashSet::new(),
+        }
+    }
+
+    fn try_admit(&mut self, id: u32, now_ns: u64) -> bool {
+        let expired = match self.window_start_ns {
+            None => true,
+            Some(start) => {
+                now_ns < start || now_ns.saturating_sub(start) >= UNTRUSTED_ADMISSION_WINDOW_NS
+            }
+        };
+        if expired {
+            self.window_start_ns = Some(now_ns);
+            self.admitted_ids.clear();
+        }
+        if self.admitted_ids.contains(&id) {
+            return true;
+        }
+        if self.admitted_ids.len() >= MAX_UNTRUSTED_NEW_NODES_PER_REFRESH {
+            return false;
+        }
+        self.admitted_ids.insert(id);
+        true
+    }
+}
+
+#[inline]
+fn endpoints_collide(a: &NodeDescriptor, b: &NodeDescriptor) -> bool {
+    a.control_addr == b.control_addr
+        || a.control_addr == b.data_addr
+        || a.data_addr == b.control_addr
+        || a.data_addr == b.data_addr
+}
+
+/// Reject untrusted new descriptors whose control/data endpoints collide with
+/// a configured seed endpoint or any existing live member (or another live
+/// descriptor already collected in this refresh).
+fn untrusted_endpoint_collides(
+    m: &NodeDescriptor,
+    seeds: &[SocketAddr],
+    table: &MembershipTable,
+    collected: &HashMap<u32, (NodeDescriptor, bool)>,
+) -> bool {
+    if seeds
+        .iter()
+        .any(|&s| s == m.control_addr || s == m.data_addr)
+    {
+        return true;
+    }
+    let live_member_collision = {
+        let ring = table.ring_snapshot();
+        ring.nodes
+            .values()
+            .any(|d| d.status == NodeStatus::Alive && endpoints_collide(d, m))
+    };
+    if live_member_collision {
+        return true;
+    }
+    collected
+        .values()
+        .any(|(d, _)| d.status == NodeStatus::Alive && endpoints_collide(d, m))
+}
+
 /// Immutable lock-free routing snapshot shared across all client threads via epoch caching.
 /// Eliminates shared `RwLock` cacheline bouncing across 96–192 cores on the hot data path!
 struct RoutingSnapshot {
@@ -251,6 +330,9 @@ pub struct DirectKvClient {
     /// Persistent rotation cursor for refresh target selection so alive and
     /// Suspect/Dead recovery candidates are probed fairly across refreshes.
     refresh_cursor: Arc<AtomicUsize>,
+    /// Persistent rate-based admission bucket for unseen node IDs relayed by
+    /// non-seed/non-direct SnapshotResp responders across refreshes.
+    untrusted_admission: Arc<Mutex<UntrustedAdmission>>,
     pub metrics: ClientMetrics,
 }
 
@@ -371,6 +453,7 @@ impl DirectKvClient {
         };
         let membership = Arc::new(new_client_membership());
         let refresh_cursor = Arc::new(AtomicUsize::new(0));
+        let untrusted_admission = Arc::new(Mutex::new(UntrustedAdmission::new()));
 
         // Initial masterless bootstrap from ANY reachable seed node
         refresh_topology_once(
@@ -380,6 +463,7 @@ impl DirectKvClient {
             &snapshot,
             &membership,
             &refresh_cursor,
+            &untrusted_admission,
         )?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -392,6 +476,7 @@ impl DirectKvClient {
         let stop_bg = shutdown.clone();
         let refresh_lock_bg = refresh_lock.clone();
         let cursor_bg = refresh_cursor.clone();
+        let admission_bg = untrusted_admission.clone();
         let interval = config.topology_refresh_interval;
 
         let refresh_thread = thread::Builder::new()
@@ -413,6 +498,7 @@ impl DirectKvClient {
                         &snap_bg,
                         &membership_bg,
                         &cursor_bg,
+                        &admission_bg,
                     );
                 }
             })?;
@@ -439,6 +525,7 @@ impl DirectKvClient {
             refresh_thread: Mutex::new(Some(refresh_thread)),
             refresh_lock,
             refresh_cursor,
+            untrusted_admission,
             metrics: ClientMetrics::default(),
         })
     }
@@ -452,6 +539,7 @@ impl DirectKvClient {
             &self.snapshot,
             &self.membership,
             &self.refresh_cursor,
+            &self.untrusted_admission,
         )
     }
 
@@ -638,7 +726,13 @@ impl DirectKvClient {
                         all_bad_request = false;
                         saw_stale = true;
                         if let Some(l0) = &self.l0 {
-                            l0.remove_at(key, hlc_ts);
+                            let conflict_hlc = if directkv_storage::valid_mutation_hlc(resp.hlc_ts)
+                            {
+                                resp.hlc_ts
+                            } else {
+                                0
+                            };
+                            l0.remove_at(key, hlc_ts.max(conflict_hlc));
                         }
                         last_err = Some(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -1115,16 +1209,26 @@ impl DirectKvClient {
                 let target = &responses[si];
                 let req_id = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
                 match self.tcp.rpc_delete(target.addr, req_id, key, best_hlc) {
-                    Ok(resp) => {
-                        let status = DataStatus::from_u16(resp.status);
-                        if status == DataStatus::Ok
-                            || (status == DataStatus::NotFound && resp.hlc_ts >= best_hlc)
-                        {
-                            // Delete is idempotent: NotFound carrying a matching
-                            // or newer exact tombstone means the target already
-                            // has the winning tombstone state.
+                    Ok(resp) => match DataStatus::from_u16(resp.status) {
+                        DataStatus::Ok => {
                             self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
-                        } else if status == DataStatus::BadRequest {
+                        }
+                        DataStatus::NotFound => {
+                            if resp.hlc_ts >= best_hlc {
+                                // Delete is idempotent: NotFound carrying a
+                                // matching or newer exact tombstone means the
+                                // target already has the winning tombstone.
+                                self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                // Absent replica rejected the delete because of
+                                // a higher durable GC floor (hlc_ts == 0) or
+                                // an older retained per-key state. The quorum
+                                // read is already established: mirror the PUT
+                                // repair path and treat this as a best-effort
+                                // skip without incrementing the repair metric.
+                            }
+                        }
+                        DataStatus::BadRequest => {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidInput,
                                 format!(
@@ -1132,7 +1236,8 @@ impl DirectKvClient {
                                     target.node_id, best_hlc
                                 ),
                             ));
-                        } else {
+                        }
+                        status => {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 format!(
@@ -1141,7 +1246,7 @@ impl DirectKvClient {
                                 ),
                             ));
                         }
-                    }
+                    },
                     Err(e) => {
                         return Err(io::Error::new(
                             e.kind(),
@@ -1473,6 +1578,7 @@ fn refresh_topology_once(
     snapshot_lock: &RwLock<Arc<RoutingSnapshot>>,
     table: &MembershipTable,
     refresh_cursor: &AtomicUsize,
+    untrusted_admission: &Mutex<UntrustedAdmission>,
 ) -> io::Result<usize> {
     // Classify known endpoints first, then let the rotation-aware selector
     // reserve a recovery budget before alive/seed targets (zero master!).
@@ -1499,7 +1605,6 @@ fn refresh_topology_once(
     // Deduplicate by node_id across all responders BEFORE enforcing the cap so
     // overlapping/rotating SnapshotResp windows cannot truncate unique members.
     let mut collected: HashMap<u32, (NodeDescriptor, bool)> = HashMap::new();
-    let mut untrusted_new_ids: HashSet<u32> = HashSet::new();
     let mut max_epoch: u64 = 0;
     let mut responses = 0usize;
 
@@ -1568,13 +1673,12 @@ fn refresh_topology_once(
                                 Some(cur) if cur == m => {}
                                 Some(_) => continue,
                                 None => {
-                                    if !untrusted_new_ids.contains(&id) {
-                                        if untrusted_new_ids.len()
-                                            >= MAX_UNTRUSTED_NEW_NODES_PER_REFRESH
-                                        {
-                                            continue;
-                                        }
-                                        untrusted_new_ids.insert(id);
+                                    if untrusted_endpoint_collides(&m, seeds, table, &collected) {
+                                        continue;
+                                    }
+                                    if !untrusted_admission.lock().try_admit(id, current_time_ns())
+                                    {
+                                        continue;
                                     }
                                 }
                             }
@@ -1786,6 +1890,7 @@ mod tests {
             &snap,
             &new_client_membership(),
             &AtomicUsize::new(0),
+            &Mutex::new(UntrustedAdmission::new()),
         )
         .expect("refresh ok");
         assert_eq!(alive, 1);
@@ -1869,6 +1974,7 @@ mod tests {
             &snap,
             &new_client_membership(),
             &AtomicUsize::new(0),
+            &Mutex::new(UntrustedAdmission::new()),
         )
         .expect("refresh ok");
         assert_eq!(alive, 2, "both merged alive members must be visible");
@@ -1957,6 +2063,7 @@ mod tests {
                 &snap,
                 &new_client_membership(),
                 &AtomicUsize::new(0),
+                &Mutex::new(UntrustedAdmission::new())
             )
             .unwrap(),
             1
@@ -2064,6 +2171,30 @@ mod tests {
         })
     }
 
+    fn spawn_round_responder(
+        sock: UdpSocket,
+        rounds: usize,
+        build: impl Fn(usize) -> Vec<NodeDescriptor> + Send + 'static,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let mut buf = [0u8; 65_536];
+            for round in 0..rounds {
+                let (n, src) = sock.recv_from(&mut buf).unwrap();
+                let seq = match ControlMsg::decode(&buf[..n]).unwrap() {
+                    ControlMsg::SnapshotReq { seq } => seq,
+                    _ => panic!("expected SnapshotReq"),
+                };
+                let resp = ControlMsg::SnapshotResp {
+                    seq,
+                    epoch: round as u64 + 1,
+                    members: build(round),
+                }
+                .encode();
+                sock.send_to(&resp, src).unwrap();
+            }
+        })
+    }
+
     #[test]
     fn non_seed_dead_member_recovers_via_restarted_alive_snapshot() {
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2128,7 +2259,8 @@ mod tests {
                 &epoch,
                 &snap,
                 &table,
-                &AtomicUsize::new(0)
+                &AtomicUsize::new(0),
+                &Mutex::new(UntrustedAdmission::new())
             )
             .unwrap(),
             2
@@ -2140,7 +2272,8 @@ mod tests {
                 &epoch,
                 &snap,
                 &table,
-                &AtomicUsize::new(0)
+                &AtomicUsize::new(0),
+                &Mutex::new(UntrustedAdmission::new())
             )
             .unwrap(),
             1,
@@ -2153,7 +2286,8 @@ mod tests {
                 &epoch,
                 &snap,
                 &table,
-                &AtomicUsize::new(0)
+                &AtomicUsize::new(0),
+                &Mutex::new(UntrustedAdmission::new())
             )
             .unwrap(),
             2,
@@ -2208,7 +2342,8 @@ mod tests {
                 &epoch,
                 &snap,
                 &table,
-                &AtomicUsize::new(0)
+                &AtomicUsize::new(0),
+                &Mutex::new(UntrustedAdmission::new())
             )
             .unwrap(),
             1
@@ -2308,7 +2443,8 @@ mod tests {
                 &epoch,
                 &snap,
                 &table,
-                &AtomicUsize::new(0)
+                &AtomicUsize::new(0),
+                &Mutex::new(UntrustedAdmission::new())
             )
             .unwrap(),
             2
@@ -2320,7 +2456,8 @@ mod tests {
                 &epoch,
                 &snap,
                 &table,
-                &AtomicUsize::new(0)
+                &AtomicUsize::new(0),
+                &Mutex::new(UntrustedAdmission::new())
             )
             .unwrap(),
             2
@@ -2376,6 +2513,7 @@ mod tests {
             &snap,
             &table,
             &AtomicUsize::new(0),
+            &Mutex::new(UntrustedAdmission::new()),
         )
         .unwrap();
         assert_eq!(alive, 2);
@@ -2427,9 +2565,16 @@ mod tests {
             &rdma,
         )));
         let expected = RESPONDERS + SHARED + RESPONDERS * UNIQUE_PER;
-        let alive =
-            refresh_topology_once(&seeds, &rdma, &epoch, &snap, &table, &AtomicUsize::new(0))
-                .unwrap();
+        let alive = refresh_topology_once(
+            &seeds,
+            &rdma,
+            &epoch,
+            &snap,
+            &table,
+            &AtomicUsize::new(0),
+            &Mutex::new(UntrustedAdmission::new()),
+        )
+        .unwrap();
         assert_eq!(
             alive, expected,
             "overlapping SnapshotResp windows must be deduped before the cap"
@@ -2598,12 +2743,30 @@ mod tests {
         )));
         let cursor = AtomicUsize::new(0);
         assert_eq!(
-            refresh_topology_once(&[srv_addr], &rdma, &epoch, &snap, &table, &cursor).unwrap(),
+            refresh_topology_once(
+                &[srv_addr],
+                &rdma,
+                &epoch,
+                &snap,
+                &table,
+                &cursor,
+                &Mutex::new(UntrustedAdmission::new())
+            )
+            .unwrap(),
             2
         );
         thread::sleep(Duration::from_millis(70));
         assert_eq!(
-            refresh_topology_once(&[srv_addr], &rdma, &epoch, &snap, &table, &cursor).unwrap(),
+            refresh_topology_once(
+                &[srv_addr],
+                &rdma,
+                &epoch,
+                &snap,
+                &table,
+                &cursor,
+                &Mutex::new(UntrustedAdmission::new())
+            )
+            .unwrap(),
             1,
             "indirect ghost must time out to Suspect instead of being refreshed"
         );
@@ -2704,13 +2867,13 @@ mod tests {
         reply: FakeGetReply,
         ops: FakeOps,
     ) -> (NodeDescriptor, thread::JoinHandle<()>) {
-        spawn_fake_data_node_with_mutation_status(node_id, reply, None, ops)
+        spawn_fake_data_node_with_mutation_reply(node_id, reply, None, ops)
     }
 
-    fn spawn_fake_data_node_with_mutation_status(
+    fn spawn_fake_data_node_with_mutation_reply(
         node_id: u32,
         reply: FakeGetReply,
-        mutation_status: Option<u16>,
+        mutation_reply: Option<(u16, u64)>,
         ops: FakeOps,
     ) -> (NodeDescriptor, thread::JoinHandle<()>) {
         use std::io::{Read, Write};
@@ -2755,7 +2918,10 @@ mod tests {
                         directkv_core::protocol::DataOp::Put
                         | directkv_core::protocol::DataOp::Delete,
                         _,
-                    ) if mutation_status.is_some() => (mutation_status.unwrap(), Vec::new(), 0, 0),
+                    ) if mutation_reply.is_some() => {
+                        let (status, hlc) = mutation_reply.unwrap();
+                        (status, Vec::new(), hlc, 0)
+                    }
                     (directkv_core::protocol::DataOp::Get, FakeGetReply::Ok { data, hlc }) => {
                         let crc = crc32c_hw(data);
                         (DataStatus::Ok as u16, data.clone(), *hlc, crc)
@@ -2830,6 +2996,7 @@ mod tests {
             refresh_thread: Mutex::new(None),
             refresh_lock: Arc::new(Mutex::new(())),
             refresh_cursor: Arc::new(AtomicUsize::new(0)),
+            untrusted_admission: Arc::new(Mutex::new(UntrustedAdmission::new())),
             metrics: ClientMetrics::default(),
         }
     }
@@ -3266,10 +3433,10 @@ mod tests {
             },
             ops1,
         );
-        let (n2, h2) = spawn_fake_data_node_with_mutation_status(
+        let (n2, h2) = spawn_fake_data_node_with_mutation_reply(
             2,
             FakeGetReply::NotFound { hlc: 0 },
-            Some(DataStatus::BadRequest as u16),
+            Some((DataStatus::BadRequest as u16, 0)),
             ops2,
         );
         let client = fake_quorum_client(vec![n1, n2]);
@@ -3290,13 +3457,13 @@ mod tests {
         let ops1: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
         let ops2: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (n1, h1) = spawn_fake_data_node(1, FakeGetReply::NotFound { hlc: 100 }, ops1);
-        let (n2, h2) = spawn_fake_data_node_with_mutation_status(
+        let (n2, h2) = spawn_fake_data_node_with_mutation_reply(
             2,
             FakeGetReply::Ok {
                 data: payload,
                 hlc: 50,
             },
-            Some(DataStatus::BadRequest as u16),
+            Some((DataStatus::BadRequest as u16, 0)),
             ops2,
         );
         let client = fake_quorum_client(vec![n1, n2]);
@@ -3309,6 +3476,103 @@ mod tests {
         drop(client);
         h1.join().unwrap();
         h2.join().unwrap();
+    }
+
+    #[test]
+    fn read_repair_tombstone_not_found_absent_replica_is_best_effort_skip() {
+        let payload = vec![0x45u8; 48];
+        // NotFound with hlc 0 (higher durable GC floor) or < best_hlc (older
+        // retained per-key state) on an absent replica is an idempotent
+        // best-effort skip and must not fail the established quorum read or
+        // increment the repair metric.
+        for (reply_hlc, expected_repairs) in [(0u64, 0u64), (90, 0), (100, 1), (120, 1)] {
+            let ops1: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let ops2: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (n1, h1) = spawn_fake_data_node(1, FakeGetReply::NotFound { hlc: 100 }, ops1);
+            let (n2, h2) = spawn_fake_data_node_with_mutation_reply(
+                2,
+                FakeGetReply::Ok {
+                    data: payload.clone(),
+                    hlc: 50,
+                },
+                Some((DataStatus::NotFound as u16, reply_hlc)),
+                ops2,
+            );
+            let client = fake_quorum_client(vec![n1, n2]);
+            let key = BlockKey::from_bytes(976, b"repair-delete-skip");
+            let mut out = vec![0xAAu8; 4];
+            let res = client
+                .get_quorum_with_repair(key, &mut out)
+                .unwrap_or_else(|e| panic!("reply_hlc={reply_hlc} must not fail quorum: {e}"));
+            assert!(res.is_none());
+            assert!(out.is_empty());
+            assert_eq!(
+                client.metrics.read_repairs.load(Ordering::Relaxed),
+                expected_repairs,
+                "reply_hlc={reply_hlc} repair metric mismatch"
+            );
+            drop(client);
+            h1.join().unwrap();
+            h2.join().unwrap();
+        }
+
+        // StorageErr during tombstone repair still fails closed.
+        let ops1: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ops2: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (n1, h1) = spawn_fake_data_node(1, FakeGetReply::NotFound { hlc: 100 }, ops1);
+        let (n2, h2) = spawn_fake_data_node_with_mutation_reply(
+            2,
+            FakeGetReply::Ok {
+                data: payload,
+                hlc: 50,
+            },
+            Some((DataStatus::StorageErr as u16, 0)),
+            ops2,
+        );
+        let client = fake_quorum_client(vec![n1, n2]);
+        let key = BlockKey::from_bytes(977, b"repair-delete-storage-err");
+        let mut out = Vec::new();
+        let err = client
+            .get_quorum_with_repair(key, &mut out)
+            .expect_err("StorageErr during tombstone repair must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        drop(client);
+        h1.join().unwrap();
+        h2.join().unwrap();
+    }
+
+    #[test]
+    fn stale_put_l0_invalidation_uses_newer_conflict_hlc() {
+        let ops: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (n1, h1) = spawn_fake_data_node_with_mutation_reply(
+            1,
+            FakeGetReply::NotFound { hlc: 0 },
+            Some((DataStatus::Stale as u16, 300)),
+            ops,
+        );
+        let mut client = fake_quorum_client(vec![n1]);
+        client.config.write_quorum = 1;
+        client.l0 = Some(L0ClientCache::new(64 * 1024));
+        let key = BlockKey::from_bytes(978, b"stale-put-l0-conflict");
+        let l0 = client.l0.as_ref().unwrap();
+        l0.put(key, vec![1u8; 32], 11, 250);
+        let _clock = TestClockOverride::set(100);
+        let err = client
+            .put(key, &[2u8; 32])
+            .expect_err("stale PUT must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let mut out = Vec::new();
+        assert!(
+            l0.get(key, &mut out).is_none(),
+            "stale conflict @300 must evict older cached value @250"
+        );
+        l0.put(key, vec![1u8; 32], 11, 250);
+        assert!(
+            l0.get(key, &mut out).is_none(),
+            "conflict watermark @300 must reject re-caching stale value @250"
+        );
+        drop(client);
+        h1.join().unwrap();
     }
 
     #[test]
@@ -3462,6 +3726,7 @@ mod tests {
             &snap,
             &table,
             &AtomicUsize::new(0),
+            &Mutex::new(UntrustedAdmission::new()),
         )
         .expect("refresh probes seed and learned attacker");
         let s = snap.read();
@@ -3469,6 +3734,203 @@ mod tests {
         assert_eq!((kept.status, kept.incarnation), (NodeStatus::Alive, 1));
         assert!(s.ring.get_node(1499).is_none());
         assert!(s.ring.nodes.len() <= 2 + MAX_UNTRUSTED_NEW_NODES_PER_REFRESH);
+        drop(s);
+        seed_thread.join().unwrap();
+        attacker_thread.join().unwrap();
+    }
+
+    #[test]
+    fn untrusted_new_node_admission_budget_persists_across_refreshes() {
+        let seed_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let attacker_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let seed_addr = seed_sock.local_addr().unwrap();
+        let attacker_addr = attacker_sock.local_addr().unwrap();
+        let node1 = NodeDescriptor {
+            control_addr: seed_addr,
+            ..snapshot_member(1)
+        };
+        let attacker = NodeDescriptor {
+            control_addr: attacker_addr,
+            ..snapshot_member(2)
+        };
+
+        // Eight responsive fakes admitted in the first refresh window so later
+        // refreshes can query them without waiting on 150ms UDP timeouts.
+        let mut round0_members = Vec::new();
+        let mut fake_threads = Vec::new();
+        for j in 0..8u32 {
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = sock.local_addr().unwrap();
+            let desc = NodeDescriptor {
+                node_id: 2000 + j,
+                control_addr: addr,
+                ..snapshot_member(2000 + j)
+            };
+            let d = desc.clone();
+            fake_threads.push(spawn_round_responder(sock, 2, move |_| vec![d.clone()]));
+            round0_members.push(desc);
+        }
+        for j in 8..20u32 {
+            round0_members.push(snapshot_member(2000 + j));
+        }
+
+        let node1_for_seed = node1.clone();
+        let seed_thread =
+            spawn_round_responder(seed_sock, 3, move |_| vec![node1_for_seed.clone()]);
+        let attacker_for_resp = attacker.clone();
+        let attacker_thread = spawn_round_responder(attacker_sock, 3, move |round| {
+            let mut members = vec![attacker_for_resp.clone()];
+            match round {
+                0 => members.extend(round0_members.clone()),
+                1 => members.extend((0..20u32).map(|j| snapshot_member(2100 + j))),
+                _ => members.extend((0..20u32).map(|j| snapshot_member(2200 + j))),
+            }
+            members
+        });
+
+        let table = new_client_membership();
+        assert!(table.merge_member(node1.clone(), false));
+        assert!(table.merge_member(attacker.clone(), false));
+        let (rdma, epoch) = (ShmRdmaFabric::new(), AtomicU64::new(0));
+        let mut init_ring = ConsistentHashRing::new(128);
+        init_ring.upsert_member(node1);
+        init_ring.upsert_member(attacker);
+        let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(init_ring, &rdma)));
+        let admission = Mutex::new(UntrustedAdmission::new());
+
+        const BASE_NS: u64 = 1_000_000_000_000;
+        {
+            let _clock = TestClockOverride::set(BASE_NS);
+            let alive = refresh_topology_once(
+                &[seed_addr],
+                &rdma,
+                &epoch,
+                &snap,
+                &table,
+                &AtomicUsize::new(0),
+                &admission,
+            )
+            .expect("first refresh");
+            assert_eq!(alive, 2 + MAX_UNTRUSTED_NEW_NODES_PER_REFRESH);
+            {
+                let s = snap.read();
+                assert!(s.ring.get_node(2000).is_some());
+                assert!(s.ring.get_node(2008).is_none());
+            }
+
+            // Second refresh within the same admission window: a fresh batch
+            // of unseen IDs must be rejected against the persistent budget.
+            let alive = refresh_topology_once(
+                &[seed_addr],
+                &rdma,
+                &epoch,
+                &snap,
+                &table,
+                &AtomicUsize::new(0),
+                &admission,
+            )
+            .expect("second refresh");
+            assert_eq!(alive, 2 + MAX_UNTRUSTED_NEW_NODES_PER_REFRESH);
+            let s = snap.read();
+            assert!(
+                s.ring.get_node(2100).is_none(),
+                "new unseen IDs must not reset the admission budget per refresh"
+            );
+            assert!(s.ring.get_node(2008).is_none());
+        }
+        {
+            let _clock = TestClockOverride::set(BASE_NS + UNTRUSTED_ADMISSION_WINDOW_NS + 1);
+            let alive = refresh_topology_once(
+                &[seed_addr],
+                &rdma,
+                &epoch,
+                &snap,
+                &table,
+                &AtomicUsize::new(0),
+                &admission,
+            )
+            .expect("third refresh after window expiry");
+            assert_eq!(alive, 2 + 2 * MAX_UNTRUSTED_NEW_NODES_PER_REFRESH);
+            let s = snap.read();
+            assert!(s.ring.get_node(2200).is_some());
+            assert!(s.ring.get_node(2208).is_none());
+            assert!(s.ring.get_node(2100).is_none());
+        }
+        seed_thread.join().unwrap();
+        attacker_thread.join().unwrap();
+        for t in fake_threads {
+            t.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn untrusted_new_descriptor_colliding_with_seed_or_live_member_is_rejected() {
+        let seed_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let attacker_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let seed_addr = seed_sock.local_addr().unwrap();
+        let attacker_addr = attacker_sock.local_addr().unwrap();
+        let node1 = NodeDescriptor {
+            control_addr: seed_addr,
+            ..snapshot_member(1)
+        };
+        let attacker = NodeDescriptor {
+            control_addr: attacker_addr,
+            ..snapshot_member(2)
+        };
+        let seed_collision = NodeDescriptor {
+            node_id: 3000,
+            control_addr: seed_addr,
+            ..snapshot_member(3000)
+        };
+        let attacker_control_collision = NodeDescriptor {
+            node_id: 3001,
+            control_addr: attacker_addr,
+            ..snapshot_member(3001)
+        };
+        let attacker_data_collision = NodeDescriptor {
+            node_id: 3002,
+            data_addr: attacker.data_addr,
+            ..snapshot_member(3002)
+        };
+        let valid = snapshot_member(3003);
+
+        let seed_thread = spawn_one_responder(seed_sock, vec![node1.clone()], 1);
+        let attacker_thread = spawn_one_responder(
+            attacker_sock,
+            vec![
+                attacker.clone(),
+                seed_collision,
+                attacker_control_collision,
+                attacker_data_collision,
+                valid,
+            ],
+            2,
+        );
+
+        let table = new_client_membership();
+        assert!(table.merge_member(node1.clone(), false));
+        assert!(table.merge_member(attacker.clone(), false));
+        let (rdma, epoch) = (ShmRdmaFabric::new(), AtomicU64::new(0));
+        let mut init_ring = ConsistentHashRing::new(128);
+        init_ring.upsert_member(node1);
+        init_ring.upsert_member(attacker);
+        let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(init_ring, &rdma)));
+        let alive = refresh_topology_once(
+            &[seed_addr],
+            &rdma,
+            &epoch,
+            &snap,
+            &table,
+            &AtomicUsize::new(0),
+            &Mutex::new(UntrustedAdmission::new()),
+        )
+        .expect("refresh ok");
+        assert_eq!(alive, 3, "only the non-colliding descriptor is admitted");
+        let s = snap.read();
+        assert!(s.ring.get_node(3000).is_none());
+        assert!(s.ring.get_node(3001).is_none());
+        assert!(s.ring.get_node(3002).is_none());
+        assert!(s.ring.get_node(3003).is_some());
         drop(s);
         seed_thread.join().unwrap();
         attacker_thread.join().unwrap();
