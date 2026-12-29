@@ -178,6 +178,12 @@ pub struct StorageEngine {
     /// Sharded per-key generation/tombstone/HLC state guarding promotions,
     /// deletes, and stale-eviction filtering.
     key_states: KeyStateShards,
+    /// Exact per-key tombstone HLCs preserved after key-state GC pruned the
+    /// owning `KeyState`. Without this, a genuinely deleted key would become
+    /// indistinguishable from an unrelated absent key whose global GC floor
+    /// advanced, causing quorum reads to resurrect it. Bounded like
+    /// `key_states`; the durable NVMe LWW state is also consulted when present.
+    pruned_tombstones: Mutex<HashMap<BlockKey, u64>>,
     next_spill_gen: AtomicU64,
     /// Mutation counter driving periodic key-state GC checks.
     key_state_ops: AtomicU64,
@@ -426,6 +432,7 @@ impl StorageEngine {
             spill_q,
             in_flight_spills,
             key_states,
+            pruned_tombstones: Mutex::new(HashMap::new()),
             next_spill_gen: AtomicU64::new(0),
             key_state_ops: AtomicU64::new(0),
             commit_gate,
@@ -510,22 +517,56 @@ impl StorageEngine {
         }
     }
 
-    /// Effective tombstone HLC to report on `NotFound`: exact per-key
-    /// tombstone when retained, otherwise the durable GC floor watermark (a
-    /// lower bound for any pruned tombstone) rather than silently reporting 0.
-    pub fn not_found_hlc(&self, key: BlockKey) -> u64 {
-        match self.tombstone_ts(key) {
-            Some(ts) => ts,
-            None => self.gc_floor_hlc(),
-        }
-    }
-
     /// Exact retained per-key tombstone HLC for wire `NotFound` responses, or
     /// `0` when no per-key tombstone is retained. Never reports the global
     /// `gc_floor_hlc`: that watermark is shared by every key and must not be
     /// mistaken for a tombstone on an unrelated key.
+    ///
+    /// Consults the in-memory key state first, then exact tombstones preserved
+    /// across key-state GC pruning, then the durable backend LWW tombstone (a
+    /// pruned `KeyState` must not drop a tombstone still retained by NVMe).
     pub fn exact_tombstone_hlc(&self, key: BlockKey) -> u64 {
-        self.tombstone_ts(key).unwrap_or(0)
+        let shard = self.key_states[key_shard_idx(key)].lock();
+        if let Some(st) = shard.get(&key) {
+            return st.tombstone_ts.unwrap_or(0);
+        }
+        if let Some(ts) = self.pruned_tombstones.lock().get(&key).copied() {
+            return ts;
+        }
+        self.nvme
+            .as_ref()
+            .and_then(|n| n.exact_tombstone_hlc(key))
+            .unwrap_or(0)
+    }
+
+    /// Authoritative per-key state HLC observed when a `Put` was rejected as
+    /// `Stale`. Returns `0` when the rejection came solely from the global GC
+    /// floor on a key with no retained per-key state/tombstone; the client can
+    /// then treat read-repair as a best-effort skip instead of failing an
+    /// already-established quorum read.
+    pub fn put_rejection_hlc(&self, key: BlockKey) -> u64 {
+        let shard = self.key_states[key_shard_idx(key)].lock();
+        if let Some(st) = shard.get(&key) {
+            return st.tombstone_ts.unwrap_or(0).max(st.last_hlc);
+        }
+        if let Some(ts) = self.pruned_tombstones.lock().get(&key).copied() {
+            return ts;
+        }
+        self.nvme
+            .as_ref()
+            .and_then(|n| n.exact_tombstone_hlc(key))
+            .unwrap_or(0)
+    }
+
+    fn record_pruned_tombstone_locked(&self, key: BlockKey, ts: u64) {
+        let mut pruned = self.pruned_tombstones.lock();
+        if pruned.len() >= MAX_KEY_STATES && !pruned.contains_key(&key) {
+            if let Some((&victim, _)) = pruned.iter().min_by_key(|(&k, &v)| (v, k.lo, k.hi)) {
+                pruned.remove(&victim);
+            }
+        }
+        let entry = pruned.entry(key).or_insert(0);
+        *entry = (*entry).max(ts);
     }
 
     /// Bound retained per-key state by evicting entries absent from L1, L2,
@@ -611,6 +652,11 @@ impl StorageEngine {
             let mut states = self.key_states[item.shard_idx].lock();
             if states.get(&item.key).copied() == Some(item.state) {
                 states.remove(&item.key);
+                if let Some(ts) = item.state.tombstone_ts {
+                    // Preserve the exact per-key tombstone even though the
+                    // volatile key-state entry is being pruned.
+                    self.record_pruned_tombstone_locked(item.key, ts);
+                }
                 removed += 1;
             }
         }
@@ -705,6 +751,7 @@ impl StorageEngine {
                 if hlc_ts > st.last_hlc {
                     st.last_hlc = hlc_ts;
                 }
+                self.pruned_tombstones.lock().remove(&key);
             }
             let evicted = std::mem::take(&mut res.evicted);
             (res, evicted)
@@ -986,6 +1033,7 @@ impl StorageEngine {
             if hlc_ts > s.last_hlc {
                 s.last_hlc = hlc_ts;
             }
+            self.pruned_tombstones.lock().remove(&key);
         }
         let d1 = self.slab.delete(key, hlc_ts);
         let d_inf = self.in_flight_spills.write().remove(&key).is_some();
@@ -2499,7 +2547,7 @@ mod tests {
     }
 
     #[test]
-    fn p1_3_pruned_tombstone_not_found_hlc_reports_floor() {
+    fn p1_3_pruned_tombstone_exact_hlc_is_preserved_without_leaking_floor() {
         let fake = FakeBackend::new(false, false);
         let engine = build_test_engine(fake.clone(), 4, 4);
         let key = test_key(820);
@@ -2510,18 +2558,21 @@ mod tests {
         let removed = engine.gc_key_states_with_cap(0);
         assert!(removed >= 1, "tombstone state must be pruned");
         assert_eq!(engine.tombstone_ts(key), None);
-        // The wire-facing exact tombstone is 0 once the per-key state is
-        // pruned; the global GC floor must not be conflated with it.
-        assert_eq!(engine.exact_tombstone_hlc(key), 0);
-        let not_found = engine.not_found_hlc(key);
-        assert!(
-            not_found >= 200,
-            "NotFound after tombstone pruning must report the GC floor, got {not_found}"
-        );
-        assert_eq!(not_found, engine.gc_floor_hlc());
-        // Stale put at the pruned tombstone HLC is rejected; newer succeeds.
+        // Pruning the volatile KeyState must not lose the exact per-key
+        // tombstone: genuinely deleted keys must still report 200 (not the
+        // global GC floor and not 0).
+        assert_eq!(engine.exact_tombstone_hlc(key), 200);
+        assert_eq!(engine.gc_floor_hlc(), 200);
+        // An unrelated absent key has no exact tombstone even though the
+        // global floor is 200.
+        let unrelated = test_key(821);
+        assert_eq!(engine.exact_tombstone_hlc(unrelated), 0);
+        // Stale put at the pruned tombstone HLC is rejected; newer succeeds
+        // and supersedes the preserved tombstone.
         assert!(!engine.put(key, &payload, None, 200).unwrap().applied);
+        assert_eq!(engine.put_rejection_hlc(key), 200);
         assert!(engine.put(key, &payload, None, 201).unwrap().applied);
+        assert_eq!(engine.exact_tombstone_hlc(key), 0);
     }
 
     #[test]
@@ -2582,7 +2633,8 @@ mod tests {
         assert_eq!(engine.gc_floor_hlc(), 300);
         assert_eq!(fake.gc_floor_hlc(), 300);
         assert_eq!(engine.tombstone_ts(key), None);
-        assert!(engine.not_found_hlc(key) >= 300);
+        assert_eq!(engine.exact_tombstone_hlc(key), 300);
+        assert_eq!(engine.gc_floor_hlc(), 300);
         assert!(!engine.gc_pending.load(Ordering::Acquire));
     }
 

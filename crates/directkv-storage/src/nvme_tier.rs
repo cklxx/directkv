@@ -76,6 +76,11 @@ pub trait NvmeBackend: Send + Sync {
     fn recovered_key_states(&self) -> Vec<(BlockKey, u64, Option<u64>)> {
         Vec::new()
     }
+    /// Durable exact per-key tombstone HLC retained by the backend LWW state,
+    /// if the key is absent from the live index and tombstoned.
+    fn exact_tombstone_hlc(&self, _key: BlockKey) -> Option<u64> {
+        None
+    }
     /// Durable GC HLC floor: stale mutations with `hlc_ts <= floor` are rejected.
     fn gc_floor_hlc(&self) -> u64 {
         0
@@ -113,6 +118,9 @@ impl NvmeBackend for NvmeTier {
     }
     fn recovered_key_states(&self) -> Vec<(BlockKey, u64, Option<u64>)> {
         NvmeTier::recovered_key_states(self)
+    }
+    fn exact_tombstone_hlc(&self, key: BlockKey) -> Option<u64> {
+        NvmeTier::exact_tombstone_hlc(self, key)
     }
     fn gc_floor_hlc(&self) -> u64 {
         NvmeTier::gc_floor_hlc(self)
@@ -1018,6 +1026,16 @@ impl NvmeTier {
             }
         }
         out
+    }
+
+    /// Exact per-key tombstone HLC retained in the durable LWW state while
+    /// the key has no live index entry.
+    pub fn exact_tombstone_hlc(&self, key: BlockKey) -> Option<u64> {
+        let lww = self.lww.lock();
+        if self.index.read().contains_key(&key) {
+            return None;
+        }
+        lww.get(&key).and_then(|st| st.tombstone_ts)
     }
 
     fn compact_if_needed(&self, log: &mut IndexLog, lww: &HashMap<BlockKey, LwwState>) {

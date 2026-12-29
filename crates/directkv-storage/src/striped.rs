@@ -293,6 +293,10 @@ impl NvmeBackend for NvmeStripedTier {
         out
     }
 
+    fn exact_tombstone_hlc(&self, key: BlockKey) -> Option<u64> {
+        self.tiers[self.placement_disk(key)].exact_tombstone_hlc(key)
+    }
+
     fn gc_floor_hlc(&self) -> u64 {
         self.tiers
             .iter()

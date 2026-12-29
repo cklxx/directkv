@@ -667,32 +667,19 @@ fn merge_one_locked(
         return MergeOutcome::REJECTED;
     }
 
-    let higher_incarnation = prev
-        .as_ref()
-        .is_none_or(|cur| desc.incarnation > cur.incarnation);
     if desc.status == NodeStatus::Alive {
         if direct_contact {
             // Only direct contact (or an explicit `mark_heard`/Ping/Ack from
             // this node) may refresh liveness.
             g.last_heard.insert(desc.node_id, now);
-        } else {
-            match &prev {
-                // Indirect Alive may admit a brand-new member with a fresh
-                // bootstrap liveness timestamp.
-                None => {
-                    g.last_heard.insert(desc.node_id, now);
-                }
-                // A strictly higher incarnation from Suspect is a legitimate
-                // refutation that clears suspicion (and resets liveness).
-                Some(cur) if cur.status == NodeStatus::Suspect && higher_incarnation => {
-                    g.last_heard.insert(desc.node_id, now);
-                }
-                // Indirect Alive for an existing Alive/Dead entry (including
-                // Dead -> Alive revival at ANY incarnation, equal or higher)
-                // must NEVER insert or refresh last_heard, otherwise repeated
-                // +1 Alive gossip/snapshots defeat sweep_timeouts forever.
-                Some(_) => {}
-            }
+        } else if prev.is_none() {
+            // Indirect Alive may admit a brand-new member with a fresh
+            // bootstrap liveness timestamp. Indirect Alive for ANY existing
+            // member (including Suspect -> Alive at any incarnation and
+            // Dead -> Alive revival) must NEVER insert or refresh last_heard,
+            // otherwise repeated +1 indirect Alive gossip/snapshots can
+            // defeat sweep_timeouts forever.
+            g.last_heard.insert(desc.node_id, now);
         }
         g.suspect_since.remove(&desc.node_id);
         g.dead_since.remove(&desc.node_id);
@@ -812,20 +799,19 @@ mod tests {
     }
 
     #[test]
-    fn higher_incarnation_alive_refutation_resets_last_heard_and_clears_suspect() {
+    fn higher_incarnation_alive_refutation_clears_suspect_without_refreshing_last_heard() {
         let t = table();
         t.merge_member(desc(2, 1, NodeStatus::Suspect), false);
+        let stale = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .unwrap_or_else(|| Instant::now() - Duration::from_millis(10));
         {
             let mut g = t.inner.write();
-            let stale = Instant::now()
-                .checked_sub(Duration::from_secs(60))
-                .unwrap_or_else(|| Instant::now() - Duration::from_millis(10));
             g.last_heard.insert(2, stale);
             g.suspect_since
                 .insert(2, Instant::now() - Duration::from_millis(500));
         }
 
-        let before = Instant::now();
         t.merge_member(desc(2, 2, NodeStatus::Alive), false);
 
         let snap = t.ring_snapshot();
@@ -833,14 +819,50 @@ mod tests {
         assert_eq!(peer.status, NodeStatus::Alive);
         assert_eq!(peer.incarnation, 2);
         let g = t.inner.read();
-        let heard = *g.last_heard.get(&2).unwrap();
-        assert!(
-            heard >= before,
-            "higher-incarnation Alive refutation must reset last_heard"
+        assert_eq!(
+            g.last_heard.get(&2).copied(),
+            Some(stale),
+            "indirect Suspect -> Alive@+1 must never refresh last_heard"
         );
         assert!(
             !g.suspect_since.contains_key(&2),
             "suspect_since must be cleared on refutation"
+        );
+    }
+
+    #[test]
+    fn indirect_suspect_to_alive_plus_one_never_refreshes_last_heard() {
+        let t = MembershipTable::new(
+            desc(1, 1, NodeStatus::Alive),
+            Duration::from_millis(20),
+            Duration::from_millis(60),
+        );
+        assert!(t.merge_member(desc(2, 1, NodeStatus::Alive), true));
+        let stale = Instant::now() - Duration::from_secs(5);
+        t.set_last_heard(2, stale);
+        // Locally suspect the peer, then feed repeated indirect Alive@+1
+        // gossip; liveness must stay stale so sweep_timeouts still expires it.
+        t.merge_member(desc(2, 1, NodeStatus::Suspect), false);
+        for inc in 2..=4u64 {
+            let mut alive = desc(2, inc, NodeStatus::Alive);
+            alive.incarnation = inc;
+            assert!(t.merge_member(alive, false));
+            assert_eq!(
+                t.last_heard_at(2),
+                Some(stale),
+                "indirect Suspect -> Alive@{inc} must not refresh last_heard"
+            );
+        }
+        assert_eq!(
+            t.ring_snapshot().get_node(2).unwrap().status,
+            NodeStatus::Alive
+        );
+        // A subsequent sweep still re-suspects the peer from its old liveness.
+        t.sweep_timeouts();
+        assert_eq!(
+            t.ring_snapshot().get_node(2).unwrap().status,
+            NodeStatus::Suspect,
+            "old last_heard must still drive failure detection after indirect revivals"
         );
     }
 

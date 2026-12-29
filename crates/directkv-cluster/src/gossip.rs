@@ -581,13 +581,14 @@ fn handle_control_msg(
                 return;
             }
             let owner = membership.member_by_control_addr(src);
+            let is_known_member = owner.is_some();
             if let Some(owner) = &owner {
                 if owner.node_id != from_id {
                     return;
                 }
             }
             let now = Instant::now();
-            if !state.allow_ping_from(src, now, owner.is_some()) {
+            if !state.allow_ping_from(src, now, is_known_member) {
                 return;
             }
             // Never let an unrelated control endpoint hijack an existing
@@ -603,10 +604,13 @@ fn handle_control_msg(
                 membership.mark_heard(from_id);
             }
             // Global backstop (alongside the per-source bucket above) bounds
-            // aggregate `Ack` reflection even when every Ping spoofs a distinct
-            // source address. Applied after accepting the direct Ping so
-            // liveness still advances, but before constructing/sending Ack.
-            if !state.ack_rate.allow(now) {
+            // aggregate `Ack` reflection from unauthenticated/spoofed sources.
+            // Authenticated known-member endpoints are exempt: they remain
+            // bounded by their per-source bucket, and must not be starved by
+            // an attacker saturating the global cap (nor self-drop Acks in a
+            // larger cluster). Applied after accepting the direct Ping so
+            // liveness still advances, before constructing/sending Ack.
+            if !is_known_member && !state.ack_rate.allow(now) {
                 return;
             }
             // Always Ack (even when the descriptor was rejected) so a restarted
@@ -641,16 +645,19 @@ fn handle_control_msg(
                 }
                 return;
             }
-            // Direct Ack: accept only from an authenticated known member
-            // endpoint with matching identity, or a strictly matched outbound
-            // direct Ping reply from that exact endpoint (bootstrap seed).
+            // Direct Ack: accept only a strictly matched outbound direct Ping
+            // reply or relayed PingReq probe for this exact `(src, seq)`, from
+            // either an authenticated known member endpoint with matching
+            // identity or a bootstrap seed. Unsolicited Acks from known
+            // member endpoints must not refresh liveness or mutate membership.
             let direct_auth = match &src_owner {
                 Some(owner) => {
                     if owner.node_id != from_id {
                         return;
                     }
-                    state.pending_outbound.remove(&(src, seq));
-                    true
+                    let had_outbound = state.pending_outbound.remove(&(src, seq)).is_some();
+                    let had_pending_ping = state.pending_pings.contains_key(&(src, seq));
+                    had_outbound || had_pending_ping
                 }
                 None => state.pending_outbound.remove(&(src, seq)).is_some(),
             };
@@ -1479,8 +1486,10 @@ mod tests {
             members: vec![victim_dead, victim_alive_attacker],
         };
         let mut state = GossipState::new();
-        // Authenticated sender endpoint/from_id, but the member descriptors
-        // for victim are still indirect and must not rewrite its endpoint.
+        state.insert_pending_outbound(helper_addr, 5, Instant::now());
+        // Authenticated sender endpoint/from_id answering an outstanding
+        // direct Ping, but the member descriptors for victim are still
+        // indirect and must not rewrite its endpoint.
         handle_control_msg(&sock, &table, helper_addr, ack, &mut state);
 
         let snap = table.ring_snapshot();
@@ -1834,6 +1843,124 @@ mod tests {
         ));
         assert!(state.source_ping_rate.contains_key(&known_src));
         assert_eq!(state.source_ping_rate.len(), MAX_SOURCE_RATE_BUCKETS);
+    }
+
+    #[test]
+    fn known_member_pings_receive_acks_when_unknown_sources_saturate_global_cap() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let known = UdpSocket::bind("127.0.0.1:0").unwrap();
+        known
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .unwrap();
+        let known_src = known.local_addr().unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let flood_table = MembershipTable::new(
+            desc(1, server_addr),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let mut state = GossipState::new();
+
+        // Saturate the global Ack backstop using distinct unauthenticated
+        // source endpoints (all arrive from unknown addresses). Use a
+        // disposable flood table so the subsequent legitimate Ack payload
+        // stays small enough for the test socket receive buffer.
+        let mut unknown_receivers = Vec::new();
+        for i in 0..(MAX_ACK_REPLIES_PER_SEC as usize + 8) {
+            let r = UdpSocket::bind("127.0.0.1:0").unwrap();
+            r.set_nonblocking(true).unwrap();
+            let src = r.local_addr().unwrap();
+            let node_id = 1000 + i as u32;
+            let msg = ControlMsg::Ping {
+                from_id: node_id,
+                seq: i as u64 + 1,
+                epoch: 0,
+                sender_desc: desc(node_id, src),
+            };
+            handle_control_msg(&server, &flood_table, src, msg, &mut state);
+            unknown_receivers.push(r);
+        }
+        let mut buf = [0u8; 65_536];
+        let mut unknown_replies = 0usize;
+        for r in &unknown_receivers {
+            while let Ok((n, _)) = r.recv_from(&mut buf) {
+                if matches!(
+                    ControlMsg::decode(&buf[..n]).unwrap(),
+                    ControlMsg::Ack { .. }
+                ) {
+                    unknown_replies += 1;
+                }
+            }
+        }
+        assert!(unknown_replies > 0);
+        assert!(
+            unknown_replies <= MAX_ACK_REPLIES_PER_SEC as usize,
+            "unauthenticated Ack backstop exceeded: {unknown_replies}"
+        );
+
+        // A known member bursting well beyond the global 32/s cap must still
+        // receive an Ack for every inbound Ping (its per-source bucket is
+        // still enforced, but it can never be starved by unknown sources).
+        let table = MembershipTable::new(
+            desc(1, server_addr),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        assert!(table.merge_member(desc(2, known_src), false));
+        let burst = (MAX_ACK_REPLIES_PER_SEC as usize) * 2;
+        for seq in 1..=burst as u64 {
+            let msg = ControlMsg::Ping {
+                from_id: 2,
+                seq,
+                epoch: 0,
+                sender_desc: desc(2, known_src),
+            };
+            handle_control_msg(&server, &table, known_src, msg, &mut state);
+        }
+        let mut known_replies = 0usize;
+        while let Ok((n, _)) = known.recv_from(&mut buf) {
+            if matches!(
+                ControlMsg::decode(&buf[..n]).unwrap(),
+                ControlMsg::Ack { .. }
+            ) {
+                known_replies += 1;
+            }
+        }
+        assert_eq!(
+            known_replies, burst,
+            "known-member Pings must bypass the saturated global Ack cap"
+        );
+    }
+
+    #[test]
+    fn unsolicited_known_member_ack_is_ignored() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let known_addr: SocketAddr = "127.0.0.1:41111".parse().unwrap();
+        table.merge_member(desc(2, known_addr), false);
+        let stale = Instant::now() - Duration::from_secs(30);
+        table.set_last_heard(2, stale);
+        let forged = ControlMsg::Ack {
+            from_id: 2,
+            seq: 77,
+            epoch: 9,
+            members: vec![desc(3, "127.0.0.1:41112".parse().unwrap())],
+        };
+        let mut state = GossipState::new();
+        handle_control_msg(&sock, &table, known_addr, forged, &mut state);
+        assert!(
+            table.ring_snapshot().get_node(3).is_none(),
+            "unsolicited known-member Ack must not admit members"
+        );
+        assert_eq!(
+            table.last_heard_at(2),
+            Some(stale),
+            "unsolicited known-member Ack must not refresh liveness"
+        );
     }
 
     #[test]
