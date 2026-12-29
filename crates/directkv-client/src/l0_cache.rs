@@ -134,6 +134,7 @@ impl Shard {
         if hlc_ts == 0 {
             return;
         }
+        let prev = self.floor.get(&key).copied();
         let mut new_val = (hlc_ts, crc);
         if let Some(&(cur_hlc, cur_crc)) = self.floor.get(&key) {
             if hlc_ts < cur_hlc {
@@ -149,14 +150,32 @@ impl Shard {
         }
         self.floor.insert(key, new_val);
         if self.floor.len() > MAX_REMOVED_HLC_PER_SHARD {
-            if let Some(victim) = self
+            let victim = self
                 .floor
                 .iter()
                 .filter(|(&k, _)| k != key)
-                .min_by_key(|(_, &(v, _))| v)
-                .map(|(&k, _)| k)
-            {
-                self.floor.remove(&victim);
+                .min_by_key(|(_, &(v, c))| (c.is_none(), v))
+                .map(|(&k, &(_, c))| (k, c));
+            match victim {
+                Some((vkey, Some(_))) => {
+                    self.floor.remove(&vkey);
+                }
+                Some((vkey, None)) => {
+                    if new_val.1.is_some() {
+                        // Never displace a tombstone for an eviction floor.
+                        match prev {
+                            Some(old) if old != new_val => {
+                                self.floor.insert(key, old);
+                            }
+                            _ => {
+                                self.floor.remove(&key);
+                            }
+                        }
+                    } else {
+                        self.floor.remove(&vkey);
+                    }
+                }
+                None => {}
             }
         }
     }
@@ -188,6 +207,13 @@ impl Shard {
         };
         if watermark > 0 {
             self.record_floor(key, watermark, None);
+        }
+        if hlc_ts == 0 && !evicted {
+            if let Some(&(fl_hlc, Some(_))) = self.floor.get(&key) {
+                // Explicit removal after TTL/LRU eviction upgrades the
+                // eviction floor to a tombstone so re-caching is blocked.
+                self.record_floor(key, fl_hlc, None);
+            }
         }
         evicted
     }
@@ -594,5 +620,50 @@ mod tests {
         );
         lru.put(a, vec![1u8; 100], 1, 10);
         assert_eq!(lru.get(a, &mut out), Some((1, 10)));
+    }
+
+    #[test]
+    fn floor_cap_prefers_eviction_floors_and_never_displaces_tombstones() {
+        let mk = |hi: u64| BlockKey { lo: 0, hi };
+        let mut shard = Shard::new(4096, Duration::from_secs(30));
+        let evict = mk(MAX_REMOVED_HLC_PER_SHARD as u64 + 10);
+        for i in 0..MAX_REMOVED_HLC_PER_SHARD as u64 {
+            shard.record_floor(mk(i + 1), 1_000 + i, None);
+        }
+        shard.record_floor(evict, 9_999, Some(0xAA));
+        assert_eq!(shard.floor.len(), MAX_REMOVED_HLC_PER_SHARD);
+        assert!(!shard.floor.contains_key(&evict));
+        assert!(shard.floor.values().all(|(_, crc)| crc.is_none()));
+
+        let mut mixed = Shard::new(4096, Duration::from_secs(30));
+        let floor_key = mk(MAX_REMOVED_HLC_PER_SHARD as u64 + 20);
+        for i in 0..MAX_REMOVED_HLC_PER_SHARD as u64 - 1 {
+            mixed.record_floor(mk(i + 1), 1_000 + i, None);
+        }
+        mixed.record_floor(floor_key, 500, Some(0xBB));
+        let fresh = mk(MAX_REMOVED_HLC_PER_SHARD as u64 + 21);
+        mixed.record_floor(fresh, 9_999, None);
+        assert_eq!(mixed.floor.len(), MAX_REMOVED_HLC_PER_SHARD);
+        assert!(!mixed.floor.contains_key(&floor_key));
+        assert!(mixed.floor.contains_key(&fresh));
+    }
+
+    #[test]
+    fn explicit_remove_after_ttl_expiry_blocks_recache() {
+        let cache = L0ClientCache::with_ttl(64 * 1024, Duration::from_millis(30));
+        let key = BlockKey { lo: 13, hi: 13 };
+        let payload = vec![0x5Au8; 48];
+        cache.put(key, payload.clone(), 0x1234, 777);
+        std::thread::sleep(Duration::from_millis(60));
+        let mut out = Vec::new();
+        assert!(cache.get(key, &mut out).is_none());
+        cache.remove(key);
+        cache.put(key, payload.clone(), 0x1234, 777);
+        assert!(
+            cache.get(key, &mut out).is_none(),
+            "explicit remove after TTL expiry must block same-HLC re-caching"
+        );
+        cache.put(key, payload.clone(), 0x1234, 778);
+        assert_eq!(cache.get(key, &mut out), Some((0x1234, 778)));
     }
 }

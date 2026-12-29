@@ -517,6 +517,7 @@ struct NvmeGeometry {
 fn compute_geometry(config: &NvmeConfig) -> io::Result<NvmeGeometry> {
     let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg.to_string());
     if config.max_payload_len == 0
+        || config.max_payload_len > directkv_core::protocol::MAX_DP_PAYLOAD
         || config.max_payload_len > (u32::MAX as usize) - DISK_HEADER_OFFSET
     {
         return Err(invalid("nvme max_payload_len out of range"));
@@ -2460,6 +2461,21 @@ mod tests {
             .expect("striped invalid geometry must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(!extra.exists());
+    }
+
+    #[test]
+    fn p2_7_nvme_max_payload_len_capped_by_dp_payload() {
+        let (dir, _guard) = unique_dir("geom-dp-cap");
+        let mut cfg = make_cfg(dir.join("cap.slab"), Vec::new());
+        cfg.max_payload_len = directkv_core::protocol::MAX_DP_PAYLOAD + 1;
+        let err = compute_geometry(&cfg).expect_err("over-DP payload must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            NvmeTier::open(cfg.clone()).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        cfg.max_payload_len = directkv_core::protocol::MAX_DP_PAYLOAD;
+        assert!(compute_geometry(&cfg).is_ok());
     }
 
     #[test]

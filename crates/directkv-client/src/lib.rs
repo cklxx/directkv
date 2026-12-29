@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use directkv_cluster::membership::normalize_addr;
 use directkv_cluster::MembershipTable;
-use directkv_core::protocol::MAX_DP_PAYLOAD;
+use directkv_core::protocol::{MAX_DP_PAYLOAD, MAX_SHM_NAME_LEN};
 use directkv_core::{
     BlockKey, ConsistentHashRing, ControlMsg, CrcBridgeManifest, DataStatus, NodeDescriptor,
     NodeStatus, PrefixHasher, SlabReadOutcome,
@@ -110,6 +110,8 @@ const MAX_UNTRUSTED_NEW_NODES_PER_REFRESH: usize = 8;
 const MAX_UNTRUSTED_TOTAL_ADMISSIONS: usize = 64;
 /// Monotonic sliding admission window for untrusted new node IDs.
 const UNTRUSTED_ADMISSION_WINDOW: Duration = Duration::from_secs(10);
+/// Maximum remote HLC skew accepted when observing GET/PUT responses.
+const MAX_HLC_OBSERVE_SKEW_NS: u64 = 300 * 1_000_000_000;
 /// Hard cap on control endpoints probed per topology refresh so a large or
 /// ghost-filled membership cannot serialize 150ms timeouts across every node.
 const MAX_REFRESH_TARGETS: usize = 16;
@@ -400,6 +402,20 @@ impl HlcState {
             self.issued = floor;
         }
     }
+
+    /// Advance the clock past a valid remote HLC observed in a response,
+    /// ignoring invalid/sentinel values and conflicts beyond `max_skew_ns`.
+    fn observe(&mut self, hlc: u64, now_ns: u64, max_skew_ns: u64) {
+        if !directkv_storage::valid_mutation_hlc(hlc) || hlc > now_ns.saturating_add(max_skew_ns) {
+            return;
+        }
+        if hlc > self.issued {
+            self.issued = hlc;
+        }
+        if hlc > self.committed {
+            self.committed = hlc;
+        }
+    }
 }
 
 thread_local! {
@@ -571,6 +587,15 @@ impl DirectKvClient {
     }
 
     #[inline]
+    fn observe_hlc_ts(&self, hlc_ts: u64) {
+        if hlc_ts != 0 {
+            self.hlc
+                .lock()
+                .observe(hlc_ts, current_time_ns(), MAX_HLC_OBSERVE_SKEW_NS);
+        }
+    }
+
+    #[inline]
     fn get_hint(&self, key: BlockKey, node_id: u32) -> Option<u32> {
         if self.hint_count.load(Ordering::Acquire) == 0 {
             return None;
@@ -690,6 +715,7 @@ impl DirectKvClient {
                 Ok(resp) => match DataStatus::from_u16(resp.status) {
                     DataStatus::Ok => {
                         all_bad_request = false;
+                        self.observe_hlc_ts(resp.hlc_ts);
                         if resp.payload_crc32c != payload_crc {
                             last_err = Some(io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -706,13 +732,13 @@ impl DirectKvClient {
                     DataStatus::Stale => {
                         all_bad_request = false;
                         saw_stale = true;
+                        let conflict_hlc = if directkv_storage::valid_mutation_hlc(resp.hlc_ts) {
+                            resp.hlc_ts
+                        } else {
+                            0
+                        };
+                        self.observe_hlc_ts(conflict_hlc);
                         if let Some(l0) = &self.l0 {
-                            let conflict_hlc = if directkv_storage::valid_mutation_hlc(resp.hlc_ts)
-                            {
-                                resp.hlc_ts
-                            } else {
-                                0
-                            };
                             l0.remove_at(key, hlc_ts.max(conflict_hlc));
                         }
                         last_err = Some(io::Error::new(
@@ -862,6 +888,7 @@ impl DirectKvClient {
                         let hint = self.get_hint(key, node_id);
                         let outcome = rdma_read_with_retry(reader, key, hint, out_buf);
                         if let Some((slot_idx, res)) = rdma_outcome_hit(outcome, node_id) {
+                            self.observe_hlc_ts(res.hlc_ts);
                             if res.path == ReadPath::OneHopRdmaAssocDir {
                                 if let Some(desc) = snap.ring.get_node(node_id) {
                                     self.put_hint(key, node_id, slot_idx, desc.num_slots);
@@ -947,6 +974,7 @@ impl DirectKvClient {
                         ));
                         continue; // Corruption on wire -> failover to next replica!
                     }
+                    self.observe_hlc_ts(resp.hlc_ts);
                     self.metrics.tcp_fallbacks.fetch_add(1, Ordering::Relaxed);
                     if attempt > 0 {
                         self.metrics
@@ -979,6 +1007,7 @@ impl DirectKvClient {
                             continue;
                         }
                         // Valid authoritative miss on this replica.
+                        self.observe_hlc_ts(resp.hlc_ts);
                         saw_clean_miss = true;
                     } else {
                         last_err = Some(io::Error::new(
@@ -1055,6 +1084,7 @@ impl DirectKvClient {
                     let outcome =
                         rdma_read_with_retry(reader, key, self.get_hint(key, node_id), &mut tmp);
                     if let Some((slot_idx, res)) = rdma_outcome_hit(outcome, node_id) {
+                        self.observe_hlc_ts(res.hlc_ts);
                         self.put_hint(key, node_id, slot_idx, desc.num_slots);
                         rdma_hit = Some(res);
                     }
@@ -1081,6 +1111,7 @@ impl DirectKvClient {
                         // Unconditional CRC check (empty payload legitimately
                         // hashes to 0; forged 0 on non-empty data is rejected).
                         if crc == resp.payload_crc32c {
+                            self.observe_hlc_ts(resp.hlc_ts);
                             self.put_hint(key, node_id, resp.slot_idx, desc.num_slots);
                             let res = ClientReadResult {
                                 len: tmp.len(),
@@ -1108,6 +1139,7 @@ impl DirectKvClient {
                         // shared global GC floor) and must not outrank a
                         // live value on another replica.
                         let exact_tombstone = resp.hlc_ts != 0;
+                        self.observe_hlc_ts(resp.hlc_ts);
                         responses.push(ReplicaResp {
                             node_id,
                             addr: desc.data_addr,
@@ -1244,6 +1276,11 @@ impl DirectKvClient {
         } else if let Some(best_res) = responses[bi].result {
             let best_data = std::mem::take(&mut responses[bi].data);
             let best_crc = responses[bi].crc;
+            // Publish the winning value to L0 BEFORE read-repair so a failed
+            // repair never leaves an older cached L0 value live.
+            if let Some(l0) = &self.l0 {
+                l0.put(key, best_data.clone(), best_crc, best_hlc);
+            }
             // Repair only replicas whose state is strictly older than best.
             // A Stale repair carrying `hlc_ts == 0` is a global-GC-floor-only
             // rejection on an absent key (no exact per-key conflict/tombstone)
@@ -1315,10 +1352,9 @@ impl DirectKvClient {
                     }
                 }
             }
-            if let Some(l0) = &self.l0 {
+            if self.l0.is_some() {
                 out_buf.clear();
                 out_buf.extend_from_slice(&best_data);
-                l0.put(key, best_data, best_crc, best_hlc);
             } else {
                 *out_buf = best_data;
             }
@@ -1660,6 +1696,12 @@ fn refresh_topology_once(
                         m.data_addr = normalize_addr(m.data_addr);
                         let direct = Some(m.node_id) == src_owner && m.control_addr == src_norm;
                         let id = m.node_id;
+                        if m.control_addr.port() == 0
+                            || m.data_addr.port() == 0
+                            || m.shm_name.len() > MAX_SHM_NAME_LEN
+                        {
+                            continue;
+                        }
                         if !trusted_full_snapshot && !direct {
                             // Non-seed/learned responder claiming another node
                             // ID: never accept Dead/Suspect demotions,
@@ -1673,11 +1715,11 @@ fn refresh_topology_once(
                                 Some(cur) if cur == &m => {}
                                 Some(_) => continue,
                                 None => {
-                                    if !admission.try_admit(id, Instant::now()) {
-                                        continue;
-                                    }
-                                    if occupied.contains(&m.control_addr)
+                                    if collected.contains_key(&id)
+                                        || collected.len() >= MAX_TOPOLOGY_MEMBERS
+                                        || occupied.contains(&m.control_addr)
                                         || occupied.contains(&m.data_addr)
+                                        || !admission.try_admit(id, Instant::now())
                                     {
                                         continue;
                                     }
@@ -2133,6 +2175,24 @@ mod tests {
             .issue(1)
             .expect_err("overflowing HLC clock must fail closed");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn hlc_observe_is_bounded_and_advances_next_issue() {
+        let mut state = HlcState::default();
+        let now = 10_000u64;
+        let skew = MAX_HLC_OBSERVE_SKEW_NS;
+        for bad in [0u64, directkv_storage::MAX_VALID_HLC, now + skew + 1] {
+            state.observe(bad, now, skew);
+            assert_eq!((state.issued, state.committed), (0, 0));
+        }
+        state.observe(5_000, now, skew);
+        assert_eq!((state.issued, state.committed), (5_000, 5_000));
+        assert_eq!(state.issue(1_000).unwrap(), 5_001);
+        state.observe(4_000, now, skew);
+        assert_eq!(state.issued, 5_001);
+        state.observe(now + skew, now, skew);
+        assert_eq!((state.issued, state.committed), (now + skew, now + skew));
     }
 
     fn snapshot_member(node_id: u32) -> NodeDescriptor {
@@ -3567,7 +3627,7 @@ mod tests {
             1,
             FakeGetReply::NotFound { hlc: 0 },
             Some((DataStatus::Stale as u16, 300)),
-            ops,
+            ops.clone(),
         );
         let mut client = fake_quorum_client(vec![n1]);
         client.config.write_quorum = 1;
@@ -3590,8 +3650,83 @@ mod tests {
             l0.get(key, &mut out).is_none(),
             "conflict watermark @300 must reject re-caching stale value @250"
         );
+        // Behind-clock client observes the conflict HLC and its next write
+        // advances strictly past it.
+        assert!(client.hlc.lock().issued >= 300);
+        let _ = client.put(key, &[2u8; 32]);
+        let ops = ops.lock().unwrap();
+        assert!(
+            ops.len() >= 2 && ops[1].1 > 300,
+            "next write after stale conflict must exceed conflict hlc: {ops:?}"
+        );
+        drop(ops);
         drop(client);
         h1.join().unwrap();
+    }
+
+    #[test]
+    fn stale_conflict_advances_hlc_without_l0_enabled() {
+        let ops: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (n1, h1) = spawn_fake_data_node_with_mutation_reply(
+            1,
+            FakeGetReply::NotFound { hlc: 0 },
+            Some((DataStatus::Stale as u16, 500)),
+            ops.clone(),
+        );
+        let mut client = fake_quorum_client(vec![n1]);
+        client.config.write_quorum = 1;
+        let key = BlockKey::from_bytes(981, b"stale-put-no-l0");
+        let _clock = TestClockOverride::set(100);
+        assert!(client.put(key, &[1u8; 32]).is_err());
+        let _ = client.put(key, &[1u8; 32]);
+        let ops = ops.lock().unwrap();
+        assert!(
+            ops.len() >= 2 && ops[1].1 > 500,
+            "behind-clock client must advance past stale conflict without L0: {ops:?}"
+        );
+        drop(ops);
+        drop(client);
+        h1.join().unwrap();
+    }
+
+    #[test]
+    fn quorum_read_publishes_l0_before_failed_read_repair() {
+        let payload = vec![0x66u8; 64];
+        let ops1: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ops2: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (n1, h1) = spawn_fake_data_node(
+            1,
+            FakeGetReply::Ok {
+                data: payload.clone(),
+                hlc: 100,
+            },
+            ops1,
+        );
+        let (n2, h2) = spawn_fake_data_node_with_mutation_reply(
+            2,
+            FakeGetReply::NotFound { hlc: 0 },
+            Some((DataStatus::StorageErr as u16, 0)),
+            ops2,
+        );
+        let mut client = fake_quorum_client(vec![n1, n2]);
+        client.l0 = Some(L0ClientCache::new(64 * 1024));
+        let key = BlockKey::from_bytes(979, b"repair-error-l0");
+        client.l0.as_ref().unwrap().put(key, vec![0u8; 8], 1, 10);
+        let mut out = Vec::new();
+        let err = client
+            .get_quorum_with_repair(key, &mut out)
+            .expect_err("failed read-repair must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let mut cached = Vec::new();
+        assert_eq!(
+            client.l0.as_ref().unwrap().get(key, &mut cached),
+            Some((crc32c_hw(&payload), 100)),
+            "failed repair must not leave older L0 value live"
+        );
+        assert_eq!(cached, payload);
+        drop(client);
+        h1.join().unwrap();
+        h2.join().unwrap();
     }
 
     #[test]
@@ -3965,6 +4100,82 @@ mod tests {
         assert!(endpoints_collide(&a, &b));
         b.data_addr = "[::ffff:127.0.0.1]:45001".parse().unwrap();
         assert!(!endpoints_collide(&a, &b));
+    }
+
+    #[test]
+    fn invalid_untrusted_descriptors_do_not_burn_admission_budget() {
+        let (seed_sock, attacker_sock) = (
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+        );
+        let (seed_addr, attacker_addr) = (
+            seed_sock.local_addr().unwrap(),
+            attacker_sock.local_addr().unwrap(),
+        );
+        let node1 = NodeDescriptor {
+            control_addr: seed_addr,
+            ..snapshot_member(1)
+        };
+        let attacker = NodeDescriptor {
+            control_addr: attacker_addr,
+            ..snapshot_member(2)
+        };
+        let mut invalid = vec![
+            NodeDescriptor {
+                node_id: 3500,
+                control_addr: seed_addr,
+                ..snapshot_member(3500)
+            },
+            NodeDescriptor {
+                node_id: 3501,
+                control_addr: "127.0.0.1:0".parse().unwrap(),
+                ..snapshot_member(3501)
+            },
+        ];
+        let mut members = vec![attacker.clone()];
+        members.append(&mut invalid);
+        for j in 0..12u32 {
+            let id = 4000 + j;
+            members.push(NodeDescriptor {
+                node_id: id,
+                control_addr: format!("127.0.0.1:{}", 35000 + j).parse().unwrap(),
+                data_addr: format!("127.0.0.1:{}", 36000 + j).parse().unwrap(),
+                ..snapshot_member(id)
+            });
+        }
+        let seed_thread = spawn_one_responder(seed_sock, vec![node1.clone()], 1);
+        let attacker_thread = spawn_one_responder(attacker_sock, members, 2);
+        let table = new_client_membership();
+        assert!(table.merge_member(node1.clone(), false));
+        assert!(table.merge_member(attacker.clone(), false));
+        let (rdma, epoch) = (ShmRdmaFabric::new(), AtomicU64::new(0));
+        let mut init_ring = ConsistentHashRing::new(128);
+        init_ring.upsert_member(node1);
+        init_ring.upsert_member(attacker);
+        let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(init_ring, &rdma)));
+        let alive = refresh_topology_once(
+            &[seed_addr],
+            &rdma,
+            &epoch,
+            &snap,
+            &table,
+            &AtomicUsize::new(0),
+            &Mutex::new(UntrustedAdmission::new()),
+        )
+        .expect("refresh ok");
+        assert_eq!(
+            alive,
+            2 + MAX_UNTRUSTED_NEW_NODES_PER_REFRESH,
+            "invalid descriptors must not consume the admission budget"
+        );
+        let s = snap.read();
+        for id in [3500u32, 3501, 4008, 4011] {
+            assert!(s.ring.get_node(id).is_none(), "node {id} must be rejected");
+        }
+        assert!(s.ring.get_node(4007).is_some());
+        drop(s);
+        seed_thread.join().unwrap();
+        attacker_thread.join().unwrap();
     }
 
     #[test]
