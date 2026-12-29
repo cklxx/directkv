@@ -1,7 +1,7 @@
 //! Decentralized SWIM Membership Table + Incarnation CRDT + Consistent Hash Ring.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use directkv_core::protocol::MAX_SHM_NAME_LEN;
@@ -35,6 +35,19 @@ const MAX_INDIRECT_SELF_REFUTATION_JUMP: u64 = 1 << 20;
 /// preventing an attacker from pre-seeding a new identity near the ceiling.
 const MAX_INITIAL_INDIRECT_INCARNATION: u64 = 1 << 20;
 
+/// Canonicalize IPv4-mapped IPv6 socket addresses (`::ffff:a.b.c.d`) to plain
+/// IPv4 so endpoint ownership/collision checks cannot be bypassed by family
+/// aliasing of the same underlying address.
+pub fn normalize_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => addr,
+        },
+        SocketAddr::V4(_) => addr,
+    }
+}
+
 struct TableInner {
     self_id: u32,
     /// True when `self_id` is a synthetic client sentinel that is not a real
@@ -45,6 +58,8 @@ struct TableInner {
     /// Secondary index mapping each member's `control_addr` to its `node_id`
     /// for O(1) endpoint lookup and address-conflict checks.
     by_ctrl_addr: HashMap<SocketAddr, u32>,
+    /// Secondary index mapping each member's `data_addr` to its `node_id`.
+    by_data_addr: HashMap<SocketAddr, u32>,
     last_heard: HashMap<u32, Instant>,
     suspect_since: HashMap<u32, Instant>,
     dead_since: HashMap<u32, Instant>,
@@ -83,11 +98,17 @@ impl MembershipTable {
         synthetic_self: bool,
     ) -> Self {
         let self_id = self_desc.node_id;
+        let mut self_desc = self_desc;
+        self_desc.control_addr = normalize_addr(self_desc.control_addr);
+        self_desc.data_addr = normalize_addr(self_desc.data_addr);
         let self_ctrl_addr = self_desc.control_addr;
+        let self_data_addr = self_desc.data_addr;
         let mut ring = ConsistentHashRing::new(128);
         ring.upsert_member(self_desc);
         let mut by_ctrl_addr = HashMap::new();
         by_ctrl_addr.insert(self_ctrl_addr, self_id);
+        let mut by_data_addr = HashMap::new();
+        by_data_addr.insert(self_data_addr, self_id);
         let mut last_heard = HashMap::new();
         last_heard.insert(self_id, Instant::now());
         Self {
@@ -96,6 +117,7 @@ impl MembershipTable {
                 synthetic_self,
                 ring,
                 by_ctrl_addr,
+                by_data_addr,
                 last_heard,
                 suspect_since: HashMap::new(),
                 dead_since: HashMap::new(),
@@ -129,10 +151,12 @@ impl MembershipTable {
         let Some(mut me) = g.ring.nodes.remove(&old_id) else {
             return false;
         };
-        let ctrl_addr = me.control_addr;
+        let ctrl_addr = normalize_addr(me.control_addr);
+        let data_addr = normalize_addr(me.data_addr);
         me.node_id = new_id;
         g.ring.nodes.insert(new_id, me);
         g.by_ctrl_addr.insert(ctrl_addr, new_id);
+        g.by_data_addr.insert(data_addr, new_id);
         if let Some(t) = g.last_heard.remove(&old_id) {
             g.last_heard.insert(new_id, t);
         }
@@ -179,7 +203,7 @@ impl MembershipTable {
     /// Look up a currently known member by its control-plane UDP endpoint in O(1).
     pub fn member_by_control_addr(&self, addr: SocketAddr) -> Option<NodeDescriptor> {
         let g = self.inner.read();
-        let &id = g.by_ctrl_addr.get(&addr)?;
+        let &id = g.by_ctrl_addr.get(&normalize_addr(addr))?;
         g.ring.nodes.get(&id).cloned()
     }
 
@@ -502,8 +526,13 @@ fn bump_epoch_locked(g: &mut TableInner) {
 
 fn remove_member_locked(g: &mut TableInner, id: u32) {
     if let Some(removed) = g.ring.nodes.remove(&id) {
-        if g.by_ctrl_addr.get(&removed.control_addr) == Some(&id) {
-            g.by_ctrl_addr.remove(&removed.control_addr);
+        let ctrl = normalize_addr(removed.control_addr);
+        let data = normalize_addr(removed.data_addr);
+        if g.by_ctrl_addr.get(&ctrl) == Some(&id) {
+            g.by_ctrl_addr.remove(&ctrl);
+        }
+        if g.by_data_addr.get(&data) == Some(&id) {
+            g.by_data_addr.remove(&data);
         }
     }
     g.last_heard.remove(&id);
@@ -592,7 +621,7 @@ fn member_slots_used(g: &TableInner) -> usize {
 /// Merge one descriptor into the table.
 fn merge_one_locked(
     g: &mut TableInner,
-    desc: NodeDescriptor,
+    mut desc: NodeDescriptor,
     direct_contact: bool,
     allow_indirect_dead_revive: bool,
     now: Instant,
@@ -606,6 +635,8 @@ fn merge_one_locked(
     if desc.shm_name.len() > MAX_SHM_NAME_LEN {
         return MergeOutcome::REJECTED;
     }
+    desc.control_addr = normalize_addr(desc.control_addr);
+    desc.data_addr = normalize_addr(desc.data_addr);
     let self_id = g.self_id;
     if desc.node_id == self_id {
         let Some(me) = g.ring.nodes.get_mut(&self_id) else {
@@ -676,14 +707,19 @@ fn merge_one_locked(
         // ceiling via unverified gossip.
         return MergeOutcome::REJECTED;
     }
-    if g.by_ctrl_addr
-        .get(&desc.control_addr)
-        .is_some_and(|&owner_id| owner_id != desc.node_id)
-    {
-        // One control endpoint may only own one node identity for ALL merges,
-        // so neither new spoofed IDs nor an existing node can take an endpoint
-        // already owned by another node_id.
-        return MergeOutcome::REJECTED;
+    for addr in [desc.control_addr, desc.data_addr] {
+        if g.by_ctrl_addr
+            .get(&addr)
+            .is_some_and(|&owner_id| owner_id != desc.node_id)
+            || g.by_data_addr
+                .get(&addr)
+                .is_some_and(|&owner_id| owner_id != desc.node_id)
+        {
+            // Control/data endpoints are one shared namespace: no node (via
+            // direct OR indirect contact, at any status/incarnation) may take
+            // an endpoint already owned by another node_id.
+            return MergeOutcome::REJECTED;
+        }
     }
     if prev.is_none() && member_slots_used(g) >= MAX_MEMBERS {
         // Bounded table: reclaim the oldest Dead entry first. Verified direct
@@ -793,13 +829,18 @@ fn merge_one_locked(
     let changed = prev.as_ref().is_none_or(|cur| cur != &desc);
     if changed {
         if let Some(cur) = &prev {
-            if cur.control_addr != desc.control_addr
-                && g.by_ctrl_addr.get(&cur.control_addr) == Some(&desc.node_id)
+            let cur_ctrl = normalize_addr(cur.control_addr);
+            let cur_data = normalize_addr(cur.data_addr);
+            if cur_ctrl != desc.control_addr && g.by_ctrl_addr.get(&cur_ctrl) == Some(&desc.node_id)
             {
-                g.by_ctrl_addr.remove(&cur.control_addr);
+                g.by_ctrl_addr.remove(&cur_ctrl);
+            }
+            if cur_data != desc.data_addr && g.by_data_addr.get(&cur_data) == Some(&desc.node_id) {
+                g.by_data_addr.remove(&cur_data);
             }
         }
         g.by_ctrl_addr.insert(desc.control_addr, desc.node_id);
+        g.by_data_addr.insert(desc.data_addr, desc.node_id);
         g.ring.nodes.insert(desc.node_id, desc);
     }
     MergeOutcome {
@@ -819,7 +860,7 @@ mod tests {
             incarnation,
             status,
             control_addr: format!("127.0.0.1:{}", 17000 + node_id).parse().unwrap(),
-            data_addr: format!("127.0.0.1:{}", 18000 + node_id).parse().unwrap(),
+            data_addr: format!("127.0.0.1:{}", 33000 + node_id).parse().unwrap(),
             numa_node: -1,
             rkey: 0,
             arena_len: 4096,
@@ -1930,5 +1971,84 @@ mod tests {
             t.ring_snapshot().get_node(2).unwrap().status,
             NodeStatus::Suspect
         );
+    }
+    #[test]
+    fn ipv4_mapped_ipv6_endpoints_collide_across_all_maps() {
+        let t = table();
+        let node2 = desc(2, 1, NodeStatus::Alive);
+        assert!(t.merge_member(node2.clone(), true));
+        let mapped_ctrl: SocketAddr = format!("[::ffff:127.0.0.1]:{}", node2.control_addr.port())
+            .parse()
+            .unwrap();
+        let mapped_data: SocketAddr = format!("[::ffff:127.0.0.1]:{}", node2.data_addr.port())
+            .parse()
+            .unwrap();
+        assert_eq!(t.member_by_control_addr(mapped_ctrl).unwrap().node_id, 2);
+        let mut mapped = node2.clone();
+        mapped.control_addr = mapped_ctrl;
+        mapped.data_addr = mapped_data;
+        assert_eq!(
+            normalize_addr(mapped.control_addr),
+            node2.control_addr,
+            "mapped control address must canonicalize"
+        );
+        // Even direct contact cannot claim the mapped or data form of another
+        // member's endpoints (control/data share one collision namespace).
+        for (ctrl, data) in [
+            (mapped_ctrl, "127.0.0.1:39001".parse().unwrap()),
+            ("127.0.0.1:39002".parse().unwrap(), mapped_ctrl),
+            ("127.0.0.1:39003".parse().unwrap(), mapped_data),
+            (mapped_data, "127.0.0.1:39004".parse().unwrap()),
+        ] {
+            let mut n3 = desc(3, 1, NodeStatus::Alive);
+            n3.control_addr = ctrl;
+            n3.data_addr = data;
+            assert!(
+                !t.merge_member(n3, true),
+                "mapped/data endpoint collision must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_data_addr_hijack_is_rejected_across_statuses() {
+        for status in [NodeStatus::Alive, NodeStatus::Suspect, NodeStatus::Dead] {
+            let t = table();
+            let victim = desc(2, 1, NodeStatus::Alive);
+            assert!(t.merge_member(victim.clone(), true));
+            if status != NodeStatus::Alive {
+                let mut staged = victim.clone();
+                staged.status = status;
+                assert!(t.merge_member(staged, false));
+            }
+            let other = desc(4, 1, NodeStatus::Alive);
+            assert!(t.merge_member(other.clone(), true));
+            // New node steals victim's data_addr as its control OR data_addr.
+            for (ctrl, data) in [
+                (victim.data_addr, "127.0.0.1:39011".parse().unwrap()),
+                ("127.0.0.1:39012".parse().unwrap(), victim.data_addr),
+            ] {
+                let mut thief = desc(5, 1, NodeStatus::Alive);
+                thief.control_addr = ctrl;
+                thief.data_addr = data;
+                assert!(!t.merge_member(thief, true), "direct data_addr hijack");
+            }
+            // Direct Dead/Suspect->Alive revival with mutated endpoint that
+            // collides with another member must be rejected.
+            let mut revive = victim.clone();
+            revive.status = NodeStatus::Alive;
+            revive.incarnation = 2;
+            revive.control_addr = "127.0.0.1:39013".parse().unwrap();
+            revive.data_addr = other.data_addr;
+            assert!(
+                !t.merge_member(revive, true),
+                "revival endpoint mutation collision must be rejected ({status:?})"
+            );
+            assert_eq!(
+                t.ring_snapshot().get_node(2).unwrap().status,
+                status,
+                "rejected revival must not alter {status:?} entry"
+            );
+        }
     }
 }

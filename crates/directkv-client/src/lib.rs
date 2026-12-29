@@ -19,8 +19,9 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use directkv_cluster::membership::normalize_addr;
 use directkv_cluster::MembershipTable;
 use directkv_core::protocol::MAX_DP_PAYLOAD;
 use directkv_core::{
@@ -104,9 +105,11 @@ const MAX_TOPOLOGY_MEMBERS: usize = 2048;
 /// Configured seeds are trusted full-snapshot sources and are not subject to
 /// this budget.
 const MAX_UNTRUSTED_NEW_NODES_PER_REFRESH: usize = 8;
-/// Persistent admission window for untrusted new node IDs, so an adversarial
-/// responder cannot reset its budget on every topology refresh.
-const UNTRUSTED_ADMISSION_WINDOW_NS: u64 = 10 * 1_000_000_000;
+/// Lifetime cap on untrusted-origin admissions, so repeated windows can never
+/// fill the membership table or consistent-hash rings unboundedly.
+const MAX_UNTRUSTED_TOTAL_ADMISSIONS: usize = 64;
+/// Monotonic sliding admission window for untrusted new node IDs.
+const UNTRUSTED_ADMISSION_WINDOW: Duration = Duration::from_secs(10);
 /// Hard cap on control endpoints probed per topology refresh so a large or
 /// ghost-filled membership cannot serialize 150ms timeouts across every node.
 const MAX_REFRESH_TARGETS: usize = 16;
@@ -166,9 +169,9 @@ fn rdma_outcome_hit(outcome: SlabReadOutcome, node_id: u32) -> Option<(u32, Clie
         } => (slot_idx, len, crc32c, hlc_ts, ReadPath::OneHopRdmaAssocDir),
         _ => return None,
     };
-    if !directkv_storage::valid_mutation_hlc(hlc_ts) {
-        // Treat a zero/sentinel/invalid slab HLC as a malformed replica
-        // response and drop it instead of returning or caching it.
+    if len > MAX_DP_PAYLOAD || !directkv_storage::valid_mutation_hlc(hlc_ts) {
+        // Treat an oversized payload or zero/sentinel/invalid slab HLC as a
+        // malformed replica response and drop it instead of caching it.
         return None;
     }
     Some((
@@ -189,75 +192,53 @@ const HINT_SHARDS: usize = 64;
 /// non-seed / non-direct SnapshotResp responders. Survives topology refreshes
 /// so adversarial relays cannot reset the budget every refresh interval.
 pub(crate) struct UntrustedAdmission {
-    window_start_ns: Option<u64>,
-    admitted_ids: HashSet<u32>,
+    admitted: HashMap<u32, Instant>,
+    total_admitted: usize,
 }
 
 impl UntrustedAdmission {
     fn new() -> Self {
         Self {
-            window_start_ns: None,
-            admitted_ids: HashSet::new(),
+            admitted: HashMap::new(),
+            total_admitted: 0,
         }
     }
 
-    fn try_admit(&mut self, id: u32, now_ns: u64) -> bool {
-        let expired = match self.window_start_ns {
-            None => true,
-            Some(start) => {
-                now_ns < start || now_ns.saturating_sub(start) >= UNTRUSTED_ADMISSION_WINDOW_NS
-            }
-        };
-        if expired {
-            self.window_start_ns = Some(now_ns);
-            self.admitted_ids.clear();
-        }
-        if self.admitted_ids.contains(&id) {
+    fn try_admit(&mut self, id: u32, now: Instant) -> bool {
+        let window = UNTRUSTED_ADMISSION_WINDOW;
+        self.admitted
+            .retain(|_, t| now.saturating_duration_since(*t) < window);
+        if self.admitted.contains_key(&id) {
             return true;
         }
-        if self.admitted_ids.len() >= MAX_UNTRUSTED_NEW_NODES_PER_REFRESH {
+        if self.admitted.len() >= MAX_UNTRUSTED_NEW_NODES_PER_REFRESH
+            || self.total_admitted >= MAX_UNTRUSTED_TOTAL_ADMISSIONS
+        {
             return false;
         }
-        self.admitted_ids.insert(id);
+        self.admitted.insert(id, now);
+        self.total_admitted += 1;
         true
     }
+
+    #[cfg(test)]
+    fn expire_for_test(&mut self) {
+        if let Some(old) =
+            Instant::now().checked_sub(UNTRUSTED_ADMISSION_WINDOW + Duration::from_secs(1))
+        {
+            for t in self.admitted.values_mut() {
+                *t = old;
+            }
+        }
+    }
 }
 
+#[cfg(test)]
 #[inline]
 fn endpoints_collide(a: &NodeDescriptor, b: &NodeDescriptor) -> bool {
-    a.control_addr == b.control_addr
-        || a.control_addr == b.data_addr
-        || a.data_addr == b.control_addr
-        || a.data_addr == b.data_addr
-}
-
-/// Reject untrusted new descriptors whose control/data endpoints collide with
-/// a configured seed endpoint or any existing live member (or another live
-/// descriptor already collected in this refresh).
-fn untrusted_endpoint_collides(
-    m: &NodeDescriptor,
-    seeds: &[SocketAddr],
-    table: &MembershipTable,
-    collected: &HashMap<u32, (NodeDescriptor, bool)>,
-) -> bool {
-    if seeds
-        .iter()
-        .any(|&s| s == m.control_addr || s == m.data_addr)
-    {
-        return true;
-    }
-    let live_member_collision = {
-        let ring = table.ring_snapshot();
-        ring.nodes
-            .values()
-            .any(|d| d.status == NodeStatus::Alive && endpoints_collide(d, m))
-    };
-    if live_member_collision {
-        return true;
-    }
-    collected
-        .values()
-        .any(|(d, _)| d.status == NodeStatus::Alive && endpoints_collide(d, m))
+    let (ac, ad) = (normalize_addr(a.control_addr), normalize_addr(a.data_addr));
+    let (bc, bd) = (normalize_addr(b.control_addr), normalize_addr(b.data_addr));
+    ac == bc || ac == bd || ad == bc || ad == bd
 }
 
 /// Immutable lock-free routing snapshot shared across all client threads via epoch caching.
@@ -1584,20 +1565,34 @@ fn refresh_topology_once(
     // reserve a recovery budget before alive/seed targets (zero master!).
     // Target probing is capped so a large/ghost-filled membership cannot
     // serialize 150ms recv timeouts across every node on each refresh.
+    let seeds: Vec<SocketAddr> = seeds.iter().map(|&s| normalize_addr(s)).collect();
     let (alive_addrs, recovery_addrs): (Vec<RefreshCandidate>, Vec<RefreshCandidate>) = {
         let s = snapshot_lock.read();
         let mut alive = Vec::new();
         let mut recovering = Vec::new();
         for n in s.ring.nodes.values() {
+            let addr = normalize_addr(n.control_addr);
             if n.status == NodeStatus::Alive {
-                alive.push((n.node_id, n.control_addr));
+                alive.push((n.node_id, addr));
             } else {
-                recovering.push((n.node_id, n.control_addr));
+                recovering.push((n.node_id, addr));
             }
         }
         (alive, recovering)
     };
-    let targets = select_refresh_targets(seeds, alive_addrs, recovery_addrs, refresh_cursor);
+    let targets = select_refresh_targets(&seeds, alive_addrs, recovery_addrs, refresh_cursor);
+    // Take one membership/endpoint snapshot per refresh: checking this map per
+    // descriptor avoids O(members * descriptors) ring clones under flood.
+    let pre_refresh = table.ring_snapshot();
+    let mut ctrl_owners: HashMap<SocketAddr, u32> = HashMap::new();
+    let mut occupied: HashSet<SocketAddr> = seeds.iter().copied().collect();
+    for n in pre_refresh.nodes.values() {
+        let ctrl = normalize_addr(n.control_addr);
+        let data = normalize_addr(n.data_addr);
+        ctrl_owners.entry(ctrl).or_insert(n.node_id);
+        occupied.insert(ctrl);
+        occupied.insert(data);
+    }
 
     let mut rx = vec![0u8; 65_536];
     let mut v4_sock: Option<UdpSocket> = None;
@@ -1609,6 +1604,7 @@ fn refresh_topology_once(
     let mut responses = 0usize;
 
     for target in targets {
+        let target = normalize_addr(target);
         let trusted_full_snapshot = seeds.contains(&target);
         let sock = match target {
             SocketAddr::V4(_) => {
@@ -1637,7 +1633,8 @@ fn refresh_topology_once(
             match sock.recv_from(&mut rx) {
                 Ok((n, src)) => {
                     // Ignore spoofed/stale datagrams from other endpoints.
-                    if src != target {
+                    let src_norm = normalize_addr(src);
+                    if src_norm != target {
                         continue;
                     }
                     let Ok(ControlMsg::SnapshotResp {
@@ -1655,28 +1652,32 @@ fn refresh_topology_once(
                     // table's known owner of the responding endpoint. Unknown
                     // sources get indirect admission only and can never
                     // mutate an existing endpoint via direct contact.
-                    let src_owner = table.member_by_control_addr(src).map(|d| d.node_id);
+                    let src_owner = ctrl_owners.get(&src_norm).copied();
+                    let mut admission = untrusted_admission.lock();
                     for m in members.into_iter() {
-                        let direct = Some(m.node_id) == src_owner && m.control_addr == src;
+                        let mut m = m;
+                        m.control_addr = normalize_addr(m.control_addr);
+                        m.data_addr = normalize_addr(m.data_addr);
+                        let direct = Some(m.node_id) == src_owner && m.control_addr == src_norm;
                         let id = m.node_id;
                         if !trusted_full_snapshot && !direct {
                             // Non-seed/learned responder claiming another node
                             // ID: never accept Dead/Suspect demotions,
                             // endpoint mutations, incarnation bumps, or
-                            // unbounded new-ID floods. Only an exact echo of a
-                            // currently Alive member is relayed, and brand-new
-                            // unseen IDs consume the bounded admission budget.
+                            // unbounded new-ID floods. Known-ID lookup and the
+                            // admission budget run BEFORE endpoint scanning.
                             if m.status != NodeStatus::Alive {
                                 continue;
                             }
-                            match table.member_by_node_id(id) {
-                                Some(cur) if cur == m => {}
+                            match pre_refresh.nodes.get(&id) {
+                                Some(cur) if cur == &m => {}
                                 Some(_) => continue,
                                 None => {
-                                    if untrusted_endpoint_collides(&m, seeds, table, &collected) {
+                                    if !admission.try_admit(id, Instant::now()) {
                                         continue;
                                     }
-                                    if !untrusted_admission.lock().try_admit(id, current_time_ns())
+                                    if occupied.contains(&m.control_addr)
+                                        || occupied.contains(&m.data_addr)
                                     {
                                         continue;
                                     }
@@ -1690,6 +1691,8 @@ fn refresh_topology_once(
                                 if collected.contains_key(&id)
                                     || collected.len() < MAX_TOPOLOGY_MEMBERS
                                 {
+                                    occupied.insert(m.control_addr);
+                                    occupied.insert(m.data_addr);
                                     collected.insert(id, (m, direct));
                                 }
                             }
@@ -2841,6 +2844,22 @@ mod tests {
             hlc_ts: 7,
         };
         assert_eq!(rdma_outcome_hit(ok, 1).unwrap().1.hlc_ts, 7);
+        let at_cap = SlabReadOutcome::HitPrimaryDirect {
+            slot_idx: 1,
+            slot_gen: 1,
+            len: MAX_DP_PAYLOAD,
+            crc32c: 0,
+            hlc_ts: 7,
+        };
+        assert!(rdma_outcome_hit(at_cap, 1).is_some());
+        let oversize = SlabReadOutcome::HitAssociativeDir {
+            slot_idx: 1,
+            slot_gen: 1,
+            len: MAX_DP_PAYLOAD + 1,
+            crc32c: 0,
+            hlc_ts: 7,
+        };
+        assert!(rdma_outcome_hit(oversize, 1).is_none());
     }
 
     enum FakeGetReply {
@@ -3798,64 +3817,61 @@ mod tests {
         let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(init_ring, &rdma)));
         let admission = Mutex::new(UntrustedAdmission::new());
 
-        const BASE_NS: u64 = 1_000_000_000_000;
+        let alive = refresh_topology_once(
+            &[seed_addr],
+            &rdma,
+            &epoch,
+            &snap,
+            &table,
+            &AtomicUsize::new(0),
+            &admission,
+        )
+        .expect("first refresh");
+        assert_eq!(alive, 2 + MAX_UNTRUSTED_NEW_NODES_PER_REFRESH);
         {
-            let _clock = TestClockOverride::set(BASE_NS);
-            let alive = refresh_topology_once(
-                &[seed_addr],
-                &rdma,
-                &epoch,
-                &snap,
-                &table,
-                &AtomicUsize::new(0),
-                &admission,
-            )
-            .expect("first refresh");
-            assert_eq!(alive, 2 + MAX_UNTRUSTED_NEW_NODES_PER_REFRESH);
-            {
-                let s = snap.read();
-                assert!(s.ring.get_node(2000).is_some());
-                assert!(s.ring.get_node(2008).is_none());
-            }
-
-            // Second refresh within the same admission window: a fresh batch
-            // of unseen IDs must be rejected against the persistent budget.
-            let alive = refresh_topology_once(
-                &[seed_addr],
-                &rdma,
-                &epoch,
-                &snap,
-                &table,
-                &AtomicUsize::new(0),
-                &admission,
-            )
-            .expect("second refresh");
-            assert_eq!(alive, 2 + MAX_UNTRUSTED_NEW_NODES_PER_REFRESH);
             let s = snap.read();
-            assert!(
-                s.ring.get_node(2100).is_none(),
-                "new unseen IDs must not reset the admission budget per refresh"
-            );
+            assert!(s.ring.get_node(2000).is_some());
             assert!(s.ring.get_node(2008).is_none());
         }
-        {
-            let _clock = TestClockOverride::set(BASE_NS + UNTRUSTED_ADMISSION_WINDOW_NS + 1);
-            let alive = refresh_topology_once(
-                &[seed_addr],
-                &rdma,
-                &epoch,
-                &snap,
-                &table,
-                &AtomicUsize::new(0),
-                &admission,
-            )
-            .expect("third refresh after window expiry");
-            assert_eq!(alive, 2 + 2 * MAX_UNTRUSTED_NEW_NODES_PER_REFRESH);
-            let s = snap.read();
-            assert!(s.ring.get_node(2200).is_some());
-            assert!(s.ring.get_node(2208).is_none());
-            assert!(s.ring.get_node(2100).is_none());
-        }
+
+        // Second refresh within the same admission window: a fresh batch
+        // of unseen IDs must be rejected against the persistent budget.
+        let alive = refresh_topology_once(
+            &[seed_addr],
+            &rdma,
+            &epoch,
+            &snap,
+            &table,
+            &AtomicUsize::new(0),
+            &admission,
+        )
+        .expect("second refresh");
+        assert_eq!(alive, 2 + MAX_UNTRUSTED_NEW_NODES_PER_REFRESH);
+        let s = snap.read();
+        assert!(
+            s.ring.get_node(2100).is_none(),
+            "new unseen IDs must not reset the admission budget per refresh"
+        );
+        assert!(s.ring.get_node(2008).is_none());
+        drop(s);
+
+        // Expire the sliding window: the next refresh admits a fresh batch.
+        admission.lock().expire_for_test();
+        let alive = refresh_topology_once(
+            &[seed_addr],
+            &rdma,
+            &epoch,
+            &snap,
+            &table,
+            &AtomicUsize::new(0),
+            &admission,
+        )
+        .expect("third refresh after window expiry");
+        assert_eq!(alive, 2 + 2 * MAX_UNTRUSTED_NEW_NODES_PER_REFRESH);
+        let s = snap.read();
+        assert!(s.ring.get_node(2200).is_some());
+        assert!(s.ring.get_node(2208).is_none());
+        assert!(s.ring.get_node(2100).is_none());
         seed_thread.join().unwrap();
         attacker_thread.join().unwrap();
         for t in fake_threads {
@@ -3934,5 +3950,47 @@ mod tests {
         drop(s);
         seed_thread.join().unwrap();
         attacker_thread.join().unwrap();
+    }
+    #[test]
+    fn endpoints_collide_normalizes_ipv4_mapped_ipv6() {
+        let mut a = snapshot_member(1);
+        a.control_addr = "127.0.0.1:41001".parse().unwrap();
+        a.data_addr = "127.0.0.1:42001".parse().unwrap();
+        let mut b = snapshot_member(2);
+        b.control_addr = "[::ffff:127.0.0.1]:41001".parse().unwrap();
+        b.data_addr = "127.0.0.1:43001".parse().unwrap();
+        assert!(endpoints_collide(&a, &b));
+        b.control_addr = "127.0.0.1:44001".parse().unwrap();
+        b.data_addr = "[::ffff:127.0.0.1]:42001".parse().unwrap();
+        assert!(endpoints_collide(&a, &b));
+        b.data_addr = "[::ffff:127.0.0.1]:45001".parse().unwrap();
+        assert!(!endpoints_collide(&a, &b));
+    }
+
+    #[test]
+    fn untrusted_admission_uses_sliding_window_and_cumulative_cap() {
+        let base = Instant::now();
+        let w = UNTRUSTED_ADMISSION_WINDOW;
+        let mut late = UntrustedAdmission::new();
+        let late_at = base + w - Duration::from_millis(100);
+        for id in 0..MAX_UNTRUSTED_NEW_NODES_PER_REFRESH as u32 {
+            assert!(late.try_admit(id, late_at));
+        }
+        // Fixed-window reset would admit a burst here; sliding keeps it closed.
+        assert!(!late.try_admit(99, base + w + Duration::from_millis(100)));
+        assert!(late.try_admit(99, late_at + w));
+
+        let mut capped = UntrustedAdmission::new();
+        let mut t = base;
+        let mut admitted = 0usize;
+        while admitted < MAX_UNTRUSTED_TOTAL_ADMISSIONS {
+            if capped.try_admit(10_000 + admitted as u32, t) {
+                admitted += 1;
+            } else {
+                t += w;
+            }
+        }
+        assert_eq!(admitted, MAX_UNTRUSTED_TOTAL_ADMISSIONS);
+        assert!(!capped.try_admit(99_999, t + w * 4));
     }
 }

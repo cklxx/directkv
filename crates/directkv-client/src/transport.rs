@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -131,8 +132,38 @@ struct PooledConn {
     idle_since: Instant,
 }
 
+/// Hard cap on retained per-address pool buckets; idle/empty buckets are
+/// pruned and the least-recently-used bucket is evicted when full.
+const MAX_POOL_BUCKETS: usize = 256;
+
+struct PoolBucket {
+    conns: Arc<Mutex<Vec<PooledConn>>>,
+    last_used_ns: AtomicU64,
+}
+
+impl PoolBucket {
+    fn new(epoch: Instant) -> Self {
+        Self {
+            conns: Arc::new(Mutex::new(Vec::new())),
+            last_used_ns: AtomicU64::new(epoch.elapsed().as_nanos() as u64),
+        }
+    }
+
+    fn touch(&self, epoch: Instant) {
+        self.last_used_ns
+            .store(epoch.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    fn idle_for(&self, epoch: Instant) -> Duration {
+        let now = epoch.elapsed().as_nanos();
+        let used = self.last_used_ns.load(Ordering::Relaxed) as u128;
+        Duration::from_nanos(now.saturating_sub(used).min(u64::MAX as u128) as u64)
+    }
+}
+
 pub struct TcpPool {
-    pools: RwLock<HashMap<SocketAddr, Arc<Mutex<Vec<PooledConn>>>>>,
+    pools: RwLock<HashMap<SocketAddr, PoolBucket>>,
+    epoch: Instant,
     max_idle_per_node: usize,
     idle_timeout: Duration,
     rpc_deadline: Duration,
@@ -146,6 +177,7 @@ impl TcpPool {
     pub fn with_idle_timeout(max_idle_per_node: usize, idle_timeout: Duration) -> Self {
         Self {
             pools: RwLock::new(HashMap::new()),
+            epoch: Instant::now(),
             max_idle_per_node,
             idle_timeout,
             rpc_deadline: DEFAULT_RPC_DEADLINE,
@@ -154,12 +186,42 @@ impl TcpPool {
 
     fn get_bucket(&self, addr: SocketAddr) -> Arc<Mutex<Vec<PooledConn>>> {
         if let Some(b) = self.pools.read().get(&addr) {
-            return b.clone();
+            b.touch(self.epoch);
+            return b.conns.clone();
         }
         let mut w = self.pools.write();
-        w.entry(addr)
-            .or_insert_with(|| Arc::new(Mutex::new(Vec::new())))
-            .clone()
+        if let Some(b) = w.get(&addr) {
+            b.touch(self.epoch);
+            return b.conns.clone();
+        }
+        self.prune_stale_buckets(&mut w);
+        if w.len() >= MAX_POOL_BUCKETS {
+            if let Some(victim) = w
+                .iter()
+                .min_by_key(|(_, b)| b.last_used_ns.load(Ordering::Relaxed))
+                .map(|(a, _)| *a)
+            {
+                w.remove(&victim);
+            }
+        }
+        let bucket = PoolBucket::new(self.epoch);
+        let conns = bucket.conns.clone();
+        w.insert(addr, bucket);
+        conns
+    }
+
+    fn prune_stale_buckets(&self, pools: &mut HashMap<SocketAddr, PoolBucket>) {
+        let idle = self.idle_timeout;
+        pools.retain(|_, b| {
+            if b.idle_for(self.epoch) < idle {
+                return true;
+            }
+            let Some(mut g) = b.conns.try_lock() else {
+                return true;
+            };
+            g.retain(|c| c.idle_since.elapsed() < idle);
+            !g.is_empty()
+        });
     }
 
     fn remaining_before(deadline: Instant) -> io::Result<Duration> {
@@ -261,10 +323,15 @@ impl TcpPool {
     pub fn checkin(&self, addr: SocketAddr, stream: TcpStream) {
         // Never recreate a bucket for an evicted address; if no live bucket
         // exists the connection is simply dropped.
-        let Some(bucket) = self.pools.read().get(&addr).cloned() else {
-            return;
+        let conns = {
+            let r = self.pools.read();
+            let Some(b) = r.get(&addr) else {
+                return;
+            };
+            b.touch(self.epoch);
+            b.conns.clone()
         };
-        let mut g = bucket.lock();
+        let mut g = conns.lock();
         g.retain(|c| c.idle_since.elapsed() < self.idle_timeout);
         if g.len() < self.max_idle_per_node {
             g.push(PooledConn {
@@ -977,5 +1044,22 @@ mod tests {
             );
             peer.join().unwrap();
         }
+    }
+    #[test]
+    fn p2_7_tcp_pool_prunes_stale_and_bounds_bucket_count() {
+        let pool = TcpPool::with_idle_timeout(1, Duration::from_millis(20));
+        for i in 0..(MAX_POOL_BUCKETS as u32 + 8) {
+            let addr: SocketAddr = format!("127.0.0.1:{}", 50000 + i).parse().unwrap();
+            pool.get_bucket(addr);
+            assert!(pool.pools.read().len() <= MAX_POOL_BUCKETS);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        let fresh: SocketAddr = "127.0.0.1:60000".parse().unwrap();
+        pool.get_bucket(fresh);
+        assert_eq!(
+            pool.pools.read().len(),
+            1,
+            "stale empty buckets must be pruned"
+        );
     }
 }

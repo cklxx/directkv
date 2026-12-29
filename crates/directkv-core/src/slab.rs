@@ -32,6 +32,7 @@ use parking_lot::Mutex;
 
 use crate::crc::SaltedSlotCrc;
 use crate::key::BlockKey;
+use crate::protocol::MAX_DP_PAYLOAD;
 
 pub const ARENA_MAGIC: u64 = 0x444B_565F_534C_4142; // "DKV_SLAB"
 pub const SLOT_MAGIC: u32 = 0x444B_5653; // "DKVS"
@@ -233,7 +234,7 @@ impl SlabConfig {
         if self.num_slots == 0
             || self.subchunk_size == 0
             || self.num_slots > u32::MAX as usize
-            || self.max_payload_len > u32::MAX as usize
+            || self.max_payload_len > MAX_DP_PAYLOAD
             || self.subchunk_size > u32::MAX as usize
         {
             return Err(io::Error::new(
@@ -342,7 +343,7 @@ pub struct SlotTrailer {
     pub salted_crc32c: AtomicU32,
     pub subchunk_count: AtomicU32,
     pub bridge_digest: AtomicU32,
-    pub pad: [u64; 3],
+    pub pad: [AtomicU64; 3],
 }
 
 const _: () = assert!(size_of::<SlotTrailer>() == 64);
@@ -353,6 +354,7 @@ pub struct EvictedBlock {
     pub payload: Vec<u8>,
     pub payload_crc32c: u32,
     pub hlc_ts: u64,
+    pub write_seq: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -443,6 +445,23 @@ fn generate_arena_id() -> u64 {
         1
     } else {
         raw
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PutOpts {
+    capture_evicted: bool,
+    allow_evict: bool,
+    write_seq: u64,
+}
+
+impl PutOpts {
+    fn new(write_seq: u64, capture_evicted: bool, allow_evict: bool) -> Self {
+        Self {
+            capture_evicted,
+            allow_evict,
+            write_seq,
+        }
     }
 }
 
@@ -603,7 +622,32 @@ impl SlabArena {
         expected_crc: Option<u32>,
         hlc_ts: u64,
     ) -> io::Result<Option<SlabPutResult>> {
-        self.put_inner(key, payload, expected_crc, hlc_ts, false, false)
+        self.put_inner(
+            key,
+            payload,
+            expected_crc,
+            hlc_ts,
+            PutOpts::new(0, false, false),
+        )
+    }
+
+    /// Like `try_put_no_evict` while tagging the slot with `write_seq` for
+    /// exact equal-HLC eviction-victim supersede checks.
+    pub fn try_put_no_evict_with_seq(
+        &self,
+        key: BlockKey,
+        payload: &[u8],
+        expected_crc: Option<u32>,
+        hlc_ts: u64,
+        write_seq: u64,
+    ) -> io::Result<Option<SlabPutResult>> {
+        self.put_inner(
+            key,
+            payload,
+            expected_crc,
+            hlc_ts,
+            PutOpts::new(write_seq, false, false),
+        )
     }
 
     /// Insert or update a KV block in DDR Slab Arena.
@@ -618,8 +662,34 @@ impl SlabArena {
         hlc_ts: u64,
         capture_evicted: bool,
     ) -> io::Result<SlabPutResult> {
-        self.put_inner(key, payload, expected_crc, hlc_ts, capture_evicted, true)
-            .map(|opt| opt.expect("eviction-enabled put always produces a result"))
+        self.put_inner(
+            key,
+            payload,
+            expected_crc,
+            hlc_ts,
+            PutOpts::new(0, capture_evicted, true),
+        )
+        .map(|opt| opt.expect("eviction-enabled put always produces a result"))
+    }
+
+    /// Like `put` while tagging the slot with `write_seq`.
+    pub fn put_with_seq(
+        &self,
+        key: BlockKey,
+        payload: &[u8],
+        expected_crc: Option<u32>,
+        hlc_ts: u64,
+        capture_evicted: bool,
+        write_seq: u64,
+    ) -> io::Result<SlabPutResult> {
+        self.put_inner(
+            key,
+            payload,
+            expected_crc,
+            hlc_ts,
+            PutOpts::new(write_seq, capture_evicted, true),
+        )
+        .map(|opt| opt.expect("eviction-enabled put always produces a result"))
     }
 
     fn put_inner(
@@ -628,8 +698,7 @@ impl SlabArena {
         payload: &[u8],
         expected_crc: Option<u32>,
         hlc_ts: u64,
-        capture_evicted: bool,
-        allow_evict: bool,
+        opts: PutOpts,
     ) -> io::Result<Option<SlabPutResult>> {
         if payload.len() > self.config.max_payload_len {
             return Err(io::Error::new(
@@ -717,7 +786,7 @@ impl SlabArena {
         let mut evicted_blocks = Vec::new();
         let (way_idx, slot_idx) = if let Some((w, s)) = existing_slot {
             (w, s)
-        } else if !allow_evict {
+        } else if !opts.allow_evict {
             let Some(fw) = free_way else {
                 return Ok(None);
             };
@@ -764,7 +833,7 @@ impl SlabArena {
                             && entry.slot_idx.load(Ordering::Relaxed) as usize == old_slot;
                         if entry_matches && owner_matches {
                             live_victim = true;
-                            if capture_evicted {
+                            if opts.capture_evicted {
                                 pre_snapshot =
                                     Some(self.snapshot_slot_locked(old_slot, old_key).ok_or_else(
                                         || {
@@ -784,7 +853,7 @@ impl SlabArena {
                     // invalidated yet.
                     let primary = key.primary_slot(self.config.num_slots);
                     let (chosen_slot, ev) =
-                        self.acquire_slot(primary, bucket_idx, chosen, key, capture_evicted)?;
+                        self.acquire_slot(primary, bucket_idx, chosen, key, opts.capture_evicted)?;
                     if let Some(ev_blk) = ev {
                         evicted_blocks.push(ev_blk);
                     }
@@ -825,7 +894,7 @@ impl SlabArena {
                     // Pick target DataSlot: strongly prefer deterministic `primary_slot` for 1-hop direct RDMA!
                     let primary = key.primary_slot(self.config.num_slots);
                     let (chosen_slot, ev) =
-                        self.acquire_slot(primary, bucket_idx, w, key, capture_evicted)?;
+                        self.acquire_slot(primary, bucket_idx, w, key, opts.capture_evicted)?;
                     if let Some(ev_blk) = ev {
                         evicted_blocks.push(ev_blk);
                     }
@@ -892,6 +961,7 @@ impl SlabArena {
             .subchunk_count
             .store(subchunks as u32, Ordering::Relaxed);
         trailer.bridge_digest.store(salted_crc, Ordering::Relaxed);
+        trailer.pad[0].store(opts.write_seq, Ordering::Relaxed);
 
         // Publish slot atomically: Release stores order all preceding payload
         // and metadata writes before the even version becomes visible.
@@ -1226,6 +1296,7 @@ impl SlabArena {
             let exp_crc = header.payload_crc32c.load(Ordering::Relaxed);
             let exp_salted = header.salted_crc32c.load(Ordering::Relaxed);
             let hlc_ts = header.hlc_ts.load(Ordering::Relaxed);
+            let write_seq = trailer.pad[0].load(Ordering::Relaxed);
             fence(Ordering::Acquire);
             let ver_e = trailer.ver_end.load(Ordering::Acquire);
             let tklo = trailer.key_lo.load(Ordering::Relaxed);
@@ -1269,6 +1340,7 @@ impl SlabArena {
                 payload: buf,
                 payload_crc32c: crc,
                 hlc_ts,
+                write_seq,
             });
         }
         None
@@ -1442,6 +1514,9 @@ fn validate_superblock_for_attach(
     let max_payload_len = sb.max_payload_len as usize;
     if max_payload_len > slot_stride - min_stride {
         return Err(bad("arena max_payload_len exceeds slot capacity"));
+    }
+    if max_payload_len > MAX_DP_PAYLOAD {
+        return Err(bad("arena max_payload_len exceeds MAX_DP_PAYLOAD"));
     }
     if sb.subchunk_size == 0 {
         return Err(bad("arena subchunk_size must be non-zero"));
@@ -2094,6 +2169,9 @@ mod tests {
         c.max_payload_len = u32::MAX as usize;
         cfgs.push(c);
         let mut c = test_config(8);
+        c.max_payload_len = MAX_DP_PAYLOAD + 1;
+        cfgs.push(c);
+        let mut c = test_config(8);
         c.num_slots = usize::MAX;
         cfgs.push(c);
         for cfg in cfgs {
@@ -2201,6 +2279,10 @@ mod tests {
                 sb.max_payload_len = 1;
             },
             |sb| sb.max_payload_len = sb.slot_stride,
+            |sb| {
+                sb.max_payload_len = MAX_DP_PAYLOAD as u32 + 1;
+                sb.slot_stride = 1 << 28;
+            },
             |sb| sb.subchunk_size = 0,
             |sb| sb.dir_offset = 0,
             |sb| sb.data_offset = sb.total_len,

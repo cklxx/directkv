@@ -78,6 +78,9 @@ struct KeyState {
     /// deleted/unknown), used to detect an equal-HLC overwrite that supersedes
     /// an older evicted victim with the same HLC.
     last_crc: Option<u32>,
+    /// Monotonic per-key write sequence bumped on every applied put/delete so
+    /// equal-HLC victims are superseded exactly without relying on CRC.
+    write_seq: u64,
 }
 
 #[derive(Default)]
@@ -156,7 +159,22 @@ fn key_shard_idx(key: BlockKey) -> usize {
 }
 
 #[inline]
-fn is_superseded(state: Option<&KeyState>, victim_hlc: u64, victim_crc: u32) -> bool {
+fn next_write_seq(cur: u64) -> u64 {
+    let next = cur.wrapping_add(1);
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
+#[inline]
+fn is_superseded(
+    state: Option<&KeyState>,
+    victim_hlc: u64,
+    victim_crc: u32,
+    victim_seq: u64,
+) -> bool {
     match state {
         None => false,
         Some(s) => {
@@ -168,10 +186,10 @@ fn is_superseded(state: Option<&KeyState>, victim_hlc: u64, victim_crc: u32) -> 
             if s.last_hlc > victim_hlc {
                 return true;
             }
-            // Equal-HLC overwrite: a newer write at the same HLC replaced the
-            // victim with a different payload, so the older victim must be
-            // dropped instead of spilling over the newer value.
-            s.last_hlc == victim_hlc && s.last_crc.is_some_and(|crc| crc != victim_crc)
+            // Equal-HLC overwrite: exact write_seq rejects stale victims even
+            // under a CRC32C collision; CRC mismatch remains a defensive check.
+            s.last_hlc == victim_hlc
+                && (s.write_seq > victim_seq || s.last_crc.is_some_and(|crc| crc != victim_crc))
         }
     }
 }
@@ -301,6 +319,7 @@ impl StorageEngine {
                     tombstone_ts: None,
                     last_hlc: 0,
                     last_crc: None,
+                    write_seq: 0,
                 });
                 if st.gen == 0 {
                     st.gen = 1;
@@ -378,6 +397,7 @@ impl StorageEngine {
                                     shard.states.get(&sp.ev.key),
                                     sp.ev.hlc_ts,
                                     sp.ev.payload_crc32c,
+                                    sp.ev.write_seq,
                                 )
                             };
                             if superseded {
@@ -727,7 +747,7 @@ impl StorageEngine {
             let Some(st) = shard.states.get_mut(&ev.key) else {
                 continue;
             };
-            if is_superseded(Some(st), ev.hlc_ts, ev.payload_crc32c) {
+            if is_superseded(Some(st), ev.hlc_ts, ev.payload_crc32c, ev.write_seq) {
                 continue;
             }
             // Per-key generation fence: bumps the evicted victim's generation
@@ -789,6 +809,7 @@ impl StorageEngine {
             st.last_hlc = hlc_ts;
         }
         st.last_crc = Some(payload_crc);
+        st.write_seq = next_write_seq(st.write_seq);
         // Only clear the preserved tombstone watermark when this applied put
         // is strictly newer; an older watermark must stay authoritative.
         if shard
@@ -800,14 +821,21 @@ impl StorageEngine {
         }
     }
 
-    fn promotion_is_stale(shard: &KeyShard, key: BlockKey, miss_gen: u64, hlc_ts: u64) -> bool {
-        let (cur_gen, cur_tomb_ts, cur_last_hlc) = match shard.states.get(&key) {
-            Some(s) => (s.gen, s.tombstone_ts, s.last_hlc),
-            None => (0u64, None, 0u64),
+    fn promotion_is_stale(
+        shard: &KeyShard,
+        key: BlockKey,
+        miss_gen: u64,
+        hlc_ts: u64,
+        source_crc: u32,
+    ) -> bool {
+        let (cur_gen, cur_tomb_ts, cur_last_hlc, cur_last_crc) = match shard.states.get(&key) {
+            Some(s) => (s.gen, s.tombstone_ts, s.last_hlc, s.last_crc),
+            None => (0u64, None, 0u64, None),
         };
         cur_gen != miss_gen
             || cur_tomb_ts.is_some()
             || hlc_ts < cur_last_hlc
+            || (cur_last_hlc == hlc_ts && cur_last_crc.is_some_and(|c| c != source_crc))
             || cur_tomb_ts.is_some_and(|ts| ts >= hlc_ts)
     }
 
@@ -850,11 +878,15 @@ impl StorageEngine {
             if self.put_is_stale_or_floor_blocked(&shard, key, hlc_ts) {
                 return Ok(ignored_put_result());
             }
+            let next_seq = next_write_seq(shard.states.get(&key).map_or(0, |s| s.write_seq));
             let fast_res = if !capture {
-                Some(self.slab.put(key, payload, expected_crc, hlc_ts, false)?)
+                Some(
+                    self.slab
+                        .put_with_seq(key, payload, expected_crc, hlc_ts, false, next_seq)?,
+                )
             } else {
                 self.slab
-                    .try_put_no_evict(key, payload, expected_crc, hlc_ts)?
+                    .try_put_no_evict_with_seq(key, payload, expected_crc, hlc_ts, next_seq)?
             };
             if let Some(res) = fast_res {
                 if res.applied {
@@ -877,7 +909,10 @@ impl StorageEngine {
             if self.put_is_stale_or_floor_blocked(&shard, key, hlc_ts) {
                 return Ok(ignored_put_result());
             }
-            let mut res = self.slab.put(key, payload, expected_crc, hlc_ts, capture)?;
+            let next_seq = next_write_seq(shard.states.get(&key).map_or(0, |s| s.write_seq));
+            let mut res =
+                self.slab
+                    .put_with_seq(key, payload, expected_crc, hlc_ts, capture, next_seq)?;
             if res.applied {
                 Self::record_put_applied(&mut shard, key, hlc_ts, res.payload_crc32c);
             }
@@ -1015,17 +1050,19 @@ impl StorageEngine {
             if !capture || self.slab.can_put_without_eviction_hint(key) {
                 let shard_lock = &self.key_states[key_shard_idx(key)];
                 let mut shard = shard_lock.lock();
-                if Self::promotion_is_stale(&shard, key, miss_gen, hlc_ts) {
+                if Self::promotion_is_stale(&shard, key, miss_gen, hlc_ts, crc) {
                     drop(shard);
                     thread::yield_now();
                     continue 'outer;
                 }
+                let seq = shard.states.get(&key).map_or(0, |s| s.write_seq);
                 let put_res = if !capture {
                     self.slab
-                        .put(key, out_buf, Some(crc), hlc_ts, false)
+                        .put_with_seq(key, out_buf, Some(crc), hlc_ts, false, seq)
                         .map(Some)
                 } else {
-                    self.slab.try_put_no_evict(key, out_buf, Some(crc), hlc_ts)
+                    self.slab
+                        .try_put_no_evict_with_seq(key, out_buf, Some(crc), hlc_ts, seq)
                 };
                 match put_res {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -1069,12 +1106,16 @@ impl StorageEngine {
             let promoted = {
                 let shard_lock = &self.key_states[key_shard_idx(key)];
                 let mut shard = shard_lock.lock();
-                if Self::promotion_is_stale(&shard, key, miss_gen, hlc_ts) {
+                if Self::promotion_is_stale(&shard, key, miss_gen, hlc_ts, crc) {
                     drop(shard);
                     thread::yield_now();
                     None // Stale source: discard promotion and retry L1.
                 } else {
-                    match self.slab.put(key, out_buf, Some(crc), hlc_ts, capture) {
+                    let seq = shard.states.get(&key).map_or(0, |s| s.write_seq);
+                    match self
+                        .slab
+                        .put_with_seq(key, out_buf, Some(crc), hlc_ts, capture, seq)
+                    {
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             // Transient slab contention during concurrent
                             // writes is retryable, not a terminal error.
@@ -1244,6 +1285,7 @@ impl StorageEngine {
                 s.last_hlc = hlc_ts;
             }
             s.last_crc = None;
+            s.write_seq = next_write_seq(s.write_seq);
             shard.pruned_tombstones.remove(&key);
         }
         let d1 = self.slab.delete(key, hlc_ts);
@@ -1967,6 +2009,7 @@ mod tests {
             payload_crc32c: crc32c_hw(&stale_payload),
             payload: stale_payload,
             hlc_ts: 350,
+            write_seq: 0,
         };
         let gen = engine
             .next_spill_gen
@@ -2640,6 +2683,7 @@ mod tests {
                         payload_crc32c: crc32c_hw(&good_payload),
                         payload: good_payload.clone(),
                         hlc_ts: 100,
+                        write_seq: 0,
                     },
                     gen: gen1,
                 },
@@ -2652,6 +2696,7 @@ mod tests {
                         payload_crc32c: crc32c_hw(&bad_payload),
                         payload: bad_payload.clone(),
                         hlc_ts: 150,
+                        write_seq: 0,
                     },
                     gen: gen2,
                 },
@@ -3021,6 +3066,7 @@ mod tests {
                     tombstone_ts: Some(500),
                     last_hlc: 500,
                     last_crc: None,
+                    write_seq: 1,
                 },
             );
         }
@@ -3033,6 +3079,7 @@ mod tests {
                     tombstone_ts: None,
                     last_hlc: 100,
                     last_crc: None,
+                    write_seq: 1,
                 },
             );
         }
@@ -3291,6 +3338,7 @@ mod tests {
                         payload_crc32c: crc32c_hw(&older),
                         payload: older,
                         hlc_ts: 400,
+                        write_seq: 1,
                     },
                     gen,
                 },
@@ -3324,5 +3372,51 @@ mod tests {
         let gr = engine.get(k1, &mut buf).unwrap().expect("L1 hit");
         assert_eq!(buf, p2);
         assert_eq!(gr.hlc_ts, 20);
+    }
+    #[test]
+    fn equal_hlc_stale_l2_promotion_with_different_crc_is_rejected() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 1, 1);
+        let key = test_key(980);
+        let stale = test_payload(980, 256);
+        let fresh = test_payload(981, 256);
+        assert!(engine.put(key, &stale, None, 100).unwrap().applied);
+        engine
+            .put(test_key(981), &test_payload(982, 256), None, 101)
+            .unwrap();
+        engine.flush_spills().unwrap();
+        assert!(fake.state.lock().unwrap().store.contains_key(&key));
+        assert!(engine.put(key, &fresh, None, 100).unwrap().applied);
+        assert!(engine.slab.delete(key, u64::MAX));
+        let mut buf = Vec::new();
+        assert!(
+            engine.get(key, &mut buf).is_err(),
+            "equal-HLC L2 source with different CRC must not be promoted"
+        );
+        assert!(engine.slab.lookup_hint(key).is_none());
+    }
+
+    #[test]
+    fn equal_hlc_same_crc_older_victim_rejected_by_write_seq() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 4, 4);
+        let key = test_key(985);
+        let payload = test_payload(985, 256);
+        let crc = crc32c_hw(&payload);
+        assert!(engine.put(key, &payload, None, 100).unwrap().applied);
+        engine.enqueue_evicted(vec![EvictedBlock {
+            key,
+            payload: test_payload(986, 256),
+            payload_crc32c: crc,
+            hlc_ts: 100,
+            write_seq: 0,
+        }]);
+        assert!(!engine.in_flight_spills.read().contains_key(&key));
+        engine.flush_spills().unwrap();
+        assert!(!fake.state.lock().unwrap().store.contains_key(&key));
+        let mut out = Vec::new();
+        let got = engine.get(key, &mut out).unwrap().expect("live value");
+        assert_eq!(out, payload);
+        assert_eq!(got.hlc_ts, 100);
     }
 }
