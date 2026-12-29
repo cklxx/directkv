@@ -145,6 +145,10 @@ struct GossipState {
     ack_suspect_cursor: usize,
     snapshot_alive_cursor: usize,
     snapshot_suspect_cursor: usize,
+    /// Last time `allow_source` performed a full stale-bucket sweep while the
+    /// table was saturated, throttling it to at most once per
+    /// `RATE_WINDOW / 4`.
+    last_source_bucket_prune: Option<Instant>,
 }
 
 impl GossipState {
@@ -166,6 +170,7 @@ impl GossipState {
             ack_suspect_cursor: 0,
             snapshot_alive_cursor: 0,
             snapshot_suspect_cursor: 0,
+            last_source_bucket_prune: None,
         }
     }
 
@@ -179,14 +184,24 @@ impl GossipState {
         now: Instant,
         is_known_member: bool,
         limit: u32,
+        last_prune: &mut Option<Instant>,
     ) -> bool {
         if let Some(bucket) = buckets.get_mut(&src) {
             bucket.known_member = is_known_member;
             return bucket.window.allow(now);
         }
         if buckets.len() >= MAX_SOURCE_RATE_BUCKETS {
-            buckets
-                .retain(|_, b| now.saturating_duration_since(b.window.window_start) < RATE_WINDOW);
+            // Throttle the O(MAX_SOURCE_RATE_BUCKETS) stale sweep so a flood
+            // of fresh-source packets cannot force a full scan per packet.
+            // Periodic `prune_stale_source_buckets` also drains stale entries.
+            let prune_due =
+                last_prune.is_none_or(|t| now.saturating_duration_since(t) >= RATE_WINDOW / 4);
+            if prune_due {
+                *last_prune = Some(now);
+                buckets.retain(|_, b| {
+                    now.saturating_duration_since(b.window.window_start) < RATE_WINDOW
+                });
+            }
             if buckets.len() >= MAX_SOURCE_RATE_BUCKETS {
                 if !is_known_member {
                     return false;
@@ -308,6 +323,7 @@ impl GossipState {
             now,
             privileged,
             MAX_PINGS_PER_SOURCE_PER_SEC,
+            &mut self.last_source_bucket_prune,
         )
     }
 
@@ -324,6 +340,7 @@ impl GossipState {
             now,
             is_known_member,
             MAX_SNAPSHOT_RESPONSES_PER_SOURCE_PER_SEC,
+            &mut self.last_source_bucket_prune,
         )
     }
 
@@ -2053,6 +2070,52 @@ mod tests {
             ControlMsg::Ack { .. }
         ));
         assert!(state.source_ping_rate.contains_key(&known_src));
+        assert_eq!(state.source_ping_rate.len(), MAX_SOURCE_RATE_BUCKETS);
+    }
+
+    #[test]
+    fn saturated_source_bucket_table_prunes_at_most_once_per_quarter_window() {
+        let mut state = GossipState::new();
+        let t0 = Instant::now();
+        let mut addrs = Vec::with_capacity(MAX_SOURCE_RATE_BUCKETS);
+        for i in 0..MAX_SOURCE_RATE_BUCKETS {
+            let addr: SocketAddr = format!("127.0.0.1:{}", 10000 + i).parse().unwrap();
+            assert!(
+                state.allow_ping_from(addr, t0, false),
+                "bucket {i} must be admitted until table is full"
+            );
+            addrs.push(addr);
+        }
+        assert_eq!(state.source_ping_rate.len(), MAX_SOURCE_RATE_BUCKETS);
+        let extra: SocketAddr = "127.0.0.1:25000".parse().unwrap();
+        assert!(
+            !state.allow_ping_from(extra, t0, false),
+            "unprivileged fresh source rejected immediately when full"
+        );
+        assert_eq!(state.last_source_bucket_prune, Some(t0));
+
+        // Age one bucket. Inside the throttle window a fresh source must be
+        // rejected without scanning all MAX_SOURCE_RATE_BUCKETS entries.
+        state
+            .source_ping_rate
+            .get_mut(&addrs[0])
+            .unwrap()
+            .window
+            .window_start = t0 - Duration::from_secs(10);
+        let t1 = t0 + Duration::from_millis(10);
+        assert!(!state.allow_ping_from(extra, t1, false));
+        assert_eq!(state.source_ping_rate.len(), MAX_SOURCE_RATE_BUCKETS);
+        assert!(
+            state.source_ping_rate.contains_key(&addrs[0]),
+            "throttled allow_source must not rescan stale buckets within RATE_WINDOW/4"
+        );
+
+        // After the throttle window the stale bucket is reclaimed and the
+        // fresh source is admitted.
+        let t2 = t0 + RATE_WINDOW / 2;
+        assert!(state.allow_ping_from(extra, t2, false));
+        assert!(!state.source_ping_rate.contains_key(&addrs[0]));
+        assert!(state.source_ping_rate.contains_key(&extra));
         assert_eq!(state.source_ping_rate.len(), MAX_SOURCE_RATE_BUCKETS);
     }
 

@@ -225,11 +225,28 @@ fn tmp_path_for(slab: &Path) -> PathBuf {
     sidecar_for(slab, ".idx.snap.tmp")
 }
 
+/// File-name prefix for crash-recoverable snapshot temp files belonging to
+/// `snap_path`. Includes the snapshot/index-log name so `remove_sidecars` can
+/// reclaim only this slab's leftovers (and never another slab's active temp).
+fn tmp_name_prefix(snap_path: &Path) -> String {
+    let stem = snap_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!("dkv-snap-{stem}-")
+}
+
 fn unique_tmp_path(snap_path: &Path, attempt: u64) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = format!("dkv-snap-{}-{seq}-{attempt}.tmp", std::process::id());
+    let name = format!(
+        "{}{}-{}-{}.tmp",
+        tmp_name_prefix(snap_path),
+        std::process::id(),
+        seq,
+        attempt
+    );
     match snap_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.join(name),
         _ => PathBuf::from(name),
@@ -827,10 +844,28 @@ impl IndexLog {
 /// Remove slab sidecars (log, snapshot, temp) when the tier is configured to
 /// delete its files on drop.
 pub fn remove_sidecars(slab: &Path) {
-    for p in [log_path_for(slab), snapshot_path_for(slab)] {
+    let snap_path = snapshot_path_for(slab);
+    for p in [log_path_for(slab), snap_path.clone(), tmp_path_for(slab)] {
         let _ = std::fs::remove_file(p);
     }
-    let _ = std::fs::remove_file(tmp_path_for(slab));
+    // Reclaim crash-leftover unique snapshot temp files belonging to this
+    // slab's index log stem (e.g. killed during `compact` rename).
+    let prefix = tmp_name_prefix(&snap_path);
+    let parent = match snap_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with(&prefix) && name.ends_with(".tmp") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -861,6 +896,32 @@ mod tests {
 
     fn snap_entry(key: BlockKey, disk_slot: u32, payload_len: u32) -> SnapshotEntry {
         SnapshotEntry::upsert(key, disk_slot, payload_len, 0)
+    }
+
+    #[test]
+    fn remove_sidecars_reclaims_crash_leftover_snapshot_tmp_files() {
+        let (slab, _guard) = temp_slab("sidecar-tmp");
+        let other_slab = slab.with_file_name("other.slab");
+        let snap = snapshot_path_for(&slab);
+        let own_tmp = unique_tmp_path(&snap, 0);
+        let other_tmp = unique_tmp_path(&snapshot_path_for(&other_slab), 0);
+        for p in [&own_tmp, &other_tmp] {
+            std::fs::write(p, b"leftover").unwrap();
+        }
+        std::fs::write(log_path_for(&slab), b"log").unwrap();
+        std::fs::write(&snap, b"snap").unwrap();
+        std::fs::write(tmp_path_for(&slab), b"legacy").unwrap();
+
+        remove_sidecars(&slab);
+
+        assert!(
+            !log_path_for(&slab).exists()
+                && !snap.exists()
+                && !tmp_path_for(&slab).exists()
+                && !own_tmp.exists()
+        );
+        assert!(other_tmp.exists());
+        let _ = std::fs::remove_file(&other_tmp);
     }
 
     #[test]

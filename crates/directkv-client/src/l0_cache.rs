@@ -12,6 +12,8 @@ const NUM_SHARDS: usize = 64;
 const ENTRY_OVERHEAD: usize = 64;
 /// Default freshness TTL for cached L0 entries.
 pub const DEFAULT_L0_TTL: Duration = Duration::from_secs(30);
+/// Bound on retained per-shard removed-key HLC watermarks.
+const MAX_REMOVED_HLC_PER_SHARD: usize = 4096;
 
 #[inline]
 fn entry_cost(len: usize) -> usize {
@@ -33,6 +35,10 @@ struct Shard {
     bytes: usize,
     max_bytes: usize,
     ttl: Duration,
+    /// High-water HLC watermark for keys removed/invalidated (e.g. by a
+    /// tombstone, stale PUT rejection, or expiry) so a slow older GET cannot
+    /// re-populate the cache below the observed removal HLC.
+    removed_hlc: HashMap<BlockKey, u64>,
 }
 
 impl Shard {
@@ -44,6 +50,7 @@ impl Shard {
             bytes: 0,
             max_bytes,
             ttl,
+            removed_hlc: HashMap::new(),
         }
     }
 
@@ -73,11 +80,24 @@ impl Shard {
     }
 
     fn insert(&mut self, key: BlockKey, data: Vec<u8>, crc: u32, hlc_ts: u64) {
+        // Monotonic by HLC: never let a slower older read overwrite a newer
+        // cached value, and reject inserts at/below a recorded removal
+        // watermark (e.g. after a tombstone or stale-put invalidation).
+        if let Some(&removed) = self.removed_hlc.get(&key) {
+            if hlc_ts <= removed {
+                return;
+            }
+        }
+        if let Some(existing) = self.map.get(&key) {
+            if existing.hlc_ts > hlc_ts || (existing.hlc_ts == hlc_ts && existing.crc != crc) {
+                return;
+            }
+        }
         let cost = entry_cost(data.len());
         if self.max_bytes == 0 || cost > self.max_bytes {
             // An oversized refresh must invalidate any stale cached entry for
             // this key rather than leaving the older value live.
-            self.remove(key);
+            self.remove_at(key, hlc_ts);
             return;
         }
         let data = data.into_boxed_slice();
@@ -108,17 +128,48 @@ impl Shard {
             },
         );
         self.order.push_back((key, seq));
+        self.removed_hlc.remove(&key);
         self.prune_order();
     }
 
+    fn record_removed_hlc(&mut self, key: BlockKey, hlc_ts: u64) {
+        if hlc_ts == 0 {
+            return;
+        }
+        let cur = self.removed_hlc.get(&key).copied().unwrap_or(0);
+        if hlc_ts > cur {
+            self.removed_hlc.insert(key, hlc_ts);
+        }
+        if self.removed_hlc.len() > MAX_REMOVED_HLC_PER_SHARD {
+            if let Some(victim) = self
+                .removed_hlc
+                .iter()
+                .filter(|(&k, _)| k != key)
+                .min_by_key(|(_, &v)| v)
+                .map(|(&k, _)| k)
+            {
+                self.removed_hlc.remove(&victim);
+            }
+        }
+    }
+
     fn remove(&mut self, key: BlockKey) -> bool {
-        if let Some(old) = self.map.remove(&key) {
+        self.remove_at(key, 0)
+    }
+
+    fn remove_at(&mut self, key: BlockKey, hlc_ts: u64) -> bool {
+        let entry_hlc = if let Some(old) = self.map.remove(&key) {
             self.bytes = self.bytes.saturating_sub(entry_cost(old.data.len()));
             self.prune_order();
-            true
+            old.hlc_ts
         } else {
-            false
+            0
+        };
+        let watermark = entry_hlc.max(hlc_ts);
+        if watermark > 0 {
+            self.record_removed_hlc(key, watermark);
         }
+        entry_hlc > 0
     }
 }
 
@@ -200,7 +251,15 @@ impl L0ClientCache {
     }
 
     pub fn remove(&self, key: BlockKey) {
-        self.shards[Self::shard_idx(key)].write().remove(key);
+        self.remove_at(key, 0);
+    }
+
+    /// Remove `key` and record `hlc_ts` (and any cached entry's HLC) as a
+    /// high-water watermark that rejects stale future inserts at or below it.
+    pub fn remove_at(&self, key: BlockKey, hlc_ts: u64) {
+        self.shards[Self::shard_idx(key)]
+            .write()
+            .remove_at(key, hlc_ts);
     }
 }
 
@@ -315,6 +374,38 @@ mod tests {
         assert!(shard.map.is_empty());
         assert_eq!(shard.bytes, 0);
         assert!(shard.order.is_empty());
+    }
+
+    #[test]
+    fn slow_older_get_cannot_overwrite_newer_put_and_removal_watermark_is_monotonic() {
+        let cache = L0ClientCache::new(64 * 1024);
+        let key = BlockKey { lo: 11, hi: 13 };
+        let mut out = Vec::new();
+        // Newer PUT @200 cached first.
+        cache.put(key, vec![2u8; 8], 200, 200);
+        // Slow older GET @100 completes later and must not overwrite @200.
+        cache.put(key, vec![1u8; 8], 100, 100);
+        assert_eq!(cache.get(key, &mut out), Some((200, 200)));
+        assert_eq!(out, vec![2u8; 8]);
+
+        // Tombstone/removal at @300 records a watermark: inserts at <=300 are
+        // rejected so stale reads cannot resurrect the cached value.
+        cache.remove_at(key, 300);
+        assert!(cache.get(key, &mut out).is_none());
+        cache.put(key, vec![3u8; 8], 300, 300);
+        assert!(cache.get(key, &mut out).is_none());
+        cache.put(key, vec![4u8; 8], 301, 301);
+        assert_eq!(cache.get(key, &mut out), Some((301, 301)));
+        assert_eq!(out, vec![4u8; 8]);
+
+        // Same-HLC differing payload is a conflicting tie: keep the incumbent.
+        cache.put(key, vec![5u8; 8], 999, 301);
+        assert_eq!(cache.get(key, &mut out), Some((301, 301)));
+        assert_eq!(out, vec![4u8; 8]);
+        for i in 0..(MAX_REMOVED_HLC_PER_SHARD as u64 + 64) {
+            cache.remove_at(BlockKey { lo: 0, hi: i + 1 }, 1_000 + i);
+        }
+        assert!(cache.shards[0].read().removed_hlc.len() <= MAX_REMOVED_HLC_PER_SHARD);
     }
 
     #[test]
