@@ -85,7 +85,6 @@ pub struct DkvIbContext {
 
 extern "C" {
     fn dkv_crc32c_hw(init_crc: u32, data: *const u8, len: usize) -> u32;
-    fn dkv_crc32c_ref(init_crc: u32, data: *const u8, len: usize) -> u32;
     fn dkv_memcpy_crc32c(dst: *mut u8, src: *const u8, len: usize, non_temporal: c_int) -> u32;
     fn dkv_crc32c_combine(crc_a: u32, crc_b: u32, len_b: usize) -> u32;
     fn dkv_crc32c_bridge_chunks(sub_crcs: *const u32, sub_lens: *const usize, count: usize) -> u32;
@@ -147,11 +146,6 @@ extern "C" {
 #[inline]
 pub fn crc32c_hw(data: &[u8]) -> u32 {
     unsafe { dkv_crc32c_hw(0, data.as_ptr(), data.len()) }
-}
-
-#[inline]
-pub fn crc32c_ref(data: &[u8]) -> u32 {
-    unsafe { dkv_crc32c_ref(0, data.as_ptr(), data.len()) }
 }
 
 /// Fused AVX-512 copy + hardware CRC32C in one memory pass.
@@ -493,6 +487,18 @@ impl Drop for IbMrRegistration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn crc32c_ref(data: &[u8]) -> u32 {
+        const POLY: u32 = 0x82F6_3B78;
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (POLY & 0u32.wrapping_sub(crc & 1));
+            }
+        }
+        !crc
+    }
 
     #[test]
     fn test_crc32c_hw_matches_ref_and_bridge_exact() {

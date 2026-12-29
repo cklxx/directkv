@@ -589,95 +589,21 @@ fn bounded_members(membership: &MembershipTable) -> Vec<NodeDescriptor> {
     )
 }
 
-fn try_push_member(
-    out: &mut Vec<NodeDescriptor>,
-    size: &mut usize,
-    max: usize,
-    m: NodeDescriptor,
-) -> bool {
-    let add = m.encoded_len();
-    if out.len() >= max || *size + add > MAX_GOSSIP_PACKET_BYTES {
-        return false;
-    }
-    *size += add;
-    out.push(m);
-    true
-}
-
 fn bounded_members_capped(
     membership: &MembershipTable,
     max_members: usize,
     alive_cursor: &mut usize,
     suspect_cursor: &mut usize,
 ) -> Vec<NodeDescriptor> {
-    let max = max_members.min(MAX_CONTROL_MEMBERS);
-    if max == 0 {
-        return Vec::new();
-    }
-    let self_id = membership.self_descriptor().node_id;
-    let mut self_desc = None;
-    let mut suspects = Vec::new();
-    let mut alive = Vec::new();
-    for m in membership.all_members() {
-        if m.node_id == self_id {
-            self_desc = Some(m);
-        } else if m.status == NodeStatus::Alive {
-            alive.push(m);
-        } else {
-            suspects.push(m);
-        }
-    }
-    suspects.sort_by_key(|m| m.node_id);
-    alive.sort_by_key(|m| m.node_id);
-
     // Conservative header overhead: magic(4)+tag(1)+ids+epoch+member count.
     const HEADER_OVERHEAD: usize = 64;
-    let mut out = Vec::new();
-    let mut size = HEADER_OVERHEAD;
-    if let Some(me) = self_desc {
-        if !try_push_member(&mut out, &mut size, max, me) {
-            return out;
-        }
-    }
-
-    // Priority quota for Suspect/Dead entries, rotated across Acks so even a
-    // large suspect set fully disseminates.
-    let suspect_quota = if max <= 1 { 0 } else { (max / 2).max(1) };
-    if !suspects.is_empty() && suspect_quota > 0 {
-        let n = suspects.len();
-        let start = *suspect_cursor % n;
-        let mut taken = 0usize;
-        for k in 0..n {
-            if taken >= suspect_quota || out.len() >= max {
-                break;
-            }
-            if !try_push_member(&mut out, &mut size, max, suspects[(start + k) % n].clone()) {
-                // One entry that does not fit must not hide later smaller
-                // entries; skip it and keep filling the packet.
-                continue;
-            }
-            taken += 1;
-        }
-        *suspect_cursor = (*suspect_cursor + taken) % n;
-    }
-
-    // Fill remaining room with rotated Alive members.
-    if !alive.is_empty() && out.len() < max {
-        let n = alive.len();
-        let start = *alive_cursor % n;
-        let mut taken = 0usize;
-        for k in 0..n {
-            if out.len() >= max {
-                break;
-            }
-            if !try_push_member(&mut out, &mut size, max, alive[(start + k) % n].clone()) {
-                continue;
-            }
-            taken += 1;
-        }
-        *alive_cursor = (*alive_cursor + taken) % n;
-    }
-    out
+    membership.select_bounded_members(
+        max_members.min(MAX_CONTROL_MEMBERS),
+        MAX_GOSSIP_PACKET_BYTES,
+        HEADER_OVERHEAD,
+        alive_cursor,
+        suspect_cursor,
+    )
 }
 
 fn handle_control_msg(

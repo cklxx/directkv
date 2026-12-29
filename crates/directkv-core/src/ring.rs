@@ -58,6 +58,7 @@ pub struct ConsistentHashRing {
     /// Sorted `(ring_token, node_id)` for all ALIVE nodes.
     vnodes: Vec<(u64, u32)>,
     vnodes_per_node: u32,
+    alive_count_cached: usize,
 }
 
 impl ConsistentHashRing {
@@ -67,6 +68,7 @@ impl ConsistentHashRing {
             nodes: BTreeMap::new(),
             vnodes: Vec::new(),
             vnodes_per_node: vnodes_per_node.max(16),
+            alive_count_cached: 0,
         }
     }
 
@@ -89,10 +91,12 @@ impl ConsistentHashRing {
 
     pub fn rebuild_vnodes(&mut self) {
         self.vnodes.clear();
+        let mut alive = 0usize;
         for (&node_id, desc) in &self.nodes {
             if desc.status != NodeStatus::Alive {
                 continue;
             }
+            alive += 1;
             let count = self.vnodes_per_node;
             for v in 0..count {
                 let seed = ((node_id as u64) << 32) ^ (v as u64) ^ 0xA5A5_5A5A_1234_5678;
@@ -100,15 +104,13 @@ impl ConsistentHashRing {
                 self.vnodes.push((tok, node_id));
             }
         }
+        self.alive_count_cached = alive;
         self.vnodes.sort_unstable_by_key(|&(tok, id)| (tok, id));
     }
 
     #[inline]
     pub fn alive_count(&self) -> usize {
-        self.nodes
-            .values()
-            .filter(|n| n.status == NodeStatus::Alive)
-            .count()
+        self.alive_count_cached
     }
 
     #[inline]

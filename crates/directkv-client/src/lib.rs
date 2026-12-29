@@ -224,7 +224,6 @@ pub struct DirectKvClient {
     client_id: u64,
     topo_epoch: Arc<AtomicU64>,
     snapshot: Arc<RwLock<Arc<RoutingSnapshot>>>,
-    ring: Arc<RwLock<ConsistentHashRing>>,
     /// Persistent SWIM membership table backing topology refreshes. Keeping
     /// known members across refreshes ensures indirect gossip cannot rewrite
     /// their endpoints and responder re-joins beat stale equal-incarnation
@@ -233,8 +232,10 @@ pub struct DirectKvClient {
     rdma: Arc<ShmRdmaFabric>,
     tcp: Arc<TcpPool>,
     l0: Option<L0ClientCache>,
-    /// Sharded client-side `RemoteSlotHint` cache: `(BlockKey, node_id) -> slot_idx`.
+    /// Sharded client-side `RemoteSlotHint` cache for collision slots only:
+    /// `(BlockKey, node_id) -> slot_idx`.
     hints: Vec<RwLock<HashMap<(BlockKey, u32), u32>>>,
+    hint_count: AtomicUsize,
     req_id_gen: AtomicU64,
     /// Strictly monotonic per-client HLC timestamp source.
     last_hlc_ts: AtomicU64,
@@ -317,7 +318,6 @@ pub fn set_thread_numa_hint(numa_node: i32) {
 impl DirectKvClient {
     pub fn connect(config: ClientConfig) -> io::Result<Self> {
         let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
-        let ring = Arc::new(RwLock::new(ConsistentHashRing::new(128)));
         let rdma = Arc::new(ShmRdmaFabric::new());
         let tcp = Arc::new(TcpPool::new(MAX_IDLE_PER_NODE));
         let topo_epoch = Arc::new(AtomicU64::new(0));
@@ -340,7 +340,6 @@ impl DirectKvClient {
         // Initial masterless bootstrap from ANY reachable seed node
         refresh_topology_once(
             &config.seeds,
-            &ring,
             &rdma,
             &topo_epoch,
             &snapshot,
@@ -351,7 +350,6 @@ impl DirectKvClient {
         let shutdown = Arc::new(AtomicBool::new(false));
         let refresh_lock = Arc::new(Mutex::new(()));
         let seeds_bg = config.seeds.clone();
-        let ring_bg = ring.clone();
         let rdma_bg = rdma.clone();
         let epoch_bg = topo_epoch.clone();
         let snap_bg = snapshot.clone();
@@ -375,7 +373,6 @@ impl DirectKvClient {
                     }
                     let _ = refresh_topology_once(
                         &seeds_bg,
-                        &ring_bg,
                         &rdma_bg,
                         &epoch_bg,
                         &snap_bg,
@@ -395,12 +392,12 @@ impl DirectKvClient {
             client_id,
             topo_epoch,
             snapshot,
-            ring,
             membership,
             rdma,
             tcp,
             l0,
             hints,
+            hint_count: AtomicUsize::new(0),
             req_id_gen: AtomicU64::new(1),
             last_hlc_ts: AtomicU64::new(0),
             shutdown,
@@ -415,7 +412,6 @@ impl DirectKvClient {
         let _guard = self.refresh_lock.lock();
         refresh_topology_once(
             &self.config.seeds,
-            &self.ring,
             &self.rdma,
             &self.topo_epoch,
             &self.snapshot,
@@ -425,7 +421,7 @@ impl DirectKvClient {
     }
 
     #[inline]
-    fn with_snapshot_fast<R>(&self, f: impl FnOnce(&RoutingSnapshot) -> R) -> R {
+    fn with_snapshot_fast<R>(&self, f: impl FnOnce(&Arc<RoutingSnapshot>) -> R) -> R {
         let cur_epoch = self.topo_epoch.load(Ordering::Acquire);
         TL_SNAP.with(|cell| {
             let needs_refresh = {
@@ -442,12 +438,17 @@ impl DirectKvClient {
         })
     }
 
+    #[inline]
+    fn snapshot_arc(&self) -> Arc<RoutingSnapshot> {
+        self.with_snapshot_fast(Arc::clone)
+    }
+
     pub fn alive_nodes(&self) -> usize {
-        self.ring.read().alive_count()
+        self.with_snapshot_fast(|s| s.ring.alive_count())
     }
 
     pub fn ring_snapshot(&self) -> ConsistentHashRing {
-        self.ring.read().clone()
+        self.snapshot.read().ring.clone()
     }
 
     #[inline]
@@ -464,21 +465,42 @@ impl DirectKvClient {
 
     #[inline]
     fn get_hint(&self, key: BlockKey, node_id: u32) -> Option<u32> {
+        if self.hint_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let s = (key.lo as usize) & (HINT_SHARDS - 1);
         self.hints[s].read().get(&(key, node_id)).copied()
     }
 
     #[inline]
-    fn put_hint(&self, key: BlockKey, node_id: u32, slot_idx: u32) {
-        if slot_idx == u32::MAX {
+    fn put_hint(&self, key: BlockKey, node_id: u32, slot_idx: u32, num_slots: u32) {
+        if slot_idx == u32::MAX || num_slots == 0 {
             return;
         }
         let s = (key.lo as usize) & (HINT_SHARDS - 1);
+        if slot_idx as usize == key.primary_slot(num_slots as usize) {
+            // 95%+ of keys land in their deterministic primary slot; skip write locks
+            // unless a stale collision hint was previously stored for this key.
+            if self.hint_count.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            if self.hints[s].read().contains_key(&(key, node_id)) {
+                let mut g = self.hints[s].write();
+                if g.remove(&(key, node_id)).is_some() {
+                    self.hint_count.fetch_sub(1, Ordering::Release);
+                }
+            }
+            return;
+        }
         let mut g = self.hints[s].write();
         if g.len() > 4096 {
+            let cleared = g.len();
             g.clear();
+            self.hint_count.fetch_sub(cleared, Ordering::Release);
         }
-        g.insert((key, node_id), slot_idx);
+        if g.insert((key, node_id), slot_idx).is_none() {
+            self.hint_count.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// 1-Hop Masterless Distributed Put:
@@ -516,7 +538,8 @@ impl DirectKvClient {
                 ),
             ));
         }
-        let ring = self.ring.read().clone();
+        let snap = self.snapshot_arc();
+        let ring = &snap.ring;
         let replicas = ring.preference_list(key, self.config.replication_factor);
         if replicas.is_empty() {
             return Err(io::Error::new(
@@ -565,7 +588,7 @@ impl DirectKvClient {
                             ));
                         } else {
                             acks += 1;
-                            self.put_hint(key, node_id, resp.slot_idx);
+                            self.put_hint(key, node_id, resp.slot_idx, desc.num_slots);
                         }
                     }
                     DataStatus::Stale => {
@@ -664,7 +687,7 @@ impl DirectKvClient {
             NeedTcp {
                 replicas: directkv_core::SmallReplicaList,
                 start_idx: usize,
-                addrs: [Option<SocketAddr>; directkv_core::ring::MAX_REPLICAS],
+                targets: [Option<(SocketAddr, u32)>; directkv_core::ring::MAX_REPLICAS],
             },
             NoNodes,
         }
@@ -713,8 +736,14 @@ impl DirectKvClient {
                     let idx = (start_idx + attempt) % replicas.len;
                     let node_id = replicas.ids[idx];
                     if let Some(reader) = snap.get_rdma(node_id) {
-                        let outcome = rdma_read_with_retry(reader, key, None, out_buf);
-                        if let Some((_slot_idx, res)) = rdma_outcome_hit(outcome, node_id) {
+                        let hint = self.get_hint(key, node_id);
+                        let outcome = rdma_read_with_retry(reader, key, hint, out_buf);
+                        if let Some((slot_idx, res)) = rdma_outcome_hit(outcome, node_id) {
+                            if res.path == ReadPath::OneHopRdmaAssocDir {
+                                if let Some(desc) = snap.ring.get_node(node_id) {
+                                    self.put_hint(key, node_id, slot_idx, desc.num_slots);
+                                }
+                            }
                             if attempt > 0 {
                                 self.metrics
                                     .replica_failovers
@@ -729,18 +758,21 @@ impl DirectKvClient {
                 }
             }
 
-            let mut addrs = [None; directkv_core::ring::MAX_REPLICAS];
-            for (slot, node_id) in addrs.iter_mut().zip(replicas.ids[..replicas.len].iter()) {
-                *slot = snap.ring.get_node(*node_id).map(|d| d.data_addr);
+            let mut targets = [None; directkv_core::ring::MAX_REPLICAS];
+            for (slot, node_id) in targets.iter_mut().zip(replicas.ids[..replicas.len].iter()) {
+                *slot = snap
+                    .ring
+                    .get_node(*node_id)
+                    .map(|d| (d.data_addr, d.num_slots));
             }
             FastResult::NeedTcp {
                 replicas,
                 start_idx,
-                addrs,
+                targets,
             }
         });
 
-        let (replicas, start_idx, addrs) = match fast {
+        let (replicas, start_idx, targets) = match fast {
             FastResult::Hit(r) => return Ok(Some(r)),
             FastResult::NoNodes => {
                 return Err(io::Error::new(
@@ -751,8 +783,8 @@ impl DirectKvClient {
             FastResult::NeedTcp {
                 replicas,
                 start_idx,
-                addrs,
-            } => (replicas, start_idx, addrs),
+                targets,
+            } => (replicas, start_idx, targets),
         };
 
         // 3. Path B & C: 1-Hop Direct TCP Data Plane Read (also promotes from L2 NVMe `io_uring`!)
@@ -763,8 +795,8 @@ impl DirectKvClient {
         for attempt in 0..replicas.len {
             let idx = (start_idx + attempt) % replicas.len;
             let node_id = replicas.ids[idx];
-            let addr = match addrs[idx] {
-                Some(a) => a,
+            let (addr, num_slots) = match targets[idx] {
+                Some(t) => t,
                 None => continue,
             };
             saw_attempt = true;
@@ -798,7 +830,7 @@ impl DirectKvClient {
                             .replica_failovers
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                    self.put_hint(key, node_id, resp.slot_idx);
+                    self.put_hint(key, node_id, resp.slot_idx, num_slots);
                     if let Some(l0) = &self.l0 {
                         l0.put(key, out_buf.clone(), crc, resp.hlc_ts);
                     }
@@ -855,7 +887,8 @@ impl DirectKvClient {
         key: BlockKey,
         out_buf: &mut Vec<u8>,
     ) -> io::Result<Option<ClientReadResult>> {
-        let ring = self.ring.read().clone();
+        let snap = self.snapshot_arc();
+        let ring = &snap.ring;
         let replicas = ring.preference_list(key, self.config.replication_factor);
         if replicas.is_empty() {
             return Err(io::Error::new(
@@ -878,6 +911,7 @@ impl DirectKvClient {
         struct ReplicaResp {
             node_id: u32,
             addr: SocketAddr,
+            num_slots: u32,
             hlc_ts: u64,
             tombstone: bool,
             data: Vec<u8>,
@@ -894,11 +928,11 @@ impl DirectKvClient {
             let mut tmp = Vec::new();
             let mut rdma_hit: Option<ClientReadResult> = None;
             if self.config.transport_mode == TransportMode::RdmaDirectFirst {
-                if let Some(reader) = self.rdma.get_attached_for(node_id, desc.arena_id) {
+                if let Some(reader) = snap.get_rdma(node_id) {
                     let outcome =
-                        rdma_read_with_retry(&reader, key, self.get_hint(key, node_id), &mut tmp);
+                        rdma_read_with_retry(reader, key, self.get_hint(key, node_id), &mut tmp);
                     if let Some((slot_idx, res)) = rdma_outcome_hit(outcome, node_id) {
-                        self.put_hint(key, node_id, slot_idx);
+                        self.put_hint(key, node_id, slot_idx, desc.num_slots);
                         rdma_hit = Some(res);
                     }
                 }
@@ -907,9 +941,10 @@ impl DirectKvClient {
                 responses.push(ReplicaResp {
                     node_id,
                     addr: desc.data_addr,
+                    num_slots: desc.num_slots,
                     hlc_ts: res.hlc_ts,
                     tombstone: false,
-                    data: tmp.clone(),
+                    data: tmp,
                     crc: res.crc32c,
                     result: Some(res),
                 });
@@ -923,7 +958,7 @@ impl DirectKvClient {
                         // Unconditional CRC check (empty payload legitimately
                         // hashes to 0; forged 0 on non-empty data is rejected).
                         if crc == resp.payload_crc32c {
-                            self.put_hint(key, node_id, resp.slot_idx);
+                            self.put_hint(key, node_id, resp.slot_idx, desc.num_slots);
                             let res = ClientReadResult {
                                 len: tmp.len(),
                                 crc32c: crc,
@@ -934,9 +969,10 @@ impl DirectKvClient {
                             responses.push(ReplicaResp {
                                 node_id,
                                 addr: desc.data_addr,
+                                num_slots: desc.num_slots,
                                 hlc_ts: resp.hlc_ts,
                                 tombstone: false,
-                                data: tmp.clone(),
+                                data: tmp,
                                 crc,
                                 result: Some(res),
                             });
@@ -952,6 +988,7 @@ impl DirectKvClient {
                         responses.push(ReplicaResp {
                             node_id,
                             addr: desc.data_addr,
+                            num_slots: desc.num_slots,
                             hlc_ts: if exact_tombstone { resp.hlc_ts } else { 0 },
                             tombstone: exact_tombstone,
                             data: Vec::new(),
@@ -1071,7 +1108,7 @@ impl DirectKvClient {
             out_buf.clear();
             Ok(None)
         } else if let Some(best_res) = responses[bi].result {
-            let best_data = responses[bi].data.clone();
+            let best_data = std::mem::take(&mut responses[bi].data);
             let best_crc = responses[bi].crc;
             // Repair only replicas whose state is strictly older than best.
             // A Stale repair carrying `hlc_ts == 0` is a global-GC-floor-only
@@ -1088,7 +1125,7 @@ impl DirectKvClient {
                     {
                         Ok(resp) => match DataStatus::from_u16(resp.status) {
                             DataStatus::Ok => {
-                                self.put_hint(key, target.node_id, resp.slot_idx);
+                                self.put_hint(key, target.node_id, resp.slot_idx, target.num_slots);
                                 self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
                             }
                             DataStatus::Stale => {
@@ -1145,10 +1182,12 @@ impl DirectKvClient {
                 }
             }
             if let Some(l0) = &self.l0 {
-                l0.put(key, best_data.clone(), best_crc, best_hlc);
+                out_buf.clear();
+                out_buf.extend_from_slice(&best_data);
+                l0.put(key, best_data, best_crc, best_hlc);
+            } else {
+                *out_buf = best_data;
             }
-            out_buf.clear();
-            out_buf.extend_from_slice(&best_data);
             Ok(Some(best_res))
         } else {
             // Every responding replica reported NotFound without an exact
@@ -1175,7 +1214,8 @@ impl DirectKvClient {
             return Ok((0, keys));
         }
 
-        let ring = self.ring.read().clone();
+        let snap = self.snapshot_arc();
+        let ring = &snap.ring;
         // Group block indices by primary replica node
         let mut by_node: HashMap<u32, Vec<(usize, BlockKey)>> = HashMap::new();
         for (idx, &k) in keys.iter().enumerate() {
@@ -1202,7 +1242,7 @@ impl DirectKvClient {
                 for ((orig_idx, key), res) in items.into_iter().zip(results) {
                     if let Some((slot_idx, _len)) = res {
                         hit_flags[orig_idx] = true;
-                        self.put_hint(key, node_id, slot_idx);
+                        self.put_hint(key, node_id, slot_idx, desc.num_slots);
                     }
                 }
             }
@@ -1262,15 +1302,6 @@ fn next_snapshot_nonce() -> u64 {
     }
 }
 
-#[inline]
-fn topology_status_rank(status: NodeStatus) -> u8 {
-    match status {
-        NodeStatus::Alive => 1,
-        NodeStatus::Suspect => 2,
-        NodeStatus::Dead => 3,
-    }
-}
-
 fn client_sentinel_descriptor(node_id: u32) -> NodeDescriptor {
     let dummy: SocketAddr = "127.0.0.1:0".parse().unwrap();
     NodeDescriptor {
@@ -1312,7 +1343,7 @@ fn topology_descriptor_wins(
     if new_direct != cur_direct {
         return new_direct;
     }
-    topology_status_rank(new.status) > topology_status_rank(cur.status)
+    (new.status as u8) > (cur.status as u8)
 }
 
 /// Select a bounded, deduplicated set of control endpoints to probe for a
@@ -1389,7 +1420,6 @@ fn select_refresh_targets(
 
 fn refresh_topology_once(
     seeds: &[SocketAddr],
-    ring_lock: &RwLock<ConsistentHashRing>,
     rdma: &ShmRdmaFabric,
     topo_epoch: &AtomicU64,
     snapshot_lock: &RwLock<Arc<RoutingSnapshot>>,
@@ -1401,10 +1431,10 @@ fn refresh_topology_once(
     // Target probing is capped so a large/ghost-filled membership cannot
     // serialize 150ms recv timeouts across every node on each refresh.
     let (alive_addrs, recovery_addrs): (Vec<RefreshCandidate>, Vec<RefreshCandidate>) = {
-        let r = ring_lock.read();
+        let s = snapshot_lock.read();
         let mut alive = Vec::new();
         let mut recovering = Vec::new();
-        for n in r.nodes.values() {
+        for n in s.ring.nodes.values() {
             if n.status == NodeStatus::Alive {
                 alive.push((n.node_id, n.control_addr));
             } else {
@@ -1580,8 +1610,7 @@ fn refresh_topology_once(
     }
 
     let next_ep = topo_epoch.load(Ordering::Relaxed).wrapping_add(1).max(1);
-    let new_snap = Arc::new(RoutingSnapshot::from_ring(new_ring.clone(), rdma));
-    *ring_lock.write() = new_ring;
+    let new_snap = Arc::new(RoutingSnapshot::from_ring(new_ring, rdma));
     *snapshot_lock.write() = new_snap;
     topo_epoch.store(next_ep, Ordering::Release);
     Ok(alive)
@@ -1669,7 +1698,6 @@ mod tests {
             server.send_to(&ok, src).unwrap();
         });
 
-        let ring = RwLock::new(ConsistentHashRing::new(128));
         let rdma = ShmRdmaFabric::new();
         let epoch = AtomicU64::new(0);
         let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
@@ -1678,7 +1706,6 @@ mod tests {
         )));
         let alive = refresh_topology_once(
             &[addr],
-            &ring,
             &rdma,
             &epoch,
             &snap,
@@ -1687,7 +1714,7 @@ mod tests {
         )
         .expect("refresh ok");
         assert_eq!(alive, 1);
-        assert_eq!(ring.read().epoch, 2);
+        assert_eq!(snap.read().ring.epoch, 2);
         server_thread.join().unwrap();
     }
 
@@ -1753,7 +1780,6 @@ mod tests {
         let stale_thread = spawn_responder(stale_sock, vec![stale_desc], 1);
         let fresh_thread = spawn_responder(fresh_sock, vec![fresh_desc, extra], 2);
 
-        let ring = RwLock::new(ConsistentHashRing::new(128));
         let rdma = ShmRdmaFabric::new();
         let epoch = AtomicU64::new(0);
         let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
@@ -1763,7 +1789,6 @@ mod tests {
         // Stale seed is queried first; must not pin the ring to incarnation 1.
         let alive = refresh_topology_once(
             &[stale_addr, fresh_addr],
-            &ring,
             &rdma,
             &epoch,
             &snap,
@@ -1772,11 +1797,11 @@ mod tests {
         )
         .expect("refresh ok");
         assert_eq!(alive, 2, "both merged alive members must be visible");
-        let r = ring.read();
-        let node1 = r.get_node(1).expect("node 1 present");
+        let s = snap.read();
+        let node1 = s.ring.get_node(1).expect("node 1 present");
         assert_eq!(node1.incarnation, 2, "fresh incarnation must win");
         assert_eq!(node1.arena_id, 43, "fresh descriptor must win");
-        assert!(r.get_node(2).is_some(), "union of snapshots preserved");
+        assert!(s.ring.get_node(2).is_some(), "union of snapshots preserved");
         stale_thread.join().unwrap();
         fresh_thread.join().unwrap();
     }
@@ -1844,7 +1869,6 @@ mod tests {
             server.send_to(&resp, src).unwrap();
         });
 
-        let ring = RwLock::new(ConsistentHashRing::new(128));
         let epoch = AtomicU64::new(0);
         let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
             ConsistentHashRing::new(128),
@@ -1853,7 +1877,6 @@ mod tests {
         assert_eq!(
             refresh_topology_once(
                 &[addr],
-                &ring,
                 &rdma,
                 &epoch,
                 &snap,
@@ -2002,7 +2025,6 @@ mod tests {
         });
 
         let table = new_client_membership();
-        let ring = RwLock::new(ConsistentHashRing::new(128));
         let rdma = ShmRdmaFabric::new();
         let epoch = AtomicU64::new(0);
         let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
@@ -2012,7 +2034,6 @@ mod tests {
         assert_eq!(
             refresh_topology_once(
                 &[srv_addr],
-                &ring,
                 &rdma,
                 &epoch,
                 &snap,
@@ -2025,7 +2046,6 @@ mod tests {
         assert_eq!(
             refresh_topology_once(
                 &[srv_addr],
-                &ring,
                 &rdma,
                 &epoch,
                 &snap,
@@ -2039,7 +2059,6 @@ mod tests {
         assert_eq!(
             refresh_topology_once(
                 &[srv_addr],
-                &ring,
                 &rdma,
                 &epoch,
                 &snap,
@@ -2050,13 +2069,13 @@ mod tests {
             2,
             "restarted non-seed node must recover from persistent membership Dead"
         );
-        let r = ring.read();
-        let recovered = r.get_node(2).expect("node2 recovered");
+        let s = snap.read();
+        let recovered = s.ring.get_node(2).expect("node2 recovered");
         assert_eq!(recovered.status, NodeStatus::Alive);
         assert_eq!(recovered.incarnation, 2);
         assert_eq!(recovered.control_addr, node2_ctrl);
         assert_eq!(recovered.data_addr, node2_data);
-        drop(r);
+        drop(s);
         server_thread.join().unwrap();
     }
 
@@ -2086,7 +2105,6 @@ mod tests {
         let resp = spoof.clone();
         let handle = spawn_one_responder(attacker_sock, vec![resp], 9);
 
-        let ring = RwLock::new(ConsistentHashRing::new(128));
         let rdma = ShmRdmaFabric::new();
         let epoch = AtomicU64::new(0);
         let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
@@ -2096,7 +2114,6 @@ mod tests {
         assert_eq!(
             refresh_topology_once(
                 &[attacker_addr],
-                &ring,
                 &rdma,
                 &epoch,
                 &snap,
@@ -2106,15 +2123,15 @@ mod tests {
             .unwrap(),
             1
         );
-        let r = ring.read();
-        let kept = r.get_node(2).expect("victim must remain");
+        let s = snap.read();
+        let kept = s.ring.get_node(2).expect("victim must remain");
         assert_eq!(kept.control_addr, good_ctrl);
         assert_eq!(kept.data_addr, good_data);
         assert_eq!(
             kept.incarnation, 1,
             "spoofing unknown responder must not gain direct endpoint mutation"
         );
-        drop(r);
+        drop(s);
         handle.join().unwrap();
     }
 
@@ -2188,7 +2205,6 @@ mod tests {
         });
 
         let table = new_client_membership();
-        let ring = RwLock::new(ConsistentHashRing::new(128));
         let rdma = ShmRdmaFabric::new();
         let epoch = AtomicU64::new(0);
         let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
@@ -2198,7 +2214,6 @@ mod tests {
         assert_eq!(
             refresh_topology_once(
                 &[srv_addr],
-                &ring,
                 &rdma,
                 &epoch,
                 &snap,
@@ -2211,7 +2226,6 @@ mod tests {
         assert_eq!(
             refresh_topology_once(
                 &[srv_addr],
-                &ring,
                 &rdma,
                 &epoch,
                 &snap,
@@ -2221,12 +2235,12 @@ mod tests {
             .unwrap(),
             2
         );
-        let r = ring.read();
-        let kept = r.get_node(2).expect("node2 remains known");
+        let s = snap.read();
+        let kept = s.ring.get_node(2).expect("node2 remains known");
         assert_eq!(kept.control_addr, good_ctrl);
         assert_eq!(kept.data_addr, good_data);
         assert_eq!(kept.incarnation, 1);
-        drop(r);
+        drop(s);
         server_thread.join().unwrap();
     }
 
@@ -2259,7 +2273,6 @@ mod tests {
         let t1 = spawn_one_responder(sock1, vec![node1.clone(), node2_suspect.clone()], 1);
         let t2 = spawn_one_responder(sock2, vec![node2_alive.clone()], 2);
 
-        let ring = RwLock::new(ConsistentHashRing::new(128));
         let rdma = ShmRdmaFabric::new();
         let epoch = AtomicU64::new(0);
         let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
@@ -2268,7 +2281,6 @@ mod tests {
         )));
         let alive = refresh_topology_once(
             &[addr1, addr2],
-            &ring,
             &rdma,
             &epoch,
             &snap,
@@ -2277,8 +2289,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(alive, 2);
-        let snap_ring = ring.read();
-        let node2 = snap_ring.get_node(2).expect("node2 present");
+        let snap_guard = snap.read();
+        let node2 = snap_guard.ring.get_node(2).expect("node2 present");
         assert_eq!(
             node2.status,
             NodeStatus::Alive,
@@ -2318,7 +2330,6 @@ mod tests {
         }
 
         let table = new_client_membership();
-        let ring = RwLock::new(ConsistentHashRing::new(128));
         let rdma = ShmRdmaFabric::new();
         let epoch = AtomicU64::new(0);
         let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
@@ -2326,41 +2337,34 @@ mod tests {
             &rdma,
         )));
         let expected = RESPONDERS + SHARED + RESPONDERS * UNIQUE_PER;
-        let alive = refresh_topology_once(
-            &seeds,
-            &ring,
-            &rdma,
-            &epoch,
-            &snap,
-            &table,
-            &AtomicUsize::new(0),
-        )
-        .unwrap();
+        let alive =
+            refresh_topology_once(&seeds, &rdma, &epoch, &snap, &table, &AtomicUsize::new(0))
+                .unwrap();
         assert_eq!(
             alive, expected,
             "overlapping SnapshotResp windows must be deduped before the cap"
         );
-        let r = ring.read();
+        let s = snap.read();
         for id in 1..=RESPONDERS as u32 {
-            assert!(r.get_node(id).is_some(), "responder {id} missing");
+            assert!(s.ring.get_node(id).is_some(), "responder {id} missing");
         }
-        for s in 0..SHARED as u32 {
+        for sh in 0..SHARED as u32 {
             assert!(
-                r.get_node(100 + s).is_some(),
+                s.ring.get_node(100 + sh).is_some(),
                 "shared member {} truncated",
-                100 + s
+                100 + sh
             );
         }
         for rr in 0..RESPONDERS as u32 {
             for u in 0..UNIQUE_PER as u32 {
                 let id = 1000 + rr * 100 + u;
                 assert!(
-                    r.get_node(id).is_some(),
+                    s.ring.get_node(id).is_some(),
                     "unique member {id} truncated by duplicate responses"
                 );
             }
         }
-        drop(r);
+        drop(s);
         for h in handles {
             h.join().unwrap();
         }
@@ -2496,7 +2500,6 @@ mod tests {
             Duration::from_millis(40),
             Duration::from_millis(200),
         );
-        let ring = RwLock::new(ConsistentHashRing::new(128));
         let rdma = ShmRdmaFabric::new();
         let epoch = AtomicU64::new(0);
         let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
@@ -2505,20 +2508,18 @@ mod tests {
         )));
         let cursor = AtomicUsize::new(0);
         assert_eq!(
-            refresh_topology_once(&[srv_addr], &ring, &rdma, &epoch, &snap, &table, &cursor)
-                .unwrap(),
+            refresh_topology_once(&[srv_addr], &rdma, &epoch, &snap, &table, &cursor).unwrap(),
             2
         );
         thread::sleep(Duration::from_millis(70));
         assert_eq!(
-            refresh_topology_once(&[srv_addr], &ring, &rdma, &epoch, &snap, &table, &cursor)
-                .unwrap(),
+            refresh_topology_once(&[srv_addr], &rdma, &epoch, &snap, &table, &cursor).unwrap(),
             1,
             "indirect ghost must time out to Suspect instead of being refreshed"
         );
-        let r = ring.read();
-        let cur1 = r.get_node(1).expect("direct node1 present");
-        let cur2 = r.get_node(2).expect("indirect node2 present");
+        let s = snap.read();
+        let cur1 = s.ring.get_node(1).expect("direct node1 present");
+        let cur2 = s.ring.get_node(2).expect("indirect node2 present");
         assert_eq!(
             cur1.status,
             NodeStatus::Alive,
@@ -2529,7 +2530,7 @@ mod tests {
             NodeStatus::Suspect,
             "indirect member-list gossip must not refresh last_heard and defeat sweep_timeouts"
         );
-        drop(r);
+        drop(s);
         server_thread.join().unwrap();
     }
 
@@ -2705,8 +2706,7 @@ mod tests {
         }
         let rdma = Arc::new(ShmRdmaFabric::new());
         let snapshot = Arc::new(RwLock::new(Arc::new(RoutingSnapshot::from_ring(
-            ring.clone(),
-            &rdma,
+            ring, &rdma,
         ))));
         let cfg = ClientConfig {
             seeds: Vec::new(),
@@ -2728,12 +2728,12 @@ mod tests {
             client_id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             topo_epoch: Arc::new(AtomicU64::new(1)),
             snapshot,
-            ring: Arc::new(RwLock::new(ring)),
             membership: Arc::new(new_client_membership()),
             rdma,
             tcp: Arc::new(TcpPool::new(MAX_IDLE_PER_NODE)),
             l0: None,
             hints,
+            hint_count: AtomicUsize::new(0),
             req_id_gen: AtomicU64::new(1),
             last_hlc_ts: AtomicU64::new(0),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -3152,5 +3152,29 @@ mod tests {
         drop(client);
         h1.join().unwrap();
         h2.join().unwrap();
+    }
+
+    #[test]
+    fn hints_skip_primary_slot_and_record_or_evict_collisions() {
+        let client = fake_quorum_client(Vec::new());
+        let key = BlockKey::from_bytes(980, b"collision-hint-test");
+        let num_slots = 64u32;
+        let primary = key.primary_slot(num_slots as usize) as u32;
+        let collision = (primary + 1) % num_slots;
+
+        // Primary-slot writes must not populate the hint cache.
+        client.put_hint(key, 1, primary, num_slots);
+        assert_eq!(client.hint_count.load(Ordering::Relaxed), 0);
+        assert_eq!(client.get_hint(key, 1), None);
+
+        // Collision-slot writes populate the hint cache and can be read back.
+        client.put_hint(key, 1, collision, num_slots);
+        assert_eq!(client.hint_count.load(Ordering::Relaxed), 1);
+        assert_eq!(client.get_hint(key, 1), Some(collision));
+
+        // Moving back to the primary slot clears the stale collision hint.
+        client.put_hint(key, 1, primary, num_slots);
+        assert_eq!(client.hint_count.load(Ordering::Relaxed), 0);
+        assert_eq!(client.get_hint(key, 1), None);
     }
 }

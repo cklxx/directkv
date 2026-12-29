@@ -147,17 +147,6 @@ static inline uint32_t crc32c_hw_scalar(uint32_t raw_state, const uint8_t* p, si
 
 extern "C" {
 
-uint32_t dkv_crc32c_ref(uint32_t init_crc, const uint8_t* data, size_t len) {
-    uint32_t crc = ~init_crc;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= data[i];
-        for (int b = 0; b < 8; ++b) {
-            crc = (crc >> 1) ^ (kCrc32cPoly & (0u - (crc & 1u)));
-        }
-    }
-    return ~crc;
-}
-
 uint32_t dkv_crc32c_hw(uint32_t init_crc, const uint8_t* data, size_t len) {
     uint32_t raw = ~init_crc;
     const uint8_t* p = data;

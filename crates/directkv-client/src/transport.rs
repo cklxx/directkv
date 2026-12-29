@@ -19,19 +19,18 @@ use directkv_core::{
 };
 use parking_lot::{Mutex, RwLock};
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct ShmCacheKey {
-    node_id: u32,
+struct AttachedArena {
     arena_id: u64,
     shm_name: String,
     arena_len: u64,
+    reader: Arc<RemoteSlabReader>,
 }
 
 pub struct ShmRdmaFabric {
-    /// Cache keyed by (node_id, arena_id, shm_name, arena_len) so a fast
-    /// restart creating a new arena with the same shm name never reuses a
-    /// stale mapping.
-    attached: RwLock<HashMap<ShmCacheKey, Arc<RemoteSlabReader>>>,
+    /// Cache keyed by `node_id` storing arena metadata alongside the reader so
+    /// a fast restart creating a new arena with the same shm name never reuses
+    /// a stale mapping.
+    attached: RwLock<HashMap<u32, AttachedArena>>,
 }
 
 impl ShmRdmaFabric {
@@ -45,22 +44,18 @@ impl ShmRdmaFabric {
         if desc.shm_name.is_empty() || desc.arena_len == 0 || desc.arena_id == 0 {
             // A descriptor without a valid RDMA arena must not leave an older
             // mapping cached for the same node.
-            self.attached
-                .write()
-                .retain(|k, _| k.node_id != desc.node_id);
+            self.attached.write().remove(&desc.node_id);
             return None;
         }
-        let key = ShmCacheKey {
-            node_id: desc.node_id,
-            arena_id: desc.arena_id,
-            shm_name: desc.shm_name.clone(),
-            arena_len: desc.arena_len,
-        };
         {
             let r = self.attached.read();
-            if let Some(reader) = r.get(&key) {
-                if reader.arena_id == desc.arena_id {
-                    return Some(reader.clone());
+            if let Some(entry) = r.get(&desc.node_id) {
+                if entry.arena_id == desc.arena_id
+                    && entry.arena_len == desc.arena_len
+                    && entry.shm_name == desc.shm_name
+                    && entry.reader.arena_id == desc.arena_id
+                {
+                    return Some(entry.reader.clone());
                 }
             }
         }
@@ -73,46 +68,40 @@ impl ShmRdmaFabric {
         ) {
             Ok(reader) if reader.arena_id == desc.arena_id => {
                 let arc = Arc::new(reader);
-                let mut w = self.attached.write();
-                w.retain(|k, _| k.node_id != desc.node_id);
-                w.insert(key, arc.clone());
+                self.attached.write().insert(
+                    desc.node_id,
+                    AttachedArena {
+                        arena_id: desc.arena_id,
+                        shm_name: desc.shm_name.clone(),
+                        arena_len: desc.arena_len,
+                        reader: arc.clone(),
+                    },
+                );
                 Some(arc)
             }
             Err(_) | Ok(_) => {
                 // Never keep a stale mapping for this node after a failed
                 // re-attach (e.g. restarted arena with a new arena_id).
-                let mut w = self.attached.write();
-                w.retain(|k, _| k.node_id != desc.node_id);
+                self.attached.write().remove(&desc.node_id);
                 None
             }
         }
     }
 
-    #[inline]
-    pub fn get_attached(&self, node_id: u32) -> Option<Arc<RemoteSlabReader>> {
-        let r = self.attached.read();
-        r.iter()
-            .find(|(k, _)| k.node_id == node_id)
-            .map(|(_, reader)| reader.clone())
-    }
-
     /// Return the attached reader only when it matches both node and arena id.
     pub fn get_attached_for(&self, node_id: u32, arena_id: u64) -> Option<Arc<RemoteSlabReader>> {
         let r = self.attached.read();
-        r.iter()
-            .find(|(k, reader)| {
-                k.node_id == node_id && k.arena_id == arena_id && reader.arena_id == arena_id
-            })
-            .map(|(_, reader)| reader.clone())
+        r.get(&node_id)
+            .filter(|e| e.arena_id == arena_id && e.reader.arena_id == arena_id)
+            .map(|e| e.reader.clone())
     }
 
     pub fn attached_node_ids(&self) -> Vec<u32> {
-        let r = self.attached.read();
-        r.keys().map(|k| k.node_id).collect()
+        self.attached.read().keys().copied().collect()
     }
 
     pub fn detach(&self, node_id: u32) {
-        self.attached.write().retain(|k, _| k.node_id != node_id);
+        self.attached.write().remove(&node_id);
     }
 }
 
@@ -192,7 +181,19 @@ impl TcpPool {
         Ok(())
     }
 
-    fn connect_fresh_before(&self, addr: SocketAddr, deadline: Instant) -> io::Result<TcpStream> {
+    /// Open a fresh connection configured once with the pool's default RPC
+    /// deadline so pooled hot-path RPCs require zero `setsockopt` syscalls.
+    fn connect_fresh(&self, addr: SocketAddr) -> io::Result<TcpStream> {
+        let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT.min(self.rpc_deadline))?;
+        tune_tcp_socket(&stream, self.rpc_deadline, self.rpc_deadline);
+        Ok(stream)
+    }
+
+    fn connect_fresh_for_retry(
+        &self,
+        addr: SocketAddr,
+        deadline: Instant,
+    ) -> io::Result<TcpStream> {
         let remaining = Self::remaining_before(deadline)?;
         let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT.min(remaining))?;
         tune_tcp_socket(&stream, remaining, remaining);
@@ -201,23 +202,14 @@ impl TcpPool {
     }
 
     /// Check out a connection, reporting whether it came from the idle pool.
+    /// Pooled sockets already carry `self.rpc_deadline` from connect time.
     fn checkout_inner(&self, addr: SocketAddr) -> io::Result<(TcpStream, bool)> {
-        let deadline = Instant::now() + self.rpc_deadline;
-        self.checkout_inner_before(addr, deadline)
-    }
-
-    fn checkout_inner_before(
-        &self,
-        addr: SocketAddr,
-        deadline: Instant,
-    ) -> io::Result<(TcpStream, bool)> {
         let bucket = self.get_bucket(addr);
         loop {
             let popped = bucket.lock().pop();
             match popped {
                 Some(conn) => {
                     if conn.idle_since.elapsed() < self.idle_timeout {
-                        Self::apply_deadline(&conn.stream, deadline)?;
                         return Ok((conn.stream, true));
                     }
                     // Expired idle socket: drop it and try the next/new one.
@@ -225,11 +217,7 @@ impl TcpPool {
                 None => break,
             }
         }
-        Ok((self.connect_fresh_before(addr, deadline)?, false))
-    }
-
-    pub fn checkout(&self, addr: SocketAddr) -> io::Result<TcpStream> {
-        self.checkout_inner(addr).map(|(stream, _)| stream)
+        Ok((self.connect_fresh(addr)?, false))
     }
 
     /// Run one RPC attempt. A pooled connection that fails before producing a
@@ -245,8 +233,7 @@ impl TcpPool {
         T: ResponseStatus,
     {
         let deadline = Instant::now() + self.rpc_deadline;
-        let (mut stream, from_pool) = self.checkout_inner_before(addr, deadline)?;
-        Self::apply_deadline(&stream, deadline)?;
+        let (mut stream, from_pool) = self.checkout_inner(addr)?;
         let res = attempt(&mut stream);
         if res.is_ok() || !from_pool {
             return self.finish_rpc(addr, stream, res);
@@ -260,9 +247,14 @@ impl TcpPool {
                 "RPC deadline exceeded before retry",
             ));
         }
-        let mut fresh = self.connect_fresh_before(addr, deadline)?;
-        Self::apply_deadline(&fresh, deadline)?;
+        let mut fresh = self.connect_fresh_for_retry(addr, deadline)?;
         let res = attempt(&mut fresh);
+        if res.is_ok()
+            && (fresh.set_read_timeout(Some(self.rpc_deadline)).is_err()
+                || fresh.set_write_timeout(Some(self.rpc_deadline)).is_err())
+        {
+            return res;
+        }
         self.finish_rpc(addr, fresh, res)
     }
 
@@ -692,7 +684,7 @@ mod tests {
         };
         let fabric = ShmRdmaFabric::new();
         assert!(fabric.ensure_attached(&desc).is_some());
-        assert!(fabric.get_attached(5).is_some());
+        assert!(fabric.get_attached_for(5, id).is_some());
 
         // A descriptor with no RDMA arena also clears the stale mapping.
         let no_rdma = NodeDescriptor {
@@ -700,7 +692,7 @@ mod tests {
             ..desc.clone()
         };
         assert!(fabric.ensure_attached(&no_rdma).is_none());
-        assert!(fabric.get_attached(5).is_none());
+        assert!(fabric.get_attached_for(5, id).is_none());
 
         assert!(fabric.ensure_attached(&desc).is_some());
         // Same shm name/node but mismatched arena_id: attach must fail and
@@ -711,7 +703,7 @@ mod tests {
         };
         assert!(fabric.ensure_attached(&bad).is_none());
         assert!(
-            fabric.get_attached(5).is_none(),
+            fabric.get_attached_for(5, id).is_none(),
             "stale attached entry must be removed on ensure_attached failure"
         );
         assert!(fabric.attached_node_ids().is_empty());
@@ -787,11 +779,11 @@ mod tests {
             c2.write_all(b"new").unwrap();
         });
         let pool = TcpPool::with_idle_timeout(1, Duration::from_millis(50));
-        let s1 = pool.checkout(addr).expect("first connect");
+        let (s1, _) = pool.checkout_inner(addr).expect("first connect");
         pool.checkin(addr, s1);
         assert_eq!(pool.get_bucket(addr).lock().len(), 1);
         std::thread::sleep(Duration::from_millis(90));
-        let mut s2 = pool.checkout(addr).expect("second connect");
+        let (mut s2, _) = pool.checkout_inner(addr).expect("second connect");
         s2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut buf = [0u8; 3];
         s2.read_exact(&mut buf)
@@ -820,11 +812,13 @@ mod tests {
             })
             .expect("storage"),
         );
-        let server = DataServer::start_with_idle_timeout(
+        let server = DataServer::start_with_limits(
             "127.0.0.1:0".parse().unwrap(),
             storage,
             1,
             Duration::from_millis(60),
+            directkv_node::data_server::MAX_CONCURRENT_CONNECTIONS,
+            directkv_node::data_server::DEFAULT_MAX_CONNS_PER_SOURCE,
         )
         .expect("data server");
         let addr = server.local_addr;
@@ -876,7 +870,7 @@ mod tests {
         });
         let mut pool = TcpPool::new(2);
         pool.rpc_deadline = Duration::from_millis(200);
-        let s1 = pool.checkout(addr).expect("connect pooled socket");
+        let (s1, _) = pool.checkout_inner(addr).expect("connect pooled socket");
         pool.checkin(addr, s1);
         assert_eq!(pool.get_bucket(addr).lock().len(), 1);
 
@@ -915,7 +909,7 @@ mod tests {
         let pool = TcpPool::new(2);
         let mut streams = Vec::new();
         for _ in 0..5 {
-            streams.push(pool.checkout(addr).expect("connect"));
+            streams.push(pool.checkout_inner(addr).expect("connect").0);
         }
         let _server_streams = server.join().unwrap();
         for s in streams {

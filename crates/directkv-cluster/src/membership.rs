@@ -42,6 +42,9 @@ struct TableInner {
     /// `MAX_MEMBERS`-node cluster fits alongside the sentinel.
     synthetic_self: bool,
     ring: ConsistentHashRing,
+    /// Secondary index mapping each member's `control_addr` to its `node_id`
+    /// for O(1) endpoint lookup and address-conflict checks.
+    by_ctrl_addr: HashMap<SocketAddr, u32>,
     last_heard: HashMap<u32, Instant>,
     suspect_since: HashMap<u32, Instant>,
     dead_since: HashMap<u32, Instant>,
@@ -80,8 +83,11 @@ impl MembershipTable {
         synthetic_self: bool,
     ) -> Self {
         let self_id = self_desc.node_id;
+        let self_ctrl_addr = self_desc.control_addr;
         let mut ring = ConsistentHashRing::new(128);
         ring.upsert_member(self_desc);
+        let mut by_ctrl_addr = HashMap::new();
+        by_ctrl_addr.insert(self_ctrl_addr, self_id);
         let mut last_heard = HashMap::new();
         last_heard.insert(self_id, Instant::now());
         Self {
@@ -89,6 +95,7 @@ impl MembershipTable {
                 self_id,
                 synthetic_self,
                 ring,
+                by_ctrl_addr,
                 last_heard,
                 suspect_since: HashMap::new(),
                 dead_since: HashMap::new(),
@@ -122,8 +129,10 @@ impl MembershipTable {
         let Some(mut me) = g.ring.nodes.remove(&old_id) else {
             return false;
         };
+        let ctrl_addr = me.control_addr;
         me.node_id = new_id;
         g.ring.nodes.insert(new_id, me);
+        g.by_ctrl_addr.insert(ctrl_addr, new_id);
         if let Some(t) = g.last_heard.remove(&old_id) {
             g.last_heard.insert(new_id, t);
         }
@@ -163,12 +172,7 @@ impl MembershipTable {
     /// Number of currently Alive members including self (bounded by
     /// `MAX_MEMBERS + 1`). Used to scale cluster-wide gossip Ack budgets.
     pub fn alive_member_count(&self) -> usize {
-        let g = self.inner.read();
-        g.ring
-            .nodes
-            .values()
-            .filter(|n| n.status == NodeStatus::Alive)
-            .count()
+        self.inner.read().ring.alive_count()
     }
 
     /// Look up a currently known member by node identity.
@@ -176,14 +180,93 @@ impl MembershipTable {
         self.inner.read().ring.nodes.get(&node_id).cloned()
     }
 
-    /// Look up a currently known member by its control-plane UDP endpoint.
+    /// Look up a currently known member by its control-plane UDP endpoint in O(1).
     pub fn member_by_control_addr(&self, addr: SocketAddr) -> Option<NodeDescriptor> {
         let g = self.inner.read();
-        g.ring
+        let &id = g.by_ctrl_addr.get(&addr)?;
+        g.ring.nodes.get(&id).cloned()
+    }
+
+    /// Select up to `max_members` descriptors fitting within `max_packet_bytes`
+    /// directly in `BTreeMap` (`node_id`) order without cloning or sorting the
+    /// full membership table.
+    pub(crate) fn select_bounded_members(
+        &self,
+        max_members: usize,
+        max_packet_bytes: usize,
+        header_overhead: usize,
+        alive_cursor: &mut usize,
+        suspect_cursor: &mut usize,
+    ) -> Vec<NodeDescriptor> {
+        if max_members == 0 {
+            return Vec::new();
+        }
+        let g = self.inner.read();
+        let self_id = g.self_id;
+        let mut out = Vec::with_capacity(max_members.min(g.ring.nodes.len()));
+        let mut size = header_overhead;
+        let try_push = |out: &mut Vec<NodeDescriptor>, size: &mut usize, m: &NodeDescriptor| {
+            let add = m.encoded_len();
+            if out.len() >= max_members || *size + add > max_packet_bytes {
+                return false;
+            }
+            *size += add;
+            out.push(m.clone());
+            true
+        };
+
+        let mut self_present = false;
+        let mut self_alive = false;
+        if let Some(me) = g.ring.nodes.get(&self_id) {
+            self_present = true;
+            self_alive = me.status == NodeStatus::Alive;
+            if !try_push(&mut out, &mut size, me) {
+                return out;
+            }
+        }
+
+        let alive_count = g.ring.alive_count().saturating_sub(usize::from(self_alive));
+        let suspect_count = g
+            .ring
             .nodes
-            .values()
-            .find(|n| n.control_addr == addr)
-            .cloned()
+            .len()
+            .saturating_sub(usize::from(self_present))
+            .saturating_sub(alive_count);
+
+        // Priority quota for Suspect/Dead entries, then remaining room with
+        // Alive members, both rotated in BTreeMap `node_id` order.
+        let suspect_quota = if max_members <= 1 {
+            0
+        } else {
+            (max_members / 2).max(1)
+        };
+        for (want_alive, count, quota, cursor) in [
+            (false, suspect_count, suspect_quota, suspect_cursor),
+            (true, alive_count, max_members, alive_cursor),
+        ] {
+            if count == 0 || quota == 0 || out.len() >= max_members {
+                continue;
+            }
+            let start = *cursor % count;
+            let iter = g
+                .ring
+                .nodes
+                .iter()
+                .filter(|(&id, m)| id != self_id && (m.status == NodeStatus::Alive) == want_alive)
+                .map(|(_, m)| m);
+            let mut taken = 0usize;
+            for m in iter.clone().skip(start).chain(iter.take(start)) {
+                if taken >= quota || out.len() >= max_members {
+                    break;
+                }
+                // Skip oversized entries so they never hide smaller ones.
+                if try_push(&mut out, &mut size, m) {
+                    taken += 1;
+                }
+            }
+            *cursor = (*cursor + taken) % count;
+        }
+        out
     }
 
     /// Merge a remote member descriptor using SWIM incarnation CRDT rules:
@@ -422,7 +505,11 @@ fn bump_epoch_locked(g: &mut TableInner) {
 }
 
 fn remove_member_locked(g: &mut TableInner, id: u32) {
-    g.ring.nodes.remove(&id);
+    if let Some(removed) = g.ring.nodes.remove(&id) {
+        if g.by_ctrl_addr.get(&removed.control_addr) == Some(&id) {
+            g.by_ctrl_addr.remove(&removed.control_addr);
+        }
+    }
     g.last_heard.remove(&id);
     g.suspect_since.remove(&id);
     g.dead_since.remove(&id);
@@ -593,10 +680,9 @@ fn merge_one_locked(
         // ceiling via unverified gossip.
         return MergeOutcome::REJECTED;
     }
-    if g.ring
-        .nodes
-        .values()
-        .any(|m| m.node_id != desc.node_id && m.control_addr == desc.control_addr)
+    if g.by_ctrl_addr
+        .get(&desc.control_addr)
+        .is_some_and(|&owner_id| owner_id != desc.node_id)
     {
         // One control endpoint may only own one node identity for ALL merges,
         // so neither new spoofed IDs nor an existing node can take an endpoint
@@ -669,7 +755,7 @@ fn merge_one_locked(
                     // Equal incarnation: Dead > Suspect > Alive, plus direct
                     // contact or unchanged-endpoint Alive lets a restarted
                     // Suspect/Dead entry rejoin.
-                    status_rank(desc.status) > status_rank(cur.status)
+                    (desc.status as u8) > (cur.status as u8)
                         || (direct_contact && desc.status == NodeStatus::Alive)
                         || (revive_dead && desc.status == NodeStatus::Alive)
                 }
@@ -710,20 +796,19 @@ fn merge_one_locked(
 
     let changed = prev.as_ref().is_none_or(|cur| cur != &desc);
     if changed {
+        if let Some(cur) = &prev {
+            if cur.control_addr != desc.control_addr
+                && g.by_ctrl_addr.get(&cur.control_addr) == Some(&desc.node_id)
+            {
+                g.by_ctrl_addr.remove(&cur.control_addr);
+            }
+        }
+        g.by_ctrl_addr.insert(desc.control_addr, desc.node_id);
         g.ring.nodes.insert(desc.node_id, desc);
     }
     MergeOutcome {
         accepted: true,
         changed,
-    }
-}
-
-#[inline]
-fn status_rank(s: NodeStatus) -> u8 {
-    match s {
-        NodeStatus::Alive => 1,
-        NodeStatus::Suspect => 2,
-        NodeStatus::Dead => 3,
     }
 }
 
