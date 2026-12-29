@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -21,10 +21,25 @@ use directkv_storage::StorageEngine;
 use parking_lot::Mutex;
 
 /// Hard cap on concurrently handled data-plane connections.
-const MAX_CONCURRENT_CONNECTIONS: usize = 256;
-/// Per-peer-IP concurrent connection cap so a single peer cannot starve the
-/// entire DataServer with idle sockets.
-const MAX_CONNS_PER_IP: usize = 64;
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 256;
+/// Default per-source concurrent connection cap. Sources are IPv4 addresses or
+/// IPv6 `/64` prefixes (so rotating within a `/64` cannot bypass the cap). The
+/// default leaves at least half of the server's slots for other sources while
+/// preventing a single source from exhausting all 256 slots.
+pub const DEFAULT_MAX_CONNS_PER_SOURCE: usize = MAX_CONCURRENT_CONNECTIONS / 2;
+
+/// Bucket a peer address for per-source connection accounting. IPv6 peers are
+/// grouped by their high 64 bits (`/64` prefix) so address rotation within a
+/// routed `/64` shares one budget.
+fn connection_bucket(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+    }
+}
 
 /// Read payload incrementally in bounded chunks so a forged 64 MiB header
 /// cannot force a multi-megabyte allocation before bytes actually arrive.
@@ -60,7 +75,28 @@ impl DataServer {
         node_id: u32,
         idle_timeout: Duration,
     ) -> io::Result<Self> {
+        Self::start_with_limits(
+            bind_addr,
+            storage,
+            node_id,
+            idle_timeout,
+            MAX_CONCURRENT_CONNECTIONS,
+            DEFAULT_MAX_CONNS_PER_SOURCE,
+        )
+    }
+
+    /// Start the server with explicit idle-timeout, total connection cap, and
+    /// per-source (IPv4 address or IPv6 `/64`) connection cap.
+    pub fn start_with_limits(
+        bind_addr: SocketAddr,
+        storage: Arc<StorageEngine>,
+        node_id: u32,
+        idle_timeout: Duration,
+        max_connections: usize,
+        max_conns_per_source: usize,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(bind_addr)?;
+        let per_source_limit = max_conns_per_source.min(max_connections.max(1)).max(1);
         listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
 
@@ -94,14 +130,12 @@ impl DataServer {
                     }
                     match listener.accept() {
                         Ok((stream, peer)) => {
-                            let peer_ip = peer.ip();
+                            let peer_ip = connection_bucket(peer.ip());
                             let reserved = {
                                 let mut counts = per_ip.lock();
-                                if counts.get(&peer_ip).copied().unwrap_or(0) >= MAX_CONNS_PER_IP {
+                                if counts.get(&peer_ip).copied().unwrap_or(0) >= per_source_limit {
                                     false
-                                } else if active.fetch_add(1, Ordering::AcqRel)
-                                    >= MAX_CONCURRENT_CONNECTIONS
-                                {
+                                } else if active.fetch_add(1, Ordering::AcqRel) >= max_connections {
                                     active.fetch_sub(1, Ordering::AcqRel);
                                     false
                                 } else {
@@ -873,17 +907,35 @@ mod tests {
     }
 
     #[test]
-    fn per_ip_connection_cap_prevents_idle_socket_starvation() {
+    fn ipv6_peers_in_same_64_share_one_connection_bucket() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:bbbb:ffff:1:2".parse().unwrap();
+        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(connection_bucket(a), connection_bucket(b));
+        assert_ne!(connection_bucket(a), connection_bucket(c));
+
+        let v4: IpAddr = "192.0.2.10".parse().unwrap();
+        assert_eq!(connection_bucket(v4), v4);
+        assert_eq!(
+            connection_bucket(a),
+            "2001:db8:1:2::".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn per_source_connection_cap_prevents_idle_socket_starvation() {
         let mut cfg = NodeConfig::local_default(1, 8, 4096);
         cfg.enable_shm_rdma = false;
         cfg.try_mlock = false;
         cfg.data_idle_timeout = Duration::from_secs(1);
+        cfg.max_conns_per_source = 8;
+        let cap = cfg.max_conns_per_source;
         let node = DirectKvNode::start(cfg).unwrap();
         let addr = node.data_server.local_addr;
 
-        // Fill one peer IP's connection budget with idle sockets.
+        // Fill one peer source's connection budget with idle sockets.
         let mut idle = Vec::new();
-        for _ in 0..MAX_CONNS_PER_IP {
+        for _ in 0..cap {
             idle.push(TcpStream::connect(addr).unwrap());
         }
         thread::sleep(Duration::from_millis(250));

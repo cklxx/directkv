@@ -1771,6 +1771,64 @@ mod tests {
     }
 
     #[test]
+    fn p2_5_engine_delete_updates_l1_when_nvme_post_commit_gc_fails() {
+        let (dir, _guard) = unique_engine_dir("engine-post-commit-gc");
+        let tier = Arc::new(
+            NvmeTier::open(NvmeConfig {
+                path: dir.join("node.slab"),
+                extra_dirs: Vec::new(),
+                num_slots: 8,
+                max_payload_len: 4096,
+                queue_depth: 8,
+                numa_node: None,
+                remove_on_drop: false,
+                snapshot_every: 0,
+            })
+            .expect("nvme tier"),
+        );
+        tier.set_lww_gc_cap_for_test(0);
+        tier.inject_gc_floor_persist_failure_for_test();
+        let slab = Arc::new(
+            SlabArena::create(SlabConfig {
+                node_id: 1,
+                num_slots: 8,
+                max_payload_len: 4096,
+                subchunk_size: 65_536,
+                numa_node: None,
+                try_mlock: false,
+                shm_name: None,
+            })
+            .expect("slab"),
+        );
+        let backend: Arc<dyn NvmeBackend> = tier.clone();
+        let engine = Arc::new(StorageEngine::build(slab, Some(backend), 4).expect("engine"));
+        let key = test_key(600);
+        let value = test_payload(600, 256);
+        engine.put(key, &value, None, 10).unwrap();
+        assert!(engine.slab.lookup_hint(key).is_some());
+
+        assert!(
+            engine.delete(key, 100).unwrap(),
+            "post-commit NVMe GC bookkeeping failure must not fail delete"
+        );
+        assert!(
+            engine.slab.lookup_hint(key).is_none(),
+            "L1 slab must be updated consistently with the committed tombstone"
+        );
+        assert_eq!(engine.tombstone_ts(key), Some(100));
+        assert!(!tier.contains(key));
+        assert!(tier.is_poisoned());
+        assert_eq!(tier.stats().compact_errors, 1);
+        let mut buf = Vec::new();
+        assert!(engine.get(key, &mut buf).unwrap().is_none());
+        // Subsequent mutations fail closed on the poisoned tier.
+        let err = engine
+            .delete(key, 200)
+            .expect_err("poisoned NVMe tier must reject later deletes");
+        assert!(err.to_string().contains("poisoned"));
+    }
+
+    #[test]
     fn p1_4_get_during_eviction_handoff_retries_instead_of_false_miss() {
         let fake = FakeBackend::new(false, false);
         let engine = build_test_engine(fake.clone(), 1, 4);

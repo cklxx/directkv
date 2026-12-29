@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use directkv_node::data_server::DEFAULT_IDLE_TIMEOUT;
+use directkv_node::data_server::{DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_CONNS_PER_SOURCE};
 use directkv_node::{DirectKvNode, NodeConfig};
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
@@ -152,6 +152,7 @@ fn main() {
         nvme_slots: cli.num_slots.saturating_mul(2),
         remove_nvme_on_drop: false,
         data_idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        max_conns_per_source: DEFAULT_MAX_CONNS_PER_SOURCE,
     };
 
     // Install handlers BEFORE starting the node so a signal arriving during

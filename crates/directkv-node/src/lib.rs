@@ -35,6 +35,8 @@ pub struct NodeConfig {
     pub remove_nvme_on_drop: bool,
     /// Idle data-plane connections are closed after this duration.
     pub data_idle_timeout: Duration,
+    /// Per-source (IPv4 peer or IPv6 `/64`) concurrent connection cap.
+    pub max_conns_per_source: usize,
 }
 
 impl NodeConfig {
@@ -55,6 +57,7 @@ impl NodeConfig {
             nvme_slots: num_slots * 2,
             remove_nvme_on_drop: true,
             data_idle_timeout: crate::data_server::DEFAULT_IDLE_TIMEOUT,
+            max_conns_per_source: crate::data_server::DEFAULT_MAX_CONNS_PER_SOURCE,
         }
     }
 }
@@ -115,11 +118,13 @@ impl DirectKvNode {
         };
         let rkey = ib_mr.as_ref().map(|m| m.rkey).unwrap_or(storage.slab.rkey);
 
-        let data_server = DataServer::start_with_idle_timeout(
+        let data_server = DataServer::start_with_limits(
             cfg.data_addr,
             storage.clone(),
             cfg.node_id,
             cfg.data_idle_timeout,
+            crate::data_server::MAX_CONCURRENT_CONNECTIONS,
+            cfg.max_conns_per_source,
         )?;
 
         let descriptor = NodeDescriptor {

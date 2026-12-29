@@ -201,6 +201,9 @@ pub struct NvmeTier {
     /// Test-only fault injection for the slab `fdatasync` durability step.
     #[cfg(test)]
     fail_slab_fdatasync: AtomicBool,
+    /// Test-only override of the LWW watermarks/tombstones prune cap.
+    #[cfg(test)]
+    lww_gc_cap: std::sync::atomic::AtomicUsize,
 }
 
 /// Sync data (and file size metadata) of a slab fd durably to storage,
@@ -590,8 +593,23 @@ impl NvmeTier {
             }
             Err(e) => return Err(e),
         };
-        let (fd, is_direct) = IoUringEngine::open_direct_file(&path_str, geom.prealloc_bytes)?;
-        if !slab_existed || slab_was_empty {
+        // A missing OR zero-byte slab is (re)initialized fresh; any failure
+        // after this point must unlink the slab + sidecars and re-sync the
+        // parent directory so a retry behaves identically to a first create.
+        let fresh_slab = !slab_existed || slab_was_empty;
+        let (fd, is_direct) = match IoUringEngine::open_direct_file(&path_str, geom.prealloc_bytes)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                if fresh_slab {
+                    let _ = std::fs::remove_file(&config.path);
+                    index_log::remove_sidecars(&config.path);
+                    let _ = index_log::sync_parent_dir_for(&config.path);
+                }
+                return Err(e);
+            }
+        };
+        if fresh_slab {
             // Flush the freshly created/preallocated slab data + size metadata
             // before syncing the parent directory entry.
             let data_sync_res = if fail_new_slab_fdatasync {
@@ -603,9 +621,9 @@ impl NvmeTier {
                 if fd >= 0 {
                     unsafe { libc::close(fd) };
                 }
-                if !slab_existed {
-                    let _ = std::fs::remove_file(&config.path);
-                }
+                let _ = std::fs::remove_file(&config.path);
+                index_log::remove_sidecars(&config.path);
+                let _ = index_log::sync_parent_dir_for(&config.path);
                 return Err(e);
             }
         }
@@ -624,6 +642,8 @@ impl NvmeTier {
                 // Remove the just-created file so a retry actually recreates
                 // it and re-runs the parent-directory fsync.
                 let _ = std::fs::remove_file(&config.path);
+                index_log::remove_sidecars(&config.path);
+                let _ = index_log::sync_parent_dir_for(&config.path);
                 return Err(e);
             }
         }
@@ -633,11 +653,12 @@ impl NvmeTier {
                 if fd >= 0 {
                     unsafe { libc::close(fd) };
                 }
-                if !slab_existed {
+                if fresh_slab {
                     // Fresh open failed after creating the slab/log: remove
                     // both so a retry recreates and syncs the parent dir.
                     let _ = std::fs::remove_file(&config.path);
                     index_log::remove_sidecars(&config.path);
+                    let _ = index_log::sync_parent_dir_for(&config.path);
                 }
                 Err(e)
             }
@@ -813,7 +834,19 @@ impl NvmeTier {
             io_dead: AtomicBool::new(false),
             #[cfg(test)]
             fail_slab_fdatasync: AtomicBool::new(false),
+            #[cfg(test)]
+            lww_gc_cap: std::sync::atomic::AtomicUsize::new(MAX_LWW_STATES),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_lww_gc_cap_for_test(&self, cap: usize) {
+        self.lww_gc_cap.store(cap, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_gc_floor_persist_failure_for_test(&self) {
+        self.log.lock().faults.fail_gc_floor_persist = true;
     }
 
     fn sync_slab_data(&self) -> io::Result<()> {
@@ -1377,9 +1410,28 @@ impl NvmeTier {
             drop(guard);
             cursor += chunk_len;
         }
-        self.gc_lww_locked(&mut log, &mut lww, MAX_LWW_STATES)?;
-        self.compact_if_needed(&mut log, &lww);
+        let lww_cap = self.lww_gc_cap();
+        // The batch is already durably committed and published in memory:
+        // post-commit GC-floor bookkeeping failure must not report Err (which
+        // would desynchronize callers from the committed NVMe state). The
+        // helper increments compact_errors, keeps LWW unpruned, and leaves the
+        // log poisoned so subsequent mutations fail closed.
+        if self.gc_lww_locked(&mut log, &mut lww, lww_cap).is_ok() {
+            self.compact_if_needed(&mut log, &lww);
+        }
         Ok(())
+    }
+
+    #[inline]
+    fn lww_gc_cap(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.lww_gc_cap.load(Ordering::Relaxed)
+        }
+        #[cfg(not(test))]
+        {
+            MAX_LWW_STATES
+        }
     }
 
     /// Read a single KV block from NVMe via `io_uring` `O_DIRECT` and verify end-to-end CRC32C.
@@ -1704,8 +1756,13 @@ impl NvmeTier {
         st.last_hlc = st.last_hlc.max(hlc_ts);
         st.tombstone_ts = Some(st.tombstone_ts.map_or(hlc_ts, |t| t.max(hlc_ts)));
         drop(guard);
-        self.gc_lww_locked(&mut log, &mut lww, MAX_LWW_STATES)?;
-        self.compact_if_needed(&mut log, &lww);
+        let lww_cap = self.lww_gc_cap();
+        // Durable tombstone committed + in-memory index updated: do not turn a
+        // post-commit GC-floor bookkeeping failure into Err, or StorageEngine
+        // would skip updating L1 slab/key_states while NVMe already deleted.
+        if self.gc_lww_locked(&mut log, &mut lww, lww_cap).is_ok() {
+            self.compact_if_needed(&mut log, &lww);
+        }
         Ok(had_live)
     }
 }
@@ -2996,6 +3053,104 @@ mod tests {
         let tier = NvmeTier::open_inner_with_faults(cfg, false, false).expect("retry succeeds");
         assert!(!tier.is_poisoned());
         assert!(path.exists());
+    }
+
+    #[test]
+    fn p2_4_zero_byte_slab_fdatasync_failure_unlinks_slab_and_sidecars() {
+        let (dir, _guard) = unique_dir("zero-slab-fdatasync-open");
+        let path = dir.join("node.slab");
+        // Pre-existing 0-byte slab without sidecars is re-initialized fresh.
+        std::fs::File::create(&path).unwrap();
+        let cfg = small_cfg(path.clone(), 4, 0);
+        let log_path = crate::index_log::log_path_for(&path);
+        let snap_path = crate::index_log::snapshot_path_for(&path);
+        let err = NvmeTier::open_inner_with_faults(cfg.clone(), false, true)
+            .err()
+            .expect("injected zero-byte-slab fdatasync failure must propagate");
+        assert!(err.to_string().contains("injected new slab fdatasync"));
+        assert!(
+            !path.exists(),
+            "failed fresh-init fdatasync on 0-byte slab must unlink the slab"
+        );
+        assert!(
+            !log_path.exists(),
+            "failed fresh-init must unlink log sidecar"
+        );
+        assert!(
+            !snap_path.exists(),
+            "failed fresh-init must unlink snapshot sidecar"
+        );
+        // Retry recreates the slab and works cleanly.
+        let tier = NvmeTier::open_inner_with_faults(cfg, false, false).expect("retry succeeds");
+        assert!(!tier.is_poisoned());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn p2_4_post_commit_gc_floor_failure_keeps_delete_and_write_batch_ok() {
+        // --- delete path ---
+        let (dir, _guard) = unique_dir("post-commit-gc-delete");
+        let cfg = small_cfg(dir.join("node.slab"), 8, 0);
+        let tier = NvmeTier::open(cfg).unwrap();
+        let k0 = BlockKey::new(0xA1, 1);
+        let k1 = BlockKey::new(0xA1, 2);
+        let payload = sample_payload(5);
+        tier.write_batch(&[batch_item(k0, &payload, 10)]).unwrap();
+        tier.write_batch(&[batch_item(k1, &payload, 20)]).unwrap();
+        tier.set_lww_gc_cap_for_test(0);
+        tier.inject_gc_floor_persist_failure_for_test();
+        assert!(
+            tier.delete(k0, 30)
+                .expect("post-commit GC failure must not fail delete"),
+            "delete must report the committed tombstone"
+        );
+        assert!(!tier.contains(k0), "committed NVMe delete must stick");
+        assert_eq!(tier.stats().compact_errors, 1);
+        assert!(
+            tier.is_poisoned(),
+            "GC floor persist failure must leave log poisoned"
+        );
+        {
+            let lww = tier.lww.lock();
+            assert!(
+                lww.contains_key(&k0),
+                "LWW tombstone must stay unpruned after GC failure"
+            );
+        }
+        // Subsequent mutations fail closed because the log is poisoned.
+        let err = tier
+            .delete(k1, 40)
+            .expect_err("poisoned tier must reject later delete");
+        assert!(err.to_string().contains("poisoned"));
+
+        // --- write_batch path ---
+        let (dir2, _guard2) = unique_dir("post-commit-gc-write");
+        let cfg2 = small_cfg(dir2.join("node.slab"), 8, 0);
+        let tier2 = NvmeTier::open(cfg2).unwrap();
+        let a = BlockKey::new(0xA2, 1);
+        let b = BlockKey::new(0xA2, 2);
+        tier2.write_batch(&[batch_item(a, &payload, 10)]).unwrap();
+        assert!(tier2.delete(a, 20).unwrap());
+        tier2.set_lww_gc_cap_for_test(0);
+        tier2.inject_gc_floor_persist_failure_for_test();
+        assert_eq!(
+            tier2
+                .write_batch(&[batch_item(b, &payload, 30)])
+                .expect("post-commit GC failure must not fail write_batch"),
+            1
+        );
+        assert!(tier2.contains(b), "committed write must remain published");
+        assert_eq!(tier2.stats().compact_errors, 1);
+        assert!(tier2.is_poisoned());
+        {
+            let lww = tier2.lww.lock();
+            assert!(lww.contains_key(&a), "tombstone watermark kept");
+            assert!(lww.contains_key(&b), "write watermark kept");
+        }
+        let err = tier2
+            .write_batch(&[batch_item(b, &payload, 40)])
+            .expect_err("poisoned tier must reject later write_batch");
+        assert!(err.to_string().contains("poisoned"));
     }
 
     #[test]
