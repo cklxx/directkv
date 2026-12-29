@@ -13,7 +13,7 @@
 pub mod l0_cache;
 pub mod transport;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -99,6 +99,10 @@ pub struct ClientMetrics {
 const RDMA_RETRY_ATTEMPTS: usize = 4;
 /// Hard cap on descriptors merged from one topology refresh round.
 const MAX_TOPOLOGY_MEMBERS: usize = 2048;
+/// Maximum number of new, previously-unseen node IDs a single refresh may
+/// admit from non-seed/learned responders combined. Configured seeds are
+/// trusted full-snapshot sources and are not subject to this budget.
+const MAX_UNTRUSTED_NEW_NODES_PER_REFRESH: usize = 8;
 /// Hard cap on control endpoints probed per topology refresh so a large or
 /// ghost-filled membership cannot serialize 150ms timeouts across every node.
 const MAX_REFRESH_TARGETS: usize = 16;
@@ -237,8 +241,8 @@ pub struct DirectKvClient {
     hints: Vec<RwLock<HashMap<(BlockKey, u32), u32>>>,
     hint_count: AtomicUsize,
     req_id_gen: AtomicU64,
-    /// Strictly monotonic per-client HLC timestamp source.
-    last_hlc_ts: AtomicU64,
+    /// Serialized per-client HLC state machine.
+    hlc: Mutex<HlcState>,
     shutdown: Arc<AtomicBool>,
     refresh_thread: Mutex<Option<JoinHandle<()>>>,
     /// Serializes topology refreshes (manual + background) so concurrent
@@ -269,15 +273,27 @@ fn current_time_ns() -> u64 {
         .as_nanos() as u64
 }
 
-/// Compute the next strictly monotonic HLC timestamp: `max(last + 1, now_ns)`,
-/// returning `(issued, previous)` so a rejected RPC can roll back an
-/// unaccepted future timestamp. Fails closed instead of emitting reserved
-/// saturation sentinels (`u64::MAX - 1`, `u64::MAX`) once the clock reaches
-/// `MAX_VALID_HLC`.
-fn monotonic_hlc_ts_with_prev(last: &AtomicU64, now_ns: u64) -> io::Result<(u64, u64)> {
-    let mut prev = last.load(Ordering::Relaxed);
-    loop {
-        let next = match prev.checked_add(1) {
+/// Serialized client HLC state machine.
+///
+/// `issued` is the highest timestamp handed out so far and the next issue is
+/// strictly above it. `committed` is the highest timestamp that may have been
+/// accepted or observed by any replica (including CRC-mismatched `Ok` replies
+/// and uncertain transport failures). `pending` tracks issued-but-unresolved
+/// writes so a rollback can never lower `issued` below a concurrent in-flight
+/// or committed timestamp. A write may roll back its unaccepted future-clock
+/// timestamp ONLY when every contacted replica explicitly returned
+/// `BadRequest`; the new `issued` is the max of `committed` and the highest
+/// still-pending timestamp, never an unaccepted `prev`.
+#[derive(Debug, Default)]
+struct HlcState {
+    issued: u64,
+    committed: u64,
+    pending: BTreeSet<u64>,
+}
+
+impl HlcState {
+    fn issue(&mut self, now_ns: u64) -> io::Result<u64> {
+        let next = match self.issued.checked_add(1) {
             Some(next_min) => now_ns.max(next_min),
             None => {
                 return Err(io::Error::new(
@@ -292,16 +308,35 @@ fn monotonic_hlc_ts_with_prev(last: &AtomicU64, now_ns: u64) -> io::Result<(u64,
                 "client HLC clock exhausted: timestamp would use reserved sentinel",
             ));
         }
-        match last.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return Ok((next, prev)),
-            Err(cur) => prev = cur,
+        self.issued = next;
+        self.pending.insert(next);
+        Ok(next)
+    }
+
+    /// Mark `issued` resolved without rollback: advance the committed
+    /// watermark and release its pending slot.
+    fn commit(&mut self, issued: u64) {
+        self.pending.remove(&issued);
+        if issued > self.committed {
+            self.committed = issued;
+        }
+        if self.issued < self.committed {
+            self.issued = self.committed;
         }
     }
-}
 
-#[cfg(test)]
-fn monotonic_hlc_ts(last: &AtomicU64, now_ns: u64) -> io::Result<u64> {
-    monotonic_hlc_ts_with_prev(last, now_ns).map(|(next, _)| next)
+    /// Roll back a timestamp rejected as `BadRequest` by ALL contacted
+    /// replicas, lowering `issued` only to the committed / still-in-flight
+    /// watermark.
+    fn rollback(&mut self, issued: u64) {
+        self.pending.remove(&issued);
+        let floor = self
+            .committed
+            .max(self.pending.iter().next_back().copied().unwrap_or(0));
+        if self.issued > floor {
+            self.issued = floor;
+        }
+    }
 }
 
 thread_local! {
@@ -399,7 +434,7 @@ impl DirectKvClient {
             hints,
             hint_count: AtomicUsize::new(0),
             req_id_gen: AtomicU64::new(1),
-            last_hlc_ts: AtomicU64::new(0),
+            hlc: Mutex::new(HlcState::default()),
             shutdown,
             refresh_thread: Mutex::new(Some(refresh_thread)),
             refresh_lock,
@@ -452,15 +487,18 @@ impl DirectKvClient {
     }
 
     #[inline]
-    fn next_hlc_ts_with_prev(&self) -> io::Result<(u64, u64)> {
-        monotonic_hlc_ts_with_prev(&self.last_hlc_ts, current_time_ns())
+    fn issue_hlc_ts(&self) -> io::Result<u64> {
+        self.hlc.lock().issue(current_time_ns())
     }
 
     #[inline]
-    fn rollback_hlc_ts(&self, issued: u64, prev: u64) {
-        let _ =
-            self.last_hlc_ts
-                .compare_exchange(issued, prev, Ordering::AcqRel, Ordering::Relaxed);
+    fn commit_hlc_ts(&self, issued: u64) {
+        self.hlc.lock().commit(issued);
+    }
+
+    #[inline]
+    fn rollback_hlc_ts(&self, issued: u64) {
+        self.hlc.lock().rollback(issued);
     }
 
     #[inline]
@@ -548,7 +586,6 @@ impl DirectKvClient {
             ));
         }
 
-        let (hlc_ts, prev_hlc_ts) = self.next_hlc_ts_with_prev()?;
         // Never silently downgrade W to the number of currently alive replicas:
         // if the cluster cannot satisfy the configured write quorum, fail closed.
         let required_w = self.config.write_quorum.max(1);
@@ -561,9 +598,13 @@ impl DirectKvClient {
                 ),
             ));
         }
+        // Issue the HLC only after all local preconditions (including quorum
+        // availability) pass so early returns never advance the clock.
+        let hlc_ts = self.issue_hlc_ts()?;
         let mut acks = 0usize;
         let mut saw_stale = false;
-        let mut saw_bad_request = false;
+        let mut contacted = 0usize;
+        let mut all_bad_request = true;
         let mut last_err = None;
 
         for &node_id in replicas.as_slice() {
@@ -571,6 +612,7 @@ impl DirectKvClient {
                 Some(d) => d,
                 None => continue,
             };
+            contacted += 1;
             let req_id = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
             match self
                 .tcp
@@ -578,6 +620,7 @@ impl DirectKvClient {
             {
                 Ok(resp) => match DataStatus::from_u16(resp.status) {
                     DataStatus::Ok => {
+                        all_bad_request = false;
                         if resp.payload_crc32c != payload_crc {
                             last_err = Some(io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -592,9 +635,10 @@ impl DirectKvClient {
                         }
                     }
                     DataStatus::Stale => {
+                        all_bad_request = false;
                         saw_stale = true;
                         if let Some(l0) = &self.l0 {
-                            l0.remove(key);
+                            l0.remove_at(key, hlc_ts);
                         }
                         last_err = Some(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -602,13 +646,13 @@ impl DirectKvClient {
                         ));
                     }
                     DataStatus::BadRequest => {
-                        saw_bad_request = true;
                         last_err = Some(io::Error::new(
                             io::ErrorKind::InvalidInput,
                             format!("node {} rejected put hlc {} as BadRequest", node_id, hlc_ts),
                         ));
                     }
                     status => {
+                        all_bad_request = false;
                         last_err = Some(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!("node {} put rejected: {:?}", node_id, status),
@@ -616,20 +660,24 @@ impl DirectKvClient {
                     }
                 },
                 Err(e) => {
+                    all_bad_request = false;
                     self.tcp.evict_node(desc.data_addr);
                     last_err = Some(e);
                 }
             }
         }
 
-        // No replica accepted this mutation and at least one rejected it as
-        // BadRequest (e.g. a transient >5min forward clock step exceeded the
-        // server skew window). Roll back the unaccepted HLC only if no
-        // concurrent caller has advanced `last_hlc_ts` (which preserves
-        // monotonicity for every accepted mutation) so correcting the clock
-        // recovers instead of permanently wedging the client.
-        if acks == 0 && saw_bad_request {
-            self.rollback_hlc_ts(hlc_ts, prev_hlc_ts);
+        // Roll back the unaccepted HLC ONLY when every contacted replica
+        // explicitly returned `BadRequest` (e.g. a transient >5min forward
+        // clock step exceeded the server skew window). Any `Ok` (even with a
+        // mismatched CRC), `Stale`, other status, or transport uncertainty may
+        // have been applied, so advance the committed watermark instead. The
+        // state machine never rolls back below a higher committed or still
+        // in-flight HLC, so correcting the clock recovers without wedging.
+        if acks == 0 && contacted > 0 && all_bad_request {
+            self.rollback_hlc_ts(hlc_ts);
+        } else {
+            self.commit_hlc_ts(hlc_ts);
         }
         if acks < required_w {
             return Err(last_err.unwrap_or_else(|| {
@@ -1061,7 +1109,7 @@ impl DirectKvClient {
                 ));
             }
             if let Some(l0) = &self.l0 {
-                l0.remove(key);
+                l0.remove_at(key, best_hlc);
             }
             for &si in &stale_idx {
                 let target = &responses[si];
@@ -1451,10 +1499,12 @@ fn refresh_topology_once(
     // Deduplicate by node_id across all responders BEFORE enforcing the cap so
     // overlapping/rotating SnapshotResp windows cannot truncate unique members.
     let mut collected: HashMap<u32, (NodeDescriptor, bool)> = HashMap::new();
+    let mut untrusted_new_ids: HashSet<u32> = HashSet::new();
     let mut max_epoch: u64 = 0;
     let mut responses = 0usize;
 
     for target in targets {
+        let trusted_full_snapshot = seeds.contains(&target);
         let sock = match target {
             SocketAddr::V4(_) => {
                 if v4_sock.is_none() {
@@ -1504,6 +1554,31 @@ fn refresh_topology_once(
                     for m in members.into_iter() {
                         let direct = Some(m.node_id) == src_owner && m.control_addr == src;
                         let id = m.node_id;
+                        if !trusted_full_snapshot && !direct {
+                            // Non-seed/learned responder claiming another node
+                            // ID: never accept Dead/Suspect demotions,
+                            // endpoint mutations, incarnation bumps, or
+                            // unbounded new-ID floods. Only an exact echo of a
+                            // currently Alive member is relayed, and brand-new
+                            // unseen IDs consume the bounded admission budget.
+                            if m.status != NodeStatus::Alive {
+                                continue;
+                            }
+                            match table.member_by_node_id(id) {
+                                Some(cur) if cur == m => {}
+                                Some(_) => continue,
+                                None => {
+                                    if !untrusted_new_ids.contains(&id) {
+                                        if untrusted_new_ids.len()
+                                            >= MAX_UNTRUSTED_NEW_NODES_PER_REFRESH
+                                        {
+                                            continue;
+                                        }
+                                        untrusted_new_ids.insert(id);
+                                    }
+                                }
+                            }
+                        }
                         match collected.get(&id) {
                             Some((cur, cur_direct))
                                 if !topology_descriptor_wins(cur, *cur_direct, &m, direct) => {}
@@ -1897,11 +1972,11 @@ mod tests {
 
     #[test]
     fn monotonic_hlc_is_strict_even_when_clock_regresses() {
-        let last = AtomicU64::new(0);
-        let t1 = monotonic_hlc_ts(&last, 1_000).unwrap();
-        let t2 = monotonic_hlc_ts(&last, 1_000).unwrap();
-        let t3 = monotonic_hlc_ts(&last, 500).unwrap();
-        let t4 = monotonic_hlc_ts(&last, 10_000).unwrap();
+        let mut state = HlcState::default();
+        let t1 = state.issue(1_000).unwrap();
+        let t2 = state.issue(1_000).unwrap();
+        let t3 = state.issue(500).unwrap();
+        let t4 = state.issue(10_000).unwrap();
         assert_eq!(t1, 1_000);
         assert!(t2 > t1, "same clock tick must still advance");
         assert!(t3 > t2, "clock regression must still advance");
@@ -1911,28 +1986,43 @@ mod tests {
     #[test]
     fn monotonic_hlc_rejects_reserved_sentinel_range() {
         let max = directkv_storage::MAX_VALID_HLC;
-        let last = AtomicU64::new(max - 1);
-        let top = monotonic_hlc_ts(&last, 1).expect("last valid HLC must be allowed");
+        let mut state = HlcState {
+            issued: max - 1,
+            committed: 0,
+            pending: BTreeSet::new(),
+        };
+        let top = state.issue(1).expect("last valid HLC must be allowed");
         assert_eq!(top, max);
         for now in [1u64, max, max + 1, u64::MAX] {
-            let err =
-                monotonic_hlc_ts(&last, now).expect_err("clock at MAX_VALID_HLC must fail closed");
+            let err = state
+                .issue(now)
+                .expect_err("clock at MAX_VALID_HLC must fail closed");
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
             assert_eq!(
-                last.load(Ordering::Relaxed),
-                max,
+                state.issued, max,
                 "rejected HLC must not advance the clock into reserved sentinels"
             );
         }
 
         // Wall-clock already in the reserved sentinel range fails closed too.
-        let fresh = AtomicU64::new(0);
+        let mut fresh = HlcState::default();
         for now in [max + 1, u64::MAX - 1, u64::MAX] {
-            let err = monotonic_hlc_ts(&fresh, now)
+            let err = fresh
+                .issue(now)
                 .expect_err("reserved sentinel wall clock must fail closed");
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(fresh.load(Ordering::Relaxed), 0);
+            assert_eq!(fresh.issued, 0);
         }
+        // checked_add overflow path (issued at u64::MAX) must also fail closed.
+        let mut exhausted = HlcState {
+            issued: u64::MAX,
+            committed: 0,
+            pending: BTreeSet::new(),
+        };
+        let err = exhausted
+            .issue(1)
+            .expect_err("overflowing HLC clock must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     fn snapshot_member(node_id: u32) -> NodeDescriptor {
@@ -2735,13 +2825,80 @@ mod tests {
             hints,
             hint_count: AtomicUsize::new(0),
             req_id_gen: AtomicU64::new(1),
-            last_hlc_ts: AtomicU64::new(0),
+            hlc: Mutex::new(HlcState::default()),
             shutdown: Arc::new(AtomicBool::new(false)),
             refresh_thread: Mutex::new(None),
             refresh_lock: Arc::new(Mutex::new(())),
             refresh_cursor: Arc::new(AtomicUsize::new(0)),
             metrics: ClientMetrics::default(),
         }
+    }
+
+    fn spawn_put_responder(
+        node_id: u32,
+        handler: impl Fn(&directkv_core::protocol::DataFrameHeader) -> (DataStatus, u32)
+            + Send
+            + Sync
+            + 'static,
+    ) -> (NodeDescriptor, Arc<AtomicBool>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let desc = NodeDescriptor {
+            control_addr: "127.0.0.1:1".parse().unwrap(),
+            data_addr: addr,
+            ..snapshot_member(node_id)
+        };
+        let handler = Arc::new(handler);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        thread::spawn(move || loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let h = handler.clone();
+                    thread::spawn(move || {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        loop {
+                            let mut req = [0u8; directkv_core::protocol::DATA_HEADER_LEN];
+                            if stream.read_exact(&mut req).is_err() {
+                                break;
+                            }
+                            let hdr =
+                                directkv_core::protocol::DataFrameHeader::from_bytes(&req).unwrap();
+                            let mut discard = vec![0u8; hdr.payload_len as usize];
+                            if stream.read_exact(&mut discard).is_err() {
+                                break;
+                            }
+                            let (status, crc) = h(&hdr);
+                            let mut resp = directkv_core::protocol::DataFrameHeader::new(
+                                directkv_core::protocol::DataOp::Put,
+                                hdr.req_id,
+                                hdr.key(),
+                                0,
+                                crc,
+                                0,
+                            );
+                            resp.status = status as u16;
+                            if stream.write_all(&resp.to_bytes()).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        });
+        (desc, stop)
     }
 
     #[test]
@@ -3084,7 +3241,7 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
         assert_eq!(
-            client.last_hlc_ts.load(Ordering::Relaxed),
+            client.hlc.lock().issued,
             0,
             "BadRequest from all replicas must roll back the unaccepted future HLC"
         );
@@ -3176,5 +3333,144 @@ mod tests {
         client.put_hint(key, 1, primary, num_slots);
         assert_eq!(client.hint_count.load(Ordering::Relaxed), 0);
         assert_eq!(client.get_hint(key, 1), None);
+    }
+
+    #[test]
+    fn concurrent_bad_request_rollback_does_not_wedge_hlc() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (calls_h, barrier_h) = (calls.clone(), barrier.clone());
+        let (desc, stop) = spawn_put_responder(1, move |hdr| {
+            let idx = calls_h.fetch_add(1, Ordering::SeqCst);
+            if hdr.hlc_ts > current_time_ns() + 300 * 1_000_000_000 {
+                if idx < 2 {
+                    barrier_h.wait();
+                }
+                (DataStatus::BadRequest, 0)
+            } else {
+                (DataStatus::Ok, hdr.payload_crc32c)
+            }
+        });
+        let client = Arc::new(fake_quorum_client(vec![desc]));
+        let key = BlockKey::from_bytes(973, b"concurrent-future-rollback");
+        let payload = vec![0x6Bu8; 64];
+        let real_now = current_time_ns();
+        let mut threads = Vec::new();
+        for _ in 0..2 {
+            let (c, p) = (client.clone(), payload.clone());
+            threads.push(thread::spawn(move || {
+                let _clock = TestClockOverride::set(real_now + 600 * 1_000_000_000);
+                c.put(key, &p)
+            }));
+        }
+        for h in threads {
+            let err = h.join().unwrap().expect_err("future HLC must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        let st = client.hlc.lock();
+        assert_eq!((st.issued, st.committed), (0, 0));
+        assert!(st.pending.is_empty());
+        drop(st);
+        let crc = client
+            .put(key, &payload)
+            .expect("corrected clock must recover after concurrent rollback");
+        assert_eq!(crc, crc32c_hw(&payload));
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn quorum_shortfall_early_return_does_not_advance_hlc() {
+        let mut client = fake_quorum_client(vec![snapshot_member(1)]);
+        client.config.write_quorum = 5;
+        let key = BlockKey::from_bytes(974, b"quorum-shortfall-hlc");
+        let _clock = TestClockOverride::set(current_time_ns() + 600 * 1_000_000_000);
+        let err = client
+            .put(key, &[0x7Cu8; 32])
+            .expect_err("quorum shortfall must fail");
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+        let st = client.hlc.lock();
+        assert_eq!((st.issued, st.committed), (0, 0));
+        assert!(st.pending.is_empty());
+    }
+
+    #[test]
+    fn partial_apply_ok_plus_bad_request_does_not_roll_back_hlc() {
+        let ok_hlc = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ok_hlc_h = ok_hlc.clone();
+        let (ok_desc, stop1) = spawn_put_responder(1, move |hdr| {
+            ok_hlc_h.lock().unwrap().push(hdr.hlc_ts);
+            (DataStatus::Ok, hdr.payload_crc32c)
+        });
+        let (bad_desc, stop2) = spawn_put_responder(2, |_hdr| (DataStatus::BadRequest, 0));
+        let mut client = fake_quorum_client(vec![ok_desc, bad_desc]);
+        client.config.write_quorum = 2;
+        let key = BlockKey::from_bytes(975, b"partial-apply-hlc");
+        let err = client
+            .put(key, &[0x7Du8; 48])
+            .expect_err("one BadRequest replica prevents write quorum");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let attempted = *ok_hlc.lock().unwrap().last().expect("Ok replica got put");
+        let st = client.hlc.lock();
+        assert_eq!((st.issued, st.committed), (attempted, attempted));
+        assert!(st.pending.is_empty());
+        stop1.store(true, Ordering::Relaxed);
+        stop2.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn malicious_non_seed_snapshot_cannot_flood_ring_or_kill_real_nodes() {
+        let (seed_sock, attacker_sock) = (
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+        );
+        let (seed_addr, attacker_addr) = (
+            seed_sock.local_addr().unwrap(),
+            attacker_sock.local_addr().unwrap(),
+        );
+        let node1 = NodeDescriptor {
+            control_addr: seed_addr,
+            ..snapshot_member(1)
+        };
+        let attacker = NodeDescriptor {
+            control_addr: attacker_addr,
+            ..snapshot_member(2)
+        };
+        let table = new_client_membership();
+        assert!(table.merge_member(node1.clone(), false));
+        assert!(table.merge_member(attacker.clone(), false));
+        let seed_thread = spawn_one_responder(seed_sock, vec![node1.clone()], 1);
+        let mut victim_dead = node1.clone();
+        victim_dead.incarnation = 9;
+        victim_dead.status = NodeStatus::Dead;
+        let mut malicious = vec![victim_dead];
+        for i in 0..500u32 {
+            let mut fake = snapshot_member(1000 + i);
+            fake.control_addr = format!("127.0.0.1:{}", 20000 + i).parse().unwrap();
+            fake.data_addr = format!("127.0.0.1:{}", 30000 + i).parse().unwrap();
+            malicious.push(fake);
+        }
+        let attacker_thread = spawn_one_responder(attacker_sock, malicious, 99);
+        let (rdma, epoch) = (ShmRdmaFabric::new(), AtomicU64::new(0));
+        let mut init_ring = ConsistentHashRing::new(128);
+        init_ring.upsert_member(node1);
+        init_ring.upsert_member(attacker);
+        let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(init_ring, &rdma)));
+        refresh_topology_once(
+            &[seed_addr],
+            &rdma,
+            &epoch,
+            &snap,
+            &table,
+            &AtomicUsize::new(0),
+        )
+        .expect("refresh probes seed and learned attacker");
+        let s = snap.read();
+        let kept = s.ring.get_node(1).expect("real node must remain");
+        assert_eq!((kept.status, kept.incarnation), (NodeStatus::Alive, 1));
+        assert!(s.ring.get_node(1499).is_none());
+        assert!(s.ring.nodes.len() <= 2 + MAX_UNTRUSTED_NEW_NODES_PER_REFRESH);
+        drop(s);
+        seed_thread.join().unwrap();
+        attacker_thread.join().unwrap();
     }
 }

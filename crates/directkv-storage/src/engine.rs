@@ -733,6 +733,14 @@ impl StorageEngine {
     }
 
     fn put_is_stale_or_floor_blocked(&self, shard: &KeyShard, key: BlockKey, hlc_ts: u64) -> bool {
+        // A preserved tombstone (e.g. recorded on a FloorRejected delete)
+        // remains authoritative after its KeyState was dropped: a stale put at
+        // or below that exact tombstone HLC must never resurrect the key.
+        if let Some(&pruned_ts) = shard.pruned_tombstones.get(&key) {
+            if hlc_ts <= pruned_ts {
+                return true;
+            }
+        }
         let has_state = shard.states.contains_key(&key);
         if let Some(s) = shard.states.get(&key) {
             let tomb_stale = s.tombstone_ts.is_some_and(|ts| hlc_ts <= ts);
@@ -756,7 +764,15 @@ impl StorageEngine {
         if hlc_ts > st.last_hlc {
             st.last_hlc = hlc_ts;
         }
-        shard.pruned_tombstones.remove(&key);
+        // Only clear the preserved tombstone watermark when this applied put
+        // is strictly newer; an older watermark must stay authoritative.
+        if shard
+            .pruned_tombstones
+            .get(&key)
+            .is_none_or(|&ts| hlc_ts > ts)
+        {
+            shard.pruned_tombstones.remove(&key);
+        }
     }
 
     fn promotion_is_stale(shard: &KeyShard, key: BlockKey, miss_gen: u64, hlc_ts: u64) -> bool {
@@ -1155,8 +1171,21 @@ impl StorageEngine {
                     .get(&key)
                     .is_some_and(|s| s.tombstone_ts.is_none());
                 shard.states.remove(&key);
-                match prior_tombstone.into_iter().chain(existing_pruned).max() {
-                    Some(ts) => Self::record_pruned_tombstone_locked(&mut shard, key, ts),
+                // A live key deleted below the durable floor still has an
+                // exact tombstone at `hlc_ts` in memory: never drop it to 0.
+                // The durable NVMe floor is >= `hlc_ts` (that is why NVMe
+                // returned FloorRejected), so mirror it in the in-memory floor
+                // as well to fence stale resurrection.
+                let preserved = prior_tombstone
+                    .into_iter()
+                    .chain(existing_pruned)
+                    .chain(had_live_state.then_some(hlc_ts))
+                    .max();
+                match preserved {
+                    Some(ts) => {
+                        Self::record_pruned_tombstone_locked(&mut shard, key, ts);
+                        self.gc_floor_hlc.fetch_max(ts, Ordering::AcqRel);
+                    }
                     None => {
                         shard.pruned_tombstones.remove(&key);
                     }
@@ -1243,6 +1272,7 @@ mod tests {
         released: bool,
         fail: bool,
         fail_delete: bool,
+        floor_reject_delete: bool,
         fail_spill_keys: HashSet<BlockKey>,
         block_read: Option<BlockKey>,
         read_blocked: bool,
@@ -1271,6 +1301,7 @@ mod tests {
                     released: false,
                     fail,
                     fail_delete: false,
+                    floor_reject_delete: false,
                     fail_spill_keys: HashSet::new(),
                     block_read: None,
                     read_blocked: false,
@@ -1323,6 +1354,10 @@ mod tests {
 
         fn set_fail_delete(&self, fail: bool) {
             self.state.lock().unwrap().fail_delete = fail;
+        }
+
+        fn set_floor_reject_delete(&self, reject: bool) {
+            self.state.lock().unwrap().floor_reject_delete = reject;
         }
 
         fn fail_spill_key(&self, key: BlockKey) {
@@ -1494,6 +1529,9 @@ mod tests {
             self.cv.notify_all();
             if st.fail_delete {
                 return Err(io::Error::other("fake NVMe delete WAL I/O failure"));
+            }
+            if st.floor_reject_delete {
+                return Ok(NvmeDeleteOutcome::FloorRejected);
             }
             Ok(NvmeDeleteOutcome::Deleted {
                 had_live: st.store.remove(&key).is_some(),
@@ -2791,6 +2829,56 @@ mod tests {
         assert_eq!(engine.put_rejection_hlc(key, 300), 500);
         let mut buf = Vec::new();
         assert!(engine.get(key, &mut buf).unwrap().is_none());
+    }
+
+    #[test]
+    fn floor_rejected_delete_of_live_key_preserves_exact_tombstone_hlc() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 4, 4);
+        let key = test_key(856);
+        let payload = test_payload(856, 256);
+        assert!(engine.put(key, &payload, None, 100).unwrap().applied);
+        fake.set_floor_reject_delete(true);
+        assert!(engine.delete(key, 250).unwrap());
+        assert_eq!(engine.exact_tombstone_hlc(key), 250);
+        assert_eq!(engine.put_rejection_hlc(key, 200), 250);
+        assert_eq!(engine.gc_floor_hlc(), 250);
+        let mut buf = Vec::new();
+        assert!(engine.get(key, &mut buf).unwrap().is_none());
+        assert!(!engine.put(key, &payload, None, 250).unwrap().applied);
+    }
+
+    #[test]
+    fn stale_put_after_floor_rejected_delete_cannot_resurrect_at_pruned_tombstone() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 4, 4);
+        let key = test_key(855);
+        let payload = test_payload(855, 256);
+        assert!(engine.put(key, &payload, None, 100).unwrap().applied);
+        fake.set_floor_reject_delete(true);
+        assert!(engine.delete(key, 300).unwrap());
+        assert_eq!(engine.exact_tombstone_hlc(key), 300);
+        assert_eq!(engine.gc_floor_hlc(), 300);
+        // Clear the global floor so this test isolates the per-key preserved
+        // tombstone check in `put_is_stale_or_floor_blocked`.
+        engine.gc_floor_hlc.store(0, Ordering::Release);
+        for stale_hlc in [100u64, 299, 300] {
+            assert!(
+                !engine.put(key, &payload, None, stale_hlc).unwrap().applied,
+                "stale put @{stale_hlc} must not resurrect a key with preserved tombstone @300"
+            );
+            let mut buf = Vec::new();
+            assert!(engine.get(key, &mut buf).unwrap().is_none());
+        }
+        let fresh = test_payload(855, 128);
+        assert!(engine.put(key, &fresh, None, 301).unwrap().applied);
+        let mut buf = Vec::new();
+        let got = engine
+            .get(key, &mut buf)
+            .unwrap()
+            .expect("fresh put readable");
+        assert_eq!(got.hlc_ts, 301);
+        assert_eq!(buf, fresh);
     }
 
     #[test]

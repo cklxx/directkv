@@ -1306,6 +1306,10 @@ impl NvmeTier {
         // the batch to the final accepted item.
         let mut accepted: Vec<(usize, &NvmeBatchItem<'_>)> = Vec::with_capacity(items.len());
         let mut accepted_pos: HashMap<BlockKey, usize> = HashMap::with_capacity(items.len());
+        // `orig_chain[i]` links a superseded duplicate item index to the prior
+        // accepted index for the same key so committing the winning slot marks
+        // EVERY folded duplicate settled.
+        let mut orig_chain = vec![usize::MAX; items.len()];
         let mut pending: HashMap<BlockKey, LwwState> = HashMap::with_capacity(items.len());
         for (orig_idx, item) in items.iter().enumerate() {
             if item.payload.len() > self.config.max_payload_len {
@@ -1349,6 +1353,7 @@ impl NvmeTier {
                 },
             );
             if let Some(&pos) = accepted_pos.get(&item.key) {
+                orig_chain[orig_idx] = accepted[pos].0;
                 accepted[pos] = (orig_idx, item);
             } else {
                 accepted_pos.insert(item.key, accepted.len());
@@ -1657,7 +1662,11 @@ impl NvmeTier {
                     st.tombstone_ts = None;
                     guard.record_slot_written(slot);
                     *written_total += 1;
-                    settled[chunk[i].0] = true;
+                    let mut orig = chunk[i].0;
+                    while orig != usize::MAX {
+                        settled[orig] = true;
+                        orig = orig_chain[orig];
+                    }
                     self.total_writes.fetch_add(1, Ordering::Relaxed);
                     self.total_bytes_written
                         .fetch_add(io_lens[i] as u64, Ordering::Relaxed);
@@ -2972,6 +2981,40 @@ mod tests {
         assert_eq!(buf, payload);
         assert_eq!(hlc, 100);
         assert_ne!(crc, 0);
+    }
+
+    #[test]
+    fn spill_batch_settles_superseded_duplicate_key_orig_indices() {
+        let (dir, _guard) = unique_dir("spill-duplicate-settled");
+        let tier = NvmeTier::open(small_cfg(dir.join("node.slab"), 8, 0)).unwrap();
+        let key = BlockKey::new(0x88, 7);
+        let old_payload = sample_payload(1);
+        let new_payload = sample_payload(2);
+        let items = [
+            NvmeBatchItem {
+                key,
+                payload: &old_payload,
+                payload_crc32c: directkv_sys::crc32c_hw(&old_payload),
+                hlc_ts: 10,
+            },
+            NvmeBatchItem {
+                key,
+                payload: &new_payload,
+                payload_crc32c: directkv_sys::crc32c_hw(&new_payload),
+                hlc_ts: 20,
+            },
+        ];
+        let res = tier.write_spill_batch(&items);
+        assert!(res.error.is_none());
+        assert_eq!(res.written, 1);
+        assert_eq!(res.settled, vec![true, true]);
+        let mut buf = Vec::new();
+        let (_, hlc) = tier
+            .read_one(key, &mut buf)
+            .unwrap()
+            .expect("winning duplicate readable");
+        assert_eq!(hlc, 20);
+        assert_eq!(buf, new_payload);
     }
 
     #[test]
