@@ -303,6 +303,9 @@ impl GossipState {
         let mut seen_unknown: HashSet<u32> = HashSet::new();
         let mut seen_endpoints: HashSet<SocketAddr> = HashSet::new();
         let mut new_admitted = 0usize;
+        let slot_budget = membership
+            .admission_slot_budget(false)
+            .min(MAX_NEW_MEMBERS_PER_ACK);
         for m in members {
             if membership.member_by_node_id(m.node_id).is_some() {
                 out.push(m);
@@ -327,7 +330,7 @@ impl GossipState {
             if !seen_endpoints.insert(ctrl) || (data != ctrl && !seen_endpoints.insert(data)) {
                 continue;
             }
-            if new_admitted >= MAX_NEW_MEMBERS_PER_ACK || !self.admission_rate.allow(now) {
+            if new_admitted >= slot_budget || !self.admission_rate.allow(now) {
                 continue;
             }
             new_admitted += 1;
@@ -783,7 +786,6 @@ fn handle_control_msg(
                         .as_ref()
                         .is_some_and(|m| m.status != NodeStatus::Dead);
                     if helper_live && membership.member_by_node_id(expected_target).is_some() {
-                        membership.mark_heard(from_id);
                         let now = Instant::now();
                         let members = state.filter_ack_members(membership, members, now);
                         membership.merge_members(members, None);
@@ -1168,11 +1170,10 @@ mod tests {
             &mut requester_state,
         );
         assert!(requester_state.pending_relays.is_empty());
-        assert!(
-            requester_table
-                .last_heard_at(2)
-                .is_some_and(|at| at > stale),
-            "relayed Ack must refresh the expected target's liveness"
+        assert_eq!(
+            requester_table.last_heard_at(2),
+            Some(stale),
+            "relayed Ack must not refresh target liveness without direct contact"
         );
         assert!(requester_table
             .ring_snapshot()
@@ -3052,9 +3053,10 @@ mod tests {
             )
         };
         let (heard, merged) = run(Some(NodeStatus::Suspect), true);
-        assert!(
-            heard.is_some_and(|t| t > stale),
-            "Suspect helper relayed Ack must refresh liveness"
+        assert_eq!(
+            heard,
+            Some(stale),
+            "relayed Ack must not refresh target liveness without direct contact"
         );
         assert!(merged, "Suspect helper relayed Ack must merge members");
         for (label, status, with_helper) in [
@@ -3127,5 +3129,70 @@ mod tests {
             state.pending_pings.contains_key(&(target_addr, 9)),
             "PingReq target must be normalized before keying pending_pings"
         );
+    }
+
+    #[test]
+    fn ack_admission_budget_is_capped_by_reclaimable_slots() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let members: Vec<NodeDescriptor> = (2..=crate::membership::MAX_MEMBERS as u32)
+            .map(|id| desc(id, format!("127.0.0.1:{}", 12000 + id).parse().unwrap()))
+            .collect();
+        table.merge_members(members, None);
+        let mut dead = desc(2, format!("127.0.0.1:{}", 12002).parse().unwrap());
+        dead.status = NodeStatus::Dead;
+        assert!(table.merge_member(dead, false));
+        let mut state = GossipState::new();
+        let now = Instant::now();
+        state.admission_rate.window_start = now;
+        let ack_members: Vec<NodeDescriptor> = (0..32u32)
+            .map(|j| {
+                desc(
+                    5000 + j,
+                    format!("127.0.0.1:{}", 45000 + j).parse().unwrap(),
+                )
+            })
+            .collect();
+        let out = state.filter_ack_members(&table, ack_members, now);
+        assert_eq!(out.len(), 1, "only the one Dead slot is reclaimable");
+        assert_eq!(
+            state.admission_rate.count, 1,
+            "32-descriptor Ack at one reclaimable slot must spend at most 1 token"
+        );
+    }
+
+    #[test]
+    fn raw_ping_cannot_evict_suspect_from_full_table() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let members: Vec<NodeDescriptor> = (2..=crate::membership::MAX_MEMBERS as u32)
+            .map(|id| desc(id, format!("127.0.0.1:{}", 12000 + id).parse().unwrap()))
+            .collect();
+        table.merge_members(members, None);
+        let mut suspect = desc(2, "127.0.0.1:12002".parse().unwrap());
+        suspect.status = NodeStatus::Suspect;
+        assert!(table.merge_member(suspect, false));
+        let new_id = crate::membership::MAX_MEMBERS as u32 + 1;
+        let attacker: SocketAddr = "127.0.0.1:46000".parse().unwrap();
+        let ping = ControlMsg::Ping {
+            from_id: new_id,
+            seq: 1,
+            epoch: 0,
+            sender_desc: desc(new_id, attacker),
+        };
+        let mut state = GossipState::new();
+        handle_control_msg(&sock, &table, attacker, ping, &mut state);
+        let snap = table.ring_snapshot();
+        assert_eq!(snap.nodes.len(), crate::membership::MAX_MEMBERS);
+        assert_eq!(snap.get_node(2).unwrap().status, NodeStatus::Suspect);
+        assert!(snap.get_node(new_id).is_none());
     }
 }

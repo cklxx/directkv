@@ -656,7 +656,23 @@ impl DirectKvClient {
         key: BlockKey,
         layer_slices: &[&[u8]],
     ) -> io::Result<CrcBridgeManifest> {
-        let total: usize = layer_slices.iter().map(|s| s.len()).sum();
+        let total = layer_slices
+            .iter()
+            .try_fold(0usize, |a, s| a.checked_add(s.len()))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "scattered payload length overflow",
+                )
+            })?;
+        if total > MAX_DP_PAYLOAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "PUT scattered payload {total} exceeds max data-plane frame {MAX_DP_PAYLOAD}"
+                ),
+            ));
+        }
         let mut gathered = vec![0u8; total];
         let manifest =
             CrcBridgeManifest::gather_copy_and_bridge(&mut gathered, layer_slices, false);
@@ -1213,8 +1229,12 @@ impl DirectKvClient {
         let best_hlc = responses[bi].hlc_ts;
         if !responses[bi].tombstone {
             let best_crc = responses[bi].crc;
+            let best_data = responses[bi].data.as_slice();
             let crc_conflict = responses.iter().any(|r| {
-                !r.tombstone && r.result.is_some() && r.hlc_ts == best_hlc && r.crc != best_crc
+                !r.tombstone
+                    && r.result.is_some()
+                    && r.hlc_ts == best_hlc
+                    && (r.crc != best_crc || r.data.as_slice() != best_data)
             });
             if crc_conflict {
                 if let Some(l0) = &self.l0 {
@@ -1255,7 +1275,10 @@ impl DirectKvClient {
                             self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
                         }
                         DataStatus::NotFound => {
-                            if resp.hlc_ts >= best_hlc {
+                            if valid_peer_hlc(resp.hlc_ts, current_time_ns())
+                                && directkv_storage::valid_mutation_hlc(resp.hlc_ts)
+                                && resp.hlc_ts >= best_hlc
+                            {
                                 // Delete is idempotent: NotFound carrying a
                                 // matching or newer exact tombstone means the
                                 // target already has the winning tombstone.
@@ -3652,7 +3675,15 @@ mod tests {
         // retained per-key state) on an absent replica is an idempotent
         // best-effort skip and must not fail the established quorum read or
         // increment the repair metric.
-        for (reply_hlc, expected_repairs) in [(0u64, 0u64), (90, 0), (100, 1), (120, 1)] {
+        for (reply_hlc, expected_repairs) in [
+            (0u64, 0u64),
+            (90, 0),
+            (100, 1),
+            (120, 1),
+            (u64::MAX - 3, 0),
+            (u64::MAX - 1, 0),
+            (u64::MAX, 0),
+        ] {
             let ops1: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
             let ops2: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
             let (n1, h1) = spawn_fake_data_node(1, FakeGetReply::NotFound { hlc: 100 }, ops1);
@@ -3843,6 +3874,45 @@ mod tests {
         let err = client
             .get_quorum_with_repair(key, &mut out)
             .expect_err("equal-HLC conflicting CRCs must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let mut cached = Vec::new();
+        assert!(client.l0.as_ref().unwrap().get(key, &mut cached).is_none());
+        drop(client);
+        h1.join().unwrap();
+        h2.join().unwrap();
+    }
+
+    #[test]
+    fn quorum_read_rejects_equal_hlc_conflicting_bytes_with_same_crc() {
+        let data_a = vec![205u8, 113, 46, 146, 91, 230, 103, 12];
+        let data_b = vec![41u8, 8, 129, 120, 35, 108, 22, 121];
+        assert_eq!(crc32c_hw(&data_a), crc32c_hw(&data_b));
+        let ops1: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ops2: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (n1, h1) = spawn_fake_data_node(
+            1,
+            FakeGetReply::Ok {
+                data: data_a,
+                hlc: 200,
+            },
+            ops1,
+        );
+        let (n2, h2) = spawn_fake_data_node(
+            2,
+            FakeGetReply::Ok {
+                data: data_b,
+                hlc: 200,
+            },
+            ops2,
+        );
+        let mut client = fake_quorum_client(vec![n1, n2]);
+        client.l0 = Some(L0ClientCache::new(64 * 1024));
+        let key = BlockKey::from_bytes(985, b"equal-hlc-collision");
+        client.l0.as_ref().unwrap().put(key, vec![0u8; 8], 1, 50);
+        let mut out = Vec::new();
+        let err = client
+            .get_quorum_with_repair(key, &mut out)
+            .expect_err("equal-HLC same-CRC different-byte payloads must fail closed");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let mut cached = Vec::new();
         assert!(client.l0.as_ref().unwrap().get(key, &mut cached).is_none());
