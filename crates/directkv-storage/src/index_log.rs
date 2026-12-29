@@ -198,7 +198,6 @@ pub(crate) struct IndexLogFaults {
 pub struct IndexLog {
     file: File,
     snap_path: PathBuf,
-    tmp_path: PathBuf,
     last_seq: u64,
     since_snapshot: u64,
     snapshot_every: u64,
@@ -223,11 +222,18 @@ pub fn snapshot_path_for(slab: &Path) -> PathBuf {
 }
 
 fn tmp_path_for(slab: &Path) -> PathBuf {
-    let name = slab
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    slab.with_file_name(format!("{}.idx.snap.tmp", name))
+    sidecar_for(slab, ".idx.snap.tmp")
+}
+
+fn unique_tmp_path(snap_path: &Path, attempt: u64) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!("dkv-snap-{}-{seq}-{attempt}.tmp", std::process::id());
+    match snap_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(name),
+        _ => PathBuf::from(name),
+    }
 }
 
 #[inline]
@@ -485,7 +491,6 @@ impl IndexLog {
     ) -> io::Result<(Self, ReplayedIndex)> {
         let log_path = log_path_for(slab);
         let snap_path = snapshot_path_for(slab);
-        let tmp_path = tmp_path_for(slab);
 
         let (snap_seq, snap_floor, snapshot) = match load_snapshot(&snap_path)? {
             Some((seq, floor, entries)) => (seq, floor, entries),
@@ -607,7 +612,6 @@ impl IndexLog {
         let log = Self {
             file,
             snap_path,
-            tmp_path,
             last_seq,
             since_snapshot: applied,
             snapshot_every: snapshot_threshold(snapshot_every),
@@ -693,12 +697,12 @@ impl IndexLog {
         dir.sync_all()
     }
 
-    fn rename_snapshot(&self) -> io::Result<()> {
+    fn rename_snapshot(&self, tmp_path: &Path) -> io::Result<()> {
         #[cfg(test)]
         if self.faults.fail_snapshot_rename {
             return Err(io::Error::other("injected snapshot rename failure"));
         }
-        std::fs::rename(&self.tmp_path, &self.snap_path)
+        std::fs::rename(tmp_path, &self.snap_path)
     }
 
     /// Assign monotonic sequences, append the batch, and fsync so the index
@@ -711,13 +715,28 @@ impl IndexLog {
             return Ok(());
         }
         let orig_len = self.file.metadata()?.len();
+        if records.iter().any(|r| r.hlc_ts > crate::MAX_VALID_HLC) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "record HLC must not use a reserved sentinel",
+            ));
+        }
+        let next_end_seq = self
+            .last_seq
+            .checked_add(records.len() as u64)
+            .ok_or_else(|| io::Error::other("index sequence exhausted"))?;
         let mut next_seq = self.last_seq;
+        let mut max_gc_floor = self.gc_floor_hlc;
         let mut buf = Vec::with_capacity(records.len() * RECORD_LEN);
         for rec in records.iter_mut() {
             next_seq += 1;
             rec.seq = next_seq;
+            if rec.gc_floor && rec.hlc_ts > max_gc_floor {
+                max_gc_floor = rec.hlc_ts;
+            }
             buf.extend_from_slice(&encode_record(rec));
         }
+        debug_assert_eq!(next_seq, next_end_seq);
         if let Err(e) = self.write_and_sync_append(&buf) {
             let _ = self.file.set_len(orig_len);
             let _ = self.file.sync_all();
@@ -725,6 +744,7 @@ impl IndexLog {
             return Err(e);
         }
         self.last_seq = next_seq;
+        self.gc_floor_hlc = max_gc_floor;
         self.since_snapshot += records.len() as u64;
         Ok(())
     }
@@ -735,13 +755,22 @@ impl IndexLog {
         if self.poisoned {
             return Err(io::Error::other(POISONED_ERR_MSG));
         }
+        let entry_count = u32::try_from(entries.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "too many snapshot entries")
+        })?;
         let mut body = Vec::with_capacity(SNAP_HEADER_V3_LEN + entries.len() * SNAP_ENTRY_LEN + 4);
         body.extend_from_slice(&SNAP_MAGIC.to_le_bytes());
         body.extend_from_slice(&SNAP_VERSION.to_le_bytes());
         body.extend_from_slice(&self.last_seq.to_le_bytes());
-        body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        body.extend_from_slice(&entry_count.to_le_bytes());
         body.extend_from_slice(&self.gc_floor_hlc.to_le_bytes());
         for e in entries {
+            if e.hlc_ts > crate::MAX_VALID_HLC {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "snapshot entry HLC must not use a reserved sentinel",
+                ));
+            }
             let flags = encode_flags(e.delete, e.evict, false);
             body.extend_from_slice(&e.key.lo.to_le_bytes());
             body.extend_from_slice(&e.key.hi.to_le_bytes());
@@ -753,17 +782,34 @@ impl IndexLog {
         let crc = crc32c_hw(&body);
         body.extend_from_slice(&crc.to_le_bytes());
 
-        let write_tmp = || -> io::Result<()> {
-            let mut tmp = File::create(&self.tmp_path)?;
+        let mut tmp_opt = None;
+        for attempt in 0..16 {
+            let candidate = unique_tmp_path(&self.snap_path, attempt);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    tmp_opt = Some((candidate, f));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        let (tmp_path, mut tmp) = tmp_opt
+            .ok_or_else(|| io::Error::other("failed to allocate unique snapshot temp file"))?;
+        let mut write_tmp = || -> io::Result<()> {
             tmp.write_all(&body)?;
             tmp.sync_all()
         };
         if let Err(e) = write_tmp() {
-            let _ = std::fs::remove_file(&self.tmp_path);
+            let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
-        if let Err(e) = self.rename_snapshot() {
-            let _ = std::fs::remove_file(&self.tmp_path);
+        if let Err(e) = self.rename_snapshot(&tmp_path) {
+            let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
         let parent = match self.snap_path.parent() {
@@ -1231,5 +1277,38 @@ mod tests {
             .err()
             .expect("snapshot sentinel gc_floor must fail closed");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn append_batch_tracks_gc_floor_rejects_sentinel_and_compact_uses_unique_tmp() {
+        let (slab, _guard) = temp_slab("wave2-hardening");
+        let (mut log, _) = IndexLog::recover(&slab, 100).unwrap();
+        let mut bad = vec![IndexRecord::upsert_hlc(
+            0,
+            BlockKey::new(1, 2),
+            0,
+            16,
+            u64::MAX,
+        )];
+        assert_eq!(
+            log.append_batch(&mut bad).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!log.is_poisoned());
+        let mut floor_rec = vec![IndexRecord::gc_floor(0, 777)];
+        log.append_batch(&mut floor_rec).unwrap();
+        assert_eq!(log.gc_floor_hlc(), 777);
+
+        // Pre-existing symlink at the legacy temp path must not be truncated.
+        let victim = slab.with_file_name("victim.txt");
+        std::fs::write(&victim, b"keep-me").unwrap();
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&victim, tmp_path_for(&slab));
+        log.compact(&[]).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep-me");
+        drop(log);
+
+        let (_reopened, replayed) = IndexLog::recover(&slab, 100).unwrap();
+        assert_eq!(replayed.gc_floor_hlc, 777);
     }
 }
