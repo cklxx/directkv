@@ -16,7 +16,9 @@ use directkv_core::{
 };
 use parking_lot::{Condvar, Mutex, RwLock};
 
-use crate::nvme_tier::{NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeStats, NvmeTier};
+use crate::nvme_tier::{
+    NvmeBackend, NvmeBatchItem, NvmeConfig, NvmeDeleteOutcome, NvmeStats, NvmeTier,
+};
 use crate::striped::NvmeStripedTier;
 
 const KEY_SHARD_COUNT: usize = 64;
@@ -539,23 +541,36 @@ impl StorageEngine {
             .unwrap_or(0)
     }
 
-    /// Authoritative per-key state HLC observed when a `Put` was rejected as
-    /// `Stale`. Returns `0` when the rejection came solely from the global GC
-    /// floor on a key with no retained per-key state/tombstone; the client can
-    /// then treat read-repair as a best-effort skip instead of failing an
+    /// Authoritative per-key conflict HLC observed when a `Put` at
+    /// `attempted_hlc` was rejected as `Stale`. Returns the conflicting state
+    /// HLC ONLY when it is `>= attempted_hlc` (a genuine conflict that must
+    /// fail closed on the client); returns `0` for floor-only rejections or
+    /// when retained per-key state is older than the attempted write (e.g. a
+    /// pruned tombstone superseded by a higher global GC floor). The client
+    /// can then treat read-repair as a best-effort skip instead of failing an
     /// already-established quorum read.
-    pub fn put_rejection_hlc(&self, key: BlockKey) -> u64 {
-        let shard = self.key_states[key_shard_idx(key)].lock();
-        if let Some(st) = shard.get(&key) {
-            return st.tombstone_ts.unwrap_or(0).max(st.last_hlc);
+    pub fn put_rejection_hlc(&self, key: BlockKey, attempted_hlc: u64) -> u64 {
+        let in_memory = {
+            let shard = self.key_states[key_shard_idx(key)].lock();
+            shard
+                .get(&key)
+                .map(|st| st.tombstone_ts.unwrap_or(0).max(st.last_hlc))
+        };
+        let conflict = in_memory.unwrap_or_else(|| {
+            if let Some(ts) = self.pruned_tombstones.lock().get(&key).copied() {
+                ts
+            } else {
+                self.nvme
+                    .as_ref()
+                    .and_then(|n| n.exact_tombstone_hlc(key))
+                    .unwrap_or(0)
+            }
+        });
+        if conflict >= attempted_hlc {
+            conflict
+        } else {
+            0
         }
-        if let Some(ts) = self.pruned_tombstones.lock().get(&key).copied() {
-            return ts;
-        }
-        self.nvme
-            .as_ref()
-            .and_then(|n| n.exact_tombstone_hlc(key))
-            .unwrap_or(0)
     }
 
     fn record_pruned_tombstone_locked(&self, key: BlockKey, ts: u64) {
@@ -1019,9 +1034,33 @@ impl StorageEngine {
         // Persist the durable NVMe tombstone FIRST. If this I/O fails, leave
         // in-memory key state, slab, and in-flight spills untouched so memory
         // never diverges from disk.
-        let d2 = match self.nvme.as_ref() {
-            Some(n) => n.delete(key, hlc_ts)?,
-            None => false,
+        let outcome = match self.nvme.as_ref() {
+            Some(n) => n.delete_with_outcome(key, hlc_ts)?,
+            None => NvmeDeleteOutcome::Deleted { had_live: false },
+        };
+        let d2 = match outcome {
+            NvmeDeleteOutcome::Deleted { had_live } => had_live,
+            NvmeDeleteOutcome::FloorRejected => {
+                // Durable NVMe refused to persist a below-floor tombstone on a
+                // key with no retained durable state. Mirror that by dropping
+                // any live in-memory copy/state WITHOUT fabricating an
+                // in-memory tombstone that would vanish on restart; the durable
+                // GC floor already fences stale resurrection.
+                let had_live_state = states.get(&key).is_some_and(|s| s.tombstone_ts.is_none());
+                states.remove(&key);
+                self.pruned_tombstones.lock().remove(&key);
+                let d1 = self.slab.delete(key, hlc_ts);
+                let d_inf = self.in_flight_spills.write().remove(&key).is_some();
+                drop(states);
+                self.maybe_gc_key_states();
+                return Ok(had_live_state || d1 || d_inf);
+            }
+            NvmeDeleteOutcome::Stale => {
+                // Durable state has a newer/equal state; leave in-memory state
+                // untouched so it cannot diverge from NVMe after restart.
+                drop(states);
+                return Ok(false);
+            }
         };
         {
             let s = states.entry(key).or_default();
@@ -2321,7 +2360,7 @@ mod tests {
             .write_batch(&[NvmeBatchItem {
                 key: test_key(400),
                 payload: &value,
-                payload_crc32c: 0,
+                payload_crc32c: crc32c_hw(&value),
                 hlc_ts: 150,
             }])
             .expect("write_batch");
@@ -2570,7 +2609,12 @@ mod tests {
         // Stale put at the pruned tombstone HLC is rejected; newer succeeds
         // and supersedes the preserved tombstone.
         assert!(!engine.put(key, &payload, None, 200).unwrap().applied);
-        assert_eq!(engine.put_rejection_hlc(key), 200);
+        assert_eq!(engine.put_rejection_hlc(key, 200), 200);
+        assert_eq!(
+            engine.put_rejection_hlc(key, 201),
+            0,
+            "conflict older than attempted HLC must not be misreported"
+        );
         assert!(engine.put(key, &payload, None, 201).unwrap().applied);
         assert_eq!(engine.exact_tombstone_hlc(key), 0);
     }
@@ -2667,6 +2711,48 @@ mod tests {
         );
         assert_eq!(engine.gc_floor_hlc(), 202);
         assert!(!engine.gc_pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn p2_2_key_state_gc_prunes_watermarks_before_tombstones() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 4, 4);
+        let tomb = test_key(860);
+        let mark = test_key(861);
+        {
+            let mut shard = engine.key_states[key_shard_idx(tomb)].lock();
+            shard.insert(
+                tomb,
+                KeyState {
+                    gen: 1,
+                    tombstone_ts: Some(500),
+                    last_hlc: 500,
+                },
+            );
+        }
+        {
+            let mut shard = engine.key_states[key_shard_idx(mark)].lock();
+            shard.insert(
+                mark,
+                KeyState {
+                    gen: 1,
+                    tombstone_ts: None,
+                    last_hlc: 100,
+                },
+            );
+        }
+        let removed = engine.gc_key_states_with_cap(1);
+        assert_eq!(removed, 1);
+        assert_eq!(
+            engine.tombstone_ts(tomb),
+            Some(500),
+            "tombstone must be preserved while non-tombstone watermark is pruned first"
+        );
+        assert_eq!(
+            engine.gc_floor_hlc(),
+            100,
+            "floor only needs to cover the pruned watermark when no tombstone was lost"
+        );
     }
 
     #[test]

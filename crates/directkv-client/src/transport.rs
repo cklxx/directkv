@@ -315,7 +315,7 @@ impl TcpPool {
             let mut rh = [0u8; DATA_HEADER_LEN];
             stream.read_exact(&mut rh)?;
             let resp = DataFrameHeader::from_bytes(&rh)?;
-            validate_response(&resp, DataOp::Put, req_id)?;
+            validate_response(&resp, DataOp::Put, req_id, key)?;
             if resp.payload_len != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -340,7 +340,7 @@ impl TcpPool {
             let mut rh = [0u8; DATA_HEADER_LEN];
             stream.read_exact(&mut rh)?;
             let resp = DataFrameHeader::from_bytes(&rh)?;
-            validate_response(&resp, DataOp::Delete, req_id)?;
+            validate_response(&resp, DataOp::Delete, req_id, key)?;
             if resp.payload_len != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -365,7 +365,7 @@ impl TcpPool {
             let mut rh = [0u8; DATA_HEADER_LEN];
             stream.read_exact(&mut rh)?;
             let resp = DataFrameHeader::from_bytes(&rh)?;
-            validate_response(&resp, DataOp::Get, req_id)?;
+            validate_response(&resp, DataOp::Get, req_id, key)?;
             let plen = resp.payload_len as usize;
             if plen > MAX_DP_PAYLOAD || (resp.status != DataStatus::Ok as u16 && plen != 0) {
                 return Err(io::Error::new(
@@ -416,7 +416,7 @@ impl TcpPool {
             let mut rh = [0u8; DATA_HEADER_LEN];
             stream.read_exact(&mut rh)?;
             let resp = DataFrameHeader::from_bytes(&rh)?;
-            validate_response(&resp, DataOp::PrefixResolve, req_id)?;
+            validate_response(&resp, DataOp::PrefixResolve, req_id, BlockKey::ZERO)?;
             if resp.status != DataStatus::Ok as u16 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -490,13 +490,28 @@ impl ResponseStatus for Vec<Option<(u32, u32)>> {
     }
 }
 
-fn validate_response(resp: &DataFrameHeader, op: DataOp, req_id: u64) -> io::Result<()> {
+fn validate_response(
+    resp: &DataFrameHeader,
+    op: DataOp,
+    req_id: u64,
+    expected_key: BlockKey,
+) -> io::Result<()> {
     if resp.req_id != req_id || resp.opcode != op as u8 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
                 "mismatched data-plane response: req_id={} (want {}), opcode={} (want {})",
                 resp.req_id, req_id, resp.opcode, op as u8
+            ),
+        ));
+    }
+    if resp.key() != expected_key {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "mismatched data-plane response key: got {:?} (want {:?})",
+                resp.key(),
+                expected_key
             ),
         ));
     }
@@ -574,7 +589,14 @@ mod tests {
         });
         let pool = TcpPool::new(2);
         let resp = pool
-            .rpc_put(addr, 11, BlockKey::from_bytes(1, b"k"), b"small", 0, 1)
+            .rpc_put(
+                addr,
+                11,
+                BlockKey::from_bytes(1, b"k"),
+                b"small",
+                directkv_sys::crc32c_hw(b"small"),
+                1,
+            )
             .expect("client receives BadRequest response");
         assert_eq!(resp.status, DataStatus::BadRequest as u16);
         assert!(pool.get_bucket(addr).lock().is_empty());
@@ -716,7 +738,14 @@ mod tests {
         });
         let pool = TcpPool::new(2);
         let err = pool
-            .rpc_put(addr, 21, BlockKey::from_bytes(1, b"k"), b"payload", 0, 1)
+            .rpc_put(
+                addr,
+                21,
+                BlockKey::from_bytes(1, b"k"),
+                b"payload",
+                directkv_sys::crc32c_hw(b"payload"),
+                1,
+            )
             .expect_err("PUT response with payload_len != 0 must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(pool.get_bucket(addr).lock().is_empty());
@@ -805,7 +834,14 @@ mod tests {
         let payload = vec![0xA5u8; 512];
 
         let put_resp = pool
-            .rpc_put(addr, 1, key, &payload, 0, 10)
+            .rpc_put(
+                addr,
+                1,
+                key,
+                &payload,
+                directkv_sys::crc32c_hw(&payload),
+                10,
+            )
             .expect("put succeeds");
         assert_eq!(put_resp.status, DataStatus::Ok as u16);
         assert_eq!(pool.get_bucket(addr).lock().len(), 1, "connection pooled");
@@ -886,5 +922,66 @@ mod tests {
             pool.checkin(addr, s);
         }
         assert_eq!(pool.get_bucket(addr).lock().len(), 2);
+    }
+
+    #[test]
+    fn response_with_mismatched_key_is_rejected_for_all_data_ops() {
+        let key = BlockKey::from_bytes(77, b"expected-response-key");
+        let wrong = BlockKey::from_bytes(78, b"attacker-response-key");
+        for op in [
+            DataOp::Put,
+            DataOp::Get,
+            DataOp::Delete,
+            DataOp::PrefixResolve,
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut header = [0; DATA_HEADER_LEN];
+                stream.read_exact(&mut header).unwrap();
+                let req = DataFrameHeader::from_bytes(&header).unwrap();
+                let plen = req.payload_len as usize;
+                let mut payload = vec![0u8; plen];
+                if plen > 0 {
+                    stream.read_exact(&mut payload).unwrap();
+                }
+                let mut response = DataFrameHeader::new(op, req.req_id, wrong, 0, 0, req.hlc_ts);
+                response.status = DataStatus::Ok as u16;
+                stream.write_all(&response.to_bytes()).unwrap();
+                std::thread::sleep(Duration::from_millis(40));
+            });
+            let pool = TcpPool::new(2);
+            let err = match op {
+                DataOp::Put => {
+                    let payload = b"payload";
+                    pool.rpc_put(addr, 1, key, payload, directkv_sys::crc32c_hw(payload), 10)
+                        .map(|_| ())
+                        .unwrap_err()
+                }
+                DataOp::Get => {
+                    let mut out = Vec::new();
+                    pool.rpc_get(addr, 1, key, &mut out)
+                        .map(|_| ())
+                        .unwrap_err()
+                }
+                DataOp::Delete => pool.rpc_delete(addr, 1, key, 10).map(|_| ()).unwrap_err(),
+                DataOp::PrefixResolve => pool
+                    .rpc_prefix_resolve(addr, 1, &[key])
+                    .map(|_| ())
+                    .unwrap_err(),
+                DataOp::Ping => unreachable!(),
+            };
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidData,
+                "{op:?} response with wrong key must be rejected"
+            );
+            assert!(
+                pool.get_bucket(addr).lock().is_empty(),
+                "{op:?} mismatched-key connection must not be pooled"
+            );
+            peer.join().unwrap();
+        }
     }
 }

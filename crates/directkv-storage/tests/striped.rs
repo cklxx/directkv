@@ -79,7 +79,7 @@ fn striped_write_and_verify_reads_routed_to_owner_disk() {
         .map(|(i, (k, p))| NvmeBatchItem {
             key: *k,
             payload: p,
-            payload_crc32c: 0,
+            payload_crc32c: directkv_sys::crc32c_hw(p),
             hlc_ts: i as u64 + 1,
         })
         .collect();
@@ -190,7 +190,7 @@ fn partial_striped_open_failure_preserves_primary_disk_data() {
         tier.write_batch(&[NvmeBatchItem {
             key,
             payload: &data,
-            payload_crc32c: 0,
+            payload_crc32c: directkv_sys::crc32c_hw(&data),
             hlc_ts: 7,
         }])
         .unwrap();
@@ -274,7 +274,7 @@ fn duplicate_extra_dirs_matching_primary_or_each_other_are_deduped() {
         .map(|(i, (k, p))| NvmeBatchItem {
             key: *k,
             payload: p,
-            payload_crc32c: 0,
+            payload_crc32c: directkv_sys::crc32c_hw(p),
             hlc_ts: i as u64 + 1,
         })
         .collect();

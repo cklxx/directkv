@@ -55,7 +55,7 @@ fn write_keys(tier: &NvmeTier, keys: &[BlockKey], payload_len: usize, start: usi
             .map(|(gi, k, p)| NvmeBatchItem {
                 key: *k,
                 payload: p,
-                payload_crc32c: 0, // ingress CRC gate skipped; stored CRC is recomputed
+                payload_crc32c: directkv_sys::crc32c_hw(p),
                 hlc_ts: (start as u64 + 1) * 1000 + *gi as u64,
             })
             .collect();
@@ -457,13 +457,13 @@ fn truncated_slab_fails_closed_across_all_read_paths() {
         NvmeBatchItem {
             key: k0,
             payload: &p0,
-            payload_crc32c: 0,
+            payload_crc32c: directkv_sys::crc32c_hw(&p0),
             hlc_ts: 1,
         },
         NvmeBatchItem {
             key: k1,
             payload: &p1,
-            payload_crc32c: 0,
+            payload_crc32c: directkv_sys::crc32c_hw(&p1),
             hlc_ts: 2,
         },
     ])
