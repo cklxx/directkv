@@ -763,7 +763,9 @@ impl StorageEngine {
         let mut removed = 0usize;
         for item in plan {
             let mut shard = self.key_states[item.shard_idx].lock();
-            if shard.states.get(&item.key).copied() == Some(item.state) {
+            if shard.states.get(&item.key).copied() == Some(item.state)
+                && self.slab.lookup_hint(item.key).is_none()
+            {
                 shard.states.remove(&item.key);
                 if let Some(ts) = item.state.tombstone_ts {
                     // Preserve the exact per-key tombstone atomically under
@@ -904,9 +906,12 @@ impl StorageEngine {
         payload_crc: u32,
     ) {
         let st = shard.states.entry(key).or_default();
-        if st.gen == 0 {
-            st.gen = 1;
-        }
+        // A fast promotion inserts a live L1 key while holding the shard lock:
+        // bump `gen` so a concurrent KeyState GC plan captured before this
+        // promotion fails its exact-state comparison and cannot drop the
+        // KeyState for a live L1 key. `write_seq` is intentionally untouched
+        // so slab trailer `is_superseded` checks stay consistent.
+        st.gen = st.gen.wrapping_add(1).max(1);
         if hlc_ts > st.last_hlc {
             st.last_hlc = hlc_ts;
         }
@@ -3656,5 +3661,76 @@ mod tests {
         assert!(!res.applied);
         assert_eq!(res.slot_idx, u32::MAX);
         assert!(res.evicted.is_empty());
+    }
+
+    #[test]
+    fn fast_promotion_bumps_gen_and_gc_keeps_live_l1_key_state() {
+        let fake = FakeBackend::new(false, false);
+        let engine = build_test_engine(fake.clone(), 1, 1);
+        let key = test_key(910);
+        let payload = test_payload(910, 256);
+        assert!(engine.put(key, &payload, None, 100).unwrap().applied);
+        // Evict the key from the single L1 slot into L2.
+        let filler = test_key(911);
+        assert!(
+            engine
+                .put(filler, &test_payload(911, 256), None, 101)
+                .unwrap()
+                .applied
+        );
+        engine.flush_spills().unwrap();
+        assert!(engine.slab.lookup_hint(key).is_none());
+        assert!(fake.contains(key));
+        // Free the L1 slot so the get below takes the fast promotion path.
+        assert!(engine.delete(filler, 200).unwrap());
+        assert!(engine.slab.lookup_hint(filler).is_none());
+
+        let (gen_before, tomb_before) = engine.key_state_snapshot(key);
+        let seq_before = engine.key_states[key_shard_idx(key)]
+            .lock()
+            .states
+            .get(&key)
+            .map(|s| s.write_seq)
+            .expect("key state before promotion");
+        assert_ne!(gen_before, 0);
+        assert!(!tomb_before);
+
+        let mut buf = Vec::new();
+        let gr = engine
+            .get(key, &mut buf)
+            .expect("get")
+            .expect("key readable from L2");
+        assert_eq!(buf, payload);
+        assert_eq!(gr.hlc_ts, 100);
+        assert!(gr.promoted_from_nvme, "get must promote into L1");
+        assert!(engine.slab.lookup_hint(key).is_some());
+
+        let (gen_after, tomb_after) = engine.key_state_snapshot(key);
+        assert_eq!(
+            gen_after,
+            gen_before.wrapping_add(1).max(1),
+            "fast promotion must bump KeyState.gen"
+        );
+        assert!(!tomb_after);
+        let seq_after = engine.key_states[key_shard_idx(key)]
+            .lock()
+            .states
+            .get(&key)
+            .map(|s| s.write_seq)
+            .expect("key state after promotion");
+        assert_eq!(
+            seq_after, seq_before,
+            "promotion must not bump write_seq (slab trailer supersede consistency)"
+        );
+
+        // GC prunes the absent filler tombstone but must never remove the
+        // KeyState of a key resident in L1.
+        assert!(engine.gc_key_states_with_cap(0) >= 1);
+        assert_eq!(
+            engine.gc_key_states_with_cap(0),
+            0,
+            "live L1 key state must not be pruned"
+        );
+        assert_eq!(engine.key_state_snapshot(key), (gen_after, false));
     }
 }

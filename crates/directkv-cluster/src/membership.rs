@@ -233,7 +233,7 @@ impl MembershipTable {
             }
             if let Some((evicted_desc, at)) = g.evicted.get(&desc.node_id) {
                 if Instant::now().saturating_duration_since(*at) <= self.dead_timeout
-                    && endpoint_fields_differ(evicted_desc, desc)
+                    && network_endpoints_differ(evicted_desc, desc)
                 {
                     return false;
                 }
@@ -726,6 +726,16 @@ impl MergeOutcome {
     };
 }
 
+/// True when the normalized control/data network endpoints differ. Volatile
+/// endpoint metadata (`arena_id`, `shm_name`, `rkey`, geometry) is excluded:
+/// a legitimately restarted node gets fresh volatile metadata while reusing
+/// its configured `(control_addr, data_addr)`, which must not be mistaken for
+/// an endpoint hijack against an eviction tombstone.
+fn network_endpoints_differ(a: &NodeDescriptor, b: &NodeDescriptor) -> bool {
+    normalize_addr(a.control_addr) != normalize_addr(b.control_addr)
+        || normalize_addr(a.data_addr) != normalize_addr(b.data_addr)
+}
+
 fn endpoint_fields_differ(a: &NodeDescriptor, b: &NodeDescriptor) -> bool {
     a.control_addr != b.control_addr
         || a.data_addr != b.data_addr
@@ -779,6 +789,12 @@ fn merge_one_locked(
         return MergeOutcome::REJECTED;
     }
     if desc.shm_name.len() > MAX_SHM_NAME_LEN {
+        return MergeOutcome::REJECTED;
+    }
+    if desc.control_addr.port() == 0 || desc.data_addr.port() == 0 {
+        // A zero port is never a valid endpoint: reject for all descriptors
+        // (new, existing, or self) so direct Ping/Ack cannot poison the
+        // address indexes with port-0 entries.
         return MergeOutcome::REJECTED;
     }
     desc.control_addr = normalize_addr(desc.control_addr);
@@ -843,16 +859,15 @@ fn merge_one_locked(
         return MergeOutcome::REJECTED;
     }
 
-    let prev = g.ring.nodes.get(&desc.node_id).cloned();
-    if desc.status == NodeStatus::Dead
-        && prev
-            .as_ref()
-            .is_none_or(|cur| cur.status != NodeStatus::Dead)
-    {
-        // Wire descriptors may never self-declare or promote a member to
-        // Dead, even via direct contact; only local sweep_timeouts may do so.
+    // Wire descriptors may never self-declare or promote a member to Dead,
+    // even via direct contact or when `prev` is already locally Dead (which
+    // would let an Ack rewrite a Dead member's endpoints or raise its
+    // incarnation before tombstone capture); only local sweep_timeouts may do
+    // so.
+    if desc.status == NodeStatus::Dead {
         return MergeOutcome::REJECTED;
     }
+    let prev = g.ring.nodes.get(&desc.node_id).cloned();
     if prev.is_none() {
         if !g.evicted.is_empty() {
             g.evicted
@@ -860,7 +875,7 @@ fn merge_one_locked(
         }
         if let Some((evicted_desc, at)) = g.evicted.get(&desc.node_id) {
             if now.saturating_duration_since(*at) <= dead_timeout
-                && endpoint_fields_differ(evicted_desc, &desc)
+                && network_endpoints_differ(evicted_desc, &desc)
             {
                 // An evicted ID may only rejoin at its last known endpoints
                 // during the tombstone window; endpoint changes are rejected
@@ -989,11 +1004,10 @@ fn merge_one_locked(
         // gossip/snapshots can defeat sweep_timeouts forever.
         g.suspect_since.remove(&desc.node_id);
         g.dead_since.remove(&desc.node_id);
-    } else if desc.status == NodeStatus::Suspect {
+    } else {
+        // Wire Dead descriptors are rejected above; only Suspect reaches here.
         g.suspect_since.entry(desc.node_id).or_insert(now);
         g.dead_since.remove(&desc.node_id);
-    } else {
-        g.dead_since.entry(desc.node_id).or_insert(now);
     }
 
     let changed = prev.as_ref().is_none_or(|cur| cur != &desc);
@@ -1863,14 +1877,16 @@ mod tests {
         let kept = t.ring_snapshot().get_node(2).unwrap().clone();
         assert_eq!(kept.status, NodeStatus::Dead);
         assert_eq!(kept.incarnation, 1);
-        // A higher-incarnation Dead confirmation is still accepted.
+        // Even a higher-incarnation wire Dead confirmation for an already-Dead
+        // member is rejected: wire Dead is unconditionally rejected once the
+        // self-refutation branch is past.
         let mut dead2 = original.clone();
         dead2.status = NodeStatus::Dead;
         dead2.incarnation = 2;
-        assert!(t.merge_member(dead2, false));
+        assert!(!t.merge_member(dead2, false));
         let kept = t.ring_snapshot().get_node(2).unwrap().clone();
         assert_eq!(kept.status, NodeStatus::Dead);
-        assert_eq!(kept.incarnation, 2);
+        assert_eq!(kept.incarnation, 1);
         // Direct contact can still revive it.
         let mut alive = original;
         alive.incarnation = 3;
@@ -2403,5 +2419,177 @@ mod tests {
         assert!(!t.merge_member(desc(3, 1, NodeStatus::Dead), true));
         assert!(!t.precheck_new_member(&desc(3, 1, NodeStatus::Dead), true));
         assert!(t.ring_snapshot().get_node(3).is_none());
+    }
+
+    #[test]
+    fn evicted_node_restarts_at_same_network_endpoints_with_fresh_metadata() {
+        for mapped in [false, true] {
+            let t = MembershipTable::new(
+                desc(1, 1, NodeStatus::Alive),
+                Duration::from_millis(20),
+                Duration::from_millis(50),
+            );
+            let original = desc(2, 1, NodeStatus::Alive);
+            assert!(t.merge_member(original.clone(), true));
+            assert!(t.mark_dead_for_test(2, Some(1)));
+            t.inner
+                .write()
+                .dead_since
+                .insert(2, Instant::now() - Duration::from_secs(5));
+            t.sweep_timeouts();
+            assert!(t.ring_snapshot().get_node(2).is_none());
+            assert!(t.inner.read().evicted.contains_key(&2));
+
+            let mut restarted = original.clone();
+            restarted.incarnation = 2;
+            restarted.arena_id = 0xDEAD_BEEF;
+            restarted.shm_name = "/fresh-restart".into();
+            restarted.rkey = 0x1234_5678;
+            restarted.arena_len = 1 << 20;
+            restarted.num_slots = 64;
+            restarted.slot_stride = 8192;
+            restarted.numa_node = 3;
+            if mapped {
+                restarted.control_addr =
+                    format!("[::ffff:127.0.0.1]:{}", original.control_addr.port())
+                        .parse()
+                        .unwrap();
+                restarted.data_addr = format!("[::ffff:127.0.0.1]:{}", original.data_addr.port())
+                    .parse()
+                    .unwrap();
+            }
+            assert!(
+                t.precheck_new_member(&restarted, true),
+                "mapped={mapped}: restart at same endpoints must pass precheck"
+            );
+            assert!(
+                t.merge_member(restarted.clone(), true),
+                "mapped={mapped}: evicted node restarting at same endpoints with fresh arena/shm/rkey must be admitted"
+            );
+            let kept = t.ring_snapshot().get_node(2).unwrap().clone();
+            assert_eq!(kept.control_addr, original.control_addr);
+            assert_eq!(kept.data_addr, original.data_addr);
+            assert_eq!(kept.arena_id, restarted.arena_id);
+            assert_eq!(kept.shm_name, restarted.shm_name);
+            assert_eq!(kept.rkey, restarted.rkey);
+            assert_eq!(kept.incarnation, 2);
+            assert_eq!(kept.status, NodeStatus::Alive);
+            assert!(!t.inner.read().evicted.contains_key(&2));
+        }
+    }
+
+    #[test]
+    fn evicted_node_with_changed_control_or_data_addr_is_still_rejected() {
+        for change in ["control", "data"] {
+            let t = MembershipTable::new(
+                desc(1, 1, NodeStatus::Alive),
+                Duration::from_millis(20),
+                Duration::from_millis(50),
+            );
+            let original = desc(2, 1, NodeStatus::Alive);
+            assert!(t.merge_member(original.clone(), true));
+            assert!(t.mark_dead_for_test(2, Some(1)));
+            t.inner
+                .write()
+                .dead_since
+                .insert(2, Instant::now() - Duration::from_secs(5));
+            t.sweep_timeouts();
+            assert!(t.ring_snapshot().get_node(2).is_none());
+
+            let mut moved = original.clone();
+            moved.incarnation = 2;
+            moved.arena_id = 0xCAFE;
+            moved.shm_name = "/fresh".into();
+            if change == "control" {
+                moved.control_addr = "127.0.0.1:46011".parse().unwrap();
+            } else {
+                moved.data_addr = "127.0.0.1:46012".parse().unwrap();
+            }
+            assert!(!t.precheck_new_member(&moved, true), "{change}");
+            assert!(!t.merge_member(moved.clone(), true), "{change}");
+            assert!(!t.merge_member(moved, false), "{change}");
+            assert!(t.ring_snapshot().get_node(2).is_none(), "{change}");
+        }
+    }
+
+    #[test]
+    fn wire_dead_is_rejected_even_when_member_already_locally_dead() {
+        let t = table();
+        let original = desc(2, 1, NodeStatus::Alive);
+        assert!(t.merge_member(original.clone(), true));
+        assert!(t.mark_dead_for_test(2, Some(1)));
+
+        let mut forged = original.clone();
+        forged.status = NodeStatus::Dead;
+        forged.incarnation = 5;
+        forged.control_addr = "127.0.0.1:46021".parse().unwrap();
+        forged.data_addr = "127.0.0.1:46022".parse().unwrap();
+        forged.shm_name = "/attacker".into();
+        forged.rkey = 0xBAD;
+        for direct in [true, false] {
+            assert!(
+                !t.merge_member(forged.clone(), direct),
+                "wire Dead must be rejected even when prev is Dead (direct={direct})"
+            );
+            let kept = t.ring_snapshot().get_node(2).unwrap().clone();
+            let mut expected = original.clone();
+            expected.status = NodeStatus::Dead;
+            assert_eq!(kept, expected);
+            assert!(t.member_by_control_addr(forged.control_addr).is_none());
+        }
+        // Same-endpoint wire Dead at a higher incarnation is rejected too.
+        let mut dead_same = original.clone();
+        dead_same.status = NodeStatus::Dead;
+        dead_same.incarnation = 5;
+        assert!(!t.merge_member(dead_same, true));
+        assert_eq!(t.ring_snapshot().get_node(2).unwrap().incarnation, 1);
+
+        // Self refutation still accepts wire Dead as suspicion.
+        let me = t.self_descriptor();
+        let mut self_dead = me.clone();
+        self_dead.status = NodeStatus::Dead;
+        self_dead.incarnation = me.incarnation;
+        assert!(t.merge_member(self_dead, false));
+        assert_eq!(t.self_descriptor().status, NodeStatus::Alive);
+        assert_eq!(t.self_descriptor().incarnation, me.incarnation + 1);
+    }
+
+    #[test]
+    fn zero_port_descriptors_are_rejected_for_new_and_existing_members() {
+        let t = table();
+        for zero_ctrl in [true, false] {
+            let mut d = desc(3, 1, NodeStatus::Alive);
+            if zero_ctrl {
+                d.control_addr = "127.0.0.1:0".parse().unwrap();
+            } else {
+                d.data_addr = "127.0.0.1:0".parse().unwrap();
+            }
+            assert!(!t.precheck_new_member(&d, true));
+            assert!(!t.merge_member(d.clone(), true));
+            assert!(!t.merge_member(d, false));
+            assert!(t.ring_snapshot().get_node(3).is_none());
+        }
+        let original = desc(2, 1, NodeStatus::Alive);
+        assert!(t.merge_member(original.clone(), true));
+        for zero_ctrl in [true, false] {
+            let mut d = original.clone();
+            d.incarnation = 2;
+            if zero_ctrl {
+                d.control_addr = "127.0.0.1:0".parse().unwrap();
+            } else {
+                d.data_addr = "127.0.0.1:0".parse().unwrap();
+            }
+            assert!(!t.merge_member(d, true));
+            assert_eq!(t.ring_snapshot().get_node(2).unwrap(), &original);
+        }
+        let me = t.self_descriptor();
+        let mut self_zero = me.clone();
+        self_zero.status = NodeStatus::Suspect;
+        self_zero.control_addr = "127.0.0.1:0".parse().unwrap();
+        assert!(!t.merge_member(self_zero, true));
+        assert_eq!(t.self_descriptor(), me);
+        assert!(t
+            .member_by_control_addr("127.0.0.1:0".parse().unwrap())
+            .is_none());
     }
 }

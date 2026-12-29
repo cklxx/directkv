@@ -9,7 +9,7 @@
 //! - Upsert records carry `hlc_ts`; delete records persist durable tombstone markers.
 //! - Index/slot/header mismatches fail closed as `InvalidData` corruption.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::io;
 use std::path::PathBuf;
@@ -560,7 +560,7 @@ pub(crate) fn validate_nvme_config(config: &NvmeConfig) -> io::Result<()> {
 }
 
 /// Parameters for validating a legacy V1 on-disk slot header/payload.
-struct LegacySlotQuery {
+struct LegacySlotQuery<'a> {
     slot_bytes: usize,
     slot: u32,
     key: BlockKey,
@@ -569,17 +569,22 @@ struct LegacySlotQuery {
     /// Key that legitimately occupies `slot` in the final recovered index
     /// (used to distinguish genuine slot reuse from a corrupted key field).
     occupant: Option<BlockKey>,
+    /// Keys legitimately written to `slot` during replay, so a legacy delete
+    /// can observe a slot reused by another key that was itself later deleted
+    /// without failing closed as a corrupt foreign key.
+    seen_keys: Option<&'a HashSet<BlockKey>>,
 }
 
 /// Read the on-disk slot header HLC for a legacy V1 record. Returns
 /// `Ok(None)` only when the referenced slot holds a fully validated header
-/// for a different key that genuinely occupies the slot (genuine slot reuse,
-/// safe to skip). A corrupt/unreadable header or payload, a CRC/HLC/length
-/// mismatch, a corrupted key mismatch, or a matching-key `payload_len`
-/// mismatch fails closed as `InvalidData`.
+/// for a different key that legitimately occupied the slot (final live
+/// occupant or a key previously written to that slot during replay: genuine
+/// slot reuse, safe to skip). A corrupt/unreadable header or payload, a
+/// CRC/HLC/length mismatch, a corrupted key mismatch, or a matching-key
+/// `payload_len` mismatch fails closed as `InvalidData`.
 fn read_disk_slot_hlc(
     fd: i32,
-    query: &LegacySlotQuery,
+    query: &LegacySlotQuery<'_>,
     scratch: &OwnedMemRegion,
 ) -> io::Result<Option<u64>> {
     let corrupt = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
@@ -590,6 +595,7 @@ fn read_disk_slot_hlc(
         expected_payload_len,
         max_payload_len,
         occupant,
+        seen_keys,
     } = *query;
     if slot_bytes == 0 {
         return Err(corrupt("legacy V1 slot geometry is zero".into()));
@@ -705,9 +711,11 @@ fn read_disk_slot_hlc(
     }
     let hdr_key = BlockKey::new(hdr.key_lo, hdr.key_hi);
     if hdr_key != key {
-        if occupant != Some(hdr_key) {
-            // Foreign header that is not the live occupant of this slot is
-            // corruption (e.g. bit-flipped key), not genuine slot reuse.
+        let legitimately_held =
+            occupant == Some(hdr_key) || seen_keys.is_some_and(|seen| seen.contains(&hdr_key));
+        if !legitimately_held {
+            // Foreign header that never legitimately occupied this slot during
+            // replay is corruption (e.g. bit-flipped key), not slot reuse.
             return Err(corrupt(format!(
                 "legacy V1 slot key mismatch: expected {key:?}, slot holds {hdr_key:?}"
             )));
@@ -1000,6 +1008,7 @@ impl NvmeTier {
             None
         };
         let mut legacy_delete_slots: HashMap<BlockKey, (u32, u32)> = HashMap::new();
+        let mut slot_seen_keys: HashMap<u32, HashSet<BlockKey>> = HashMap::new();
         for e in &replayed.snapshot {
             validate_hlc(e.hlc_ts)?;
             if e.delete {
@@ -1022,6 +1031,7 @@ impl NvmeTier {
                 st.last_hlc = st.last_hlc.max(e.hlc_ts);
             } else {
                 validate(e.disk_slot, e.payload_len)?;
+                slot_seen_keys.entry(e.disk_slot).or_default().insert(e.key);
                 // Legacy V1 records carry hlc 0 and are resolved lazily from
                 // the final live index after all replay records finish.
                 let _ = apply_upsert(
@@ -1059,6 +1069,10 @@ impl NvmeTier {
                 st.last_hlc = st.last_hlc.max(op.hlc_ts);
             } else {
                 validate(op.disk_slot, op.payload_len)?;
+                slot_seen_keys
+                    .entry(op.disk_slot)
+                    .or_default()
+                    .insert(op.key);
                 let _ = apply_upsert(
                     &mut index,
                     &mut slot_keys,
@@ -1090,6 +1104,7 @@ impl NvmeTier {
                         expected_payload_len: payload_len,
                         max_payload_len: config.max_payload_len,
                         occupant: slot_keys.get(slot as usize).copied().flatten(),
+                        seen_keys: slot_seen_keys.get(&slot),
                     },
                     scratch,
                 )?,
@@ -1127,6 +1142,7 @@ impl NvmeTier {
                     expected_payload_len: payload_len,
                     max_payload_len: config.max_payload_len,
                     occupant: slot_keys.get(slot as usize).copied().flatten(),
+                    seen_keys: slot_seen_keys.get(&slot),
                 },
                 scratch,
             )?
@@ -4335,5 +4351,88 @@ mod tests {
                 .unwrap_or_else(|| panic!("{case}: corrupt legacy delete slot must fail closed"));
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{case}");
         }
+    }
+
+    #[test]
+    fn v1_legacy_delete_reused_then_deleted_slot_reopen_and_foreign_fails_closed() {
+        let a_key = BlockKey::new(0x31, 0x42);
+        let b_key = BlockKey::new(0x53, 0x64);
+        let foreign_key = BlockKey::new(0x95, 0x86);
+        let a_payload = sample_payload(3);
+        let b_payload = sample_payload(4);
+        let foreign_payload = sample_payload(5);
+
+        let write_sidecars = |cfg: &NvmeConfig| {
+            let mut snap = Vec::new();
+            snap.extend_from_slice(&0x444B_5653u32.to_le_bytes());
+            snap.extend_from_slice(&1u32.to_le_bytes());
+            snap.extend_from_slice(&1u64.to_le_bytes());
+            snap.extend_from_slice(&1u32.to_le_bytes());
+            snap.extend_from_slice(&a_key.lo.to_le_bytes());
+            snap.extend_from_slice(&a_key.hi.to_le_bytes());
+            snap.extend_from_slice(&0u32.to_le_bytes());
+            snap.extend_from_slice(&(a_payload.len() as u32).to_le_bytes());
+            let crc = directkv_sys::crc32c_hw(&snap);
+            snap.extend_from_slice(&crc.to_le_bytes());
+            let mut log = Vec::new();
+            for (seq, key, len, del) in [
+                (2u64, a_key, 0u32, 1u32),
+                (3, b_key, b_payload.len() as u32, 0),
+                (4, b_key, 0u32, 1u32),
+            ] {
+                let mut rec = Vec::with_capacity(44);
+                rec.extend_from_slice(&0x444B_564Cu32.to_le_bytes());
+                rec.extend_from_slice(&seq.to_le_bytes());
+                rec.extend_from_slice(&key.lo.to_le_bytes());
+                rec.extend_from_slice(&key.hi.to_le_bytes());
+                rec.extend_from_slice(&0u32.to_le_bytes());
+                rec.extend_from_slice(&len.to_le_bytes());
+                rec.extend_from_slice(&del.to_le_bytes());
+                let crc = directkv_sys::crc32c_hw(&rec);
+                rec.extend_from_slice(&crc.to_le_bytes());
+                log.extend_from_slice(&rec);
+            }
+            std::fs::write(crate::index_log::snapshot_path_for(&cfg.path), &snap).unwrap();
+            std::fs::write(crate::index_log::log_path_for(&cfg.path), &log).unwrap();
+        };
+
+        // Disk slot 0 holds B's valid header: B occupied slot 0 during replay
+        // and was then deleted, so both legacy deletes must open cleanly.
+        let (dir, _guard) = unique_dir("v1-delete-reuse-deleted");
+        let cfg = small_cfg(dir.join("node.slab"), 4, 0);
+        {
+            let tier = NvmeTier::open(cfg.clone()).unwrap();
+            tier.write_batch(&[batch_item(b_key, &b_payload, 888)])
+                .unwrap();
+        }
+        write_sidecars(&cfg);
+        let tier = NvmeTier::open(cfg).expect("reused-then-deleted slot must open cleanly");
+        assert!(!tier.contains(a_key));
+        assert!(!tier.contains(b_key));
+        let (_, last_hlc, tomb) = tier
+            .recovered_key_states()
+            .into_iter()
+            .find(|(k, _, _)| *k == b_key)
+            .expect("deleted reused-slot key state recovered");
+        assert_eq!(
+            last_hlc, 888,
+            "B legacy delete must recover disk header HLC"
+        );
+        assert_eq!(tomb, Some(888));
+
+        // A valid foreign header whose key never occupied slot 0 during replay
+        // must still fail closed as corruption.
+        let (dir2, _guard2) = unique_dir("v1-delete-foreign-valid");
+        let cfg2 = small_cfg(dir2.join("node.slab"), 4, 0);
+        {
+            let tier = NvmeTier::open(cfg2.clone()).unwrap();
+            tier.write_batch(&[batch_item(foreign_key, &foreign_payload, 999)])
+                .unwrap();
+        }
+        write_sidecars(&cfg2);
+        let err = NvmeTier::open(cfg2)
+            .err()
+            .expect("unknown foreign key in reused deleted slot must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
