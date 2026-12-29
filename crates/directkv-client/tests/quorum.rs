@@ -394,24 +394,26 @@ fn quorum_read_does_not_resurrect_deleted_key_after_tombstone_gc_pruning() {
     assert_eq!(tomb_node.storage.tombstone_ts(key), None);
     assert!(tomb_node.storage.gc_floor_hlc() >= tomb_ts);
 
-    // After pruning, the replica reports no exact per-key tombstone. The
-    // global GC floor must NOT be treated as a tombstone for this key: the
-    // live value on the other replica wins, and its repair put is rejected as
-    // Stale by the pruned replica's newer floor, so the read fails closed
-    // instead of deleting/resurrecting anything destructively.
+    // After pruning the volatile KeyState, the exact per-key tombstone must
+    // still be reported (preserved across GC / durable LWW) so the tombstone
+    // wins cleanly without resurrecting the old value on the stale replica and
+    // without failing the already-established quorum read.
+    assert_eq!(tomb_node.storage.exact_tombstone_hlc(key), tomb_ts);
     let mut out = vec![0xAAu8; 16];
-    let res = client.get_quorum_with_repair(key, &mut out);
+    let res = client
+        .get_quorum_with_repair(key, &mut out)
+        .expect("quorum read must not fail on a pruned in-memory tombstone");
     assert!(
-        res.is_err(),
-        "repair rejected at replica GC floor must fail closed, got {res:?}"
+        res.is_none(),
+        "deleted key after tombstone GC pruning must return Ok(None), got {res:?}"
     );
+    assert!(out.is_empty());
     let mut probe = Vec::new();
     assert!(
-        stale_node.storage.get(key, &mut probe).unwrap().is_some(),
-        "live value on healthy replica must not be deleted via synthetic floor"
+        stale_node.storage.get(key, &mut probe).unwrap().is_none(),
+        "stale replica must be delete-repaired, not left resurrectable"
     );
-    assert_eq!(probe, old_payload);
-    assert_eq!(stale_node.storage.tombstone_ts(key), None);
+    assert_eq!(stale_node.storage.tombstone_ts(key), Some(tomb_ts));
     assert_eq!(tomb_node.storage.tombstone_ts(key), None);
     client.shutdown();
 }
@@ -475,15 +477,12 @@ fn audit99_unrelated_gc_floor_does_not_delete_live_key_on_other_replica() {
     assert_eq!(gc_node.storage.tombstone_ts(other), None);
 
     let mut out = vec![0xAAu8; 16];
-    let res = client.get_quorum_with_repair(key, &mut out);
-    assert!(
-        !matches!(res, Ok(None)),
-        "unrelated replica GC floor must never turn live K into a tombstone: {res:?}"
-    );
-    assert!(
-        res.is_err(),
-        "repair put rejected as Stale by B's floor must fail closed: {res:?}"
-    );
+    let res = client
+        .get_quorum_with_repair(key, &mut out)
+        .expect("unrelated replica GC floor must not fail an established quorum read")
+        .expect("live value on replica A must be returned");
+    assert_eq!(out, payload);
+    assert_eq!(res.hlc_ts, 100);
 
     // K must remain live on replica A, with no delete/tombstone issued.
     let mut probe = Vec::new();

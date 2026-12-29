@@ -368,6 +368,14 @@ fn handle_connection(
                         }
                         Ok(_) => {
                             resp.status = DataStatus::Stale as u16;
+                            // Report the target's exact per-key authoritative
+                            // HLC (0 only when rejected solely by the global
+                            // GC floor on an absent key with no per-key
+                            // tombstone/state). This lets quorum read-repair
+                            // skip best-effort floor rejections without
+                            // failing an established read, while still failing
+                            // closed on genuine per-key conflicts/tombstones.
+                            resp.hlc_ts = storage.put_rejection_hlc(key);
                         }
                         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                             resp.status = DataStatus::CrcMismatch as u16;
@@ -771,6 +779,10 @@ mod tests {
             DataStatus::Stale,
             "stale put must report explicit Stale status, not Ok"
         );
+        assert_eq!(
+            reply.hlc_ts, high,
+            "Stale response must report the target's exact per-key conflict HLC"
+        );
         assert_eq!(reply.payload_len, 0);
         let (resp, body) = send_get(addr, key);
         assert_eq!(DataStatus::from_u16(resp.status), DataStatus::Ok);
@@ -786,6 +798,44 @@ mod tests {
             resp.hlc_ts, delete_ts,
             "NotFound response must carry durable tombstone HLC"
         );
+    }
+
+    #[test]
+    fn stale_put_rejected_only_by_unrelated_gc_floor_reports_zero_hlc() {
+        let mut cfg = NodeConfig::local_default(1, 8, 4096);
+        cfg.enable_shm_rdma = false;
+        cfg.try_mlock = false;
+        let node = DirectKvNode::start(cfg).unwrap();
+        let addr = node.data_server.local_addr;
+        let unrelated = BlockKey::from_bytes(79, b"server-unrelated-floor");
+        let absent = BlockKey::from_bytes(80, b"server-absent-key");
+        assert!(
+            node.storage
+                .put(unrelated, &[0x11u8; 64], None, 150)
+                .unwrap()
+                .applied
+        );
+        assert!(node.storage.delete(unrelated, 200).unwrap());
+        assert!(node.storage.gc_key_states_with_cap(0) >= 1);
+        assert_eq!(node.storage.gc_floor_hlc(), 200);
+
+        // Absent key rejected only by the global floor has no exact per-key
+        // state or tombstone: Stale must carry hlc_ts == 0 so quorum repair
+        // can treat it as a best-effort skip.
+        let reply = send_put(addr, absent, 100, &[0x22u8; 64]);
+        assert_eq!(DataStatus::from_u16(reply.status), DataStatus::Stale);
+        assert_eq!(
+            reply.hlc_ts, 0,
+            "floor-only stale rejection must not report a synthetic per-key HLC"
+        );
+
+        // An absent key rejected by an exact retained tombstone reports that
+        // tombstone HLC (genuine conflict).
+        let tomb_key = BlockKey::from_bytes(81, b"server-tomb-key");
+        assert!(!node.storage.delete(tomb_key, 300).unwrap());
+        let reply = send_put(addr, tomb_key, 250, &[0x33u8; 64]);
+        assert_eq!(DataStatus::from_u16(reply.status), DataStatus::Stale);
+        assert_eq!(reply.hlc_ts, 300);
     }
 
     #[test]

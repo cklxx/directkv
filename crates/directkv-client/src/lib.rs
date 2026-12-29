@@ -124,9 +124,11 @@ fn rdma_read_with_retry(
     outcome
 }
 
-/// Whether a peer-supplied HLC is structurally valid: either `0` (reserved
-/// for "no exact tombstone" on `NotFound`) or a real mutation HLC strictly
-/// below the reserved `u64::MAX - 1` / `u64::MAX` sentinel range.
+/// Whether a peer-supplied `NotFound` HLC is structurally valid: either `0`
+/// (no exact per-key tombstone retained) or a real mutation HLC strictly
+/// below the reserved `u64::MAX - 1` / `u64::MAX` sentinel range. `Ok` /
+/// RDMA-hit values must use `directkv_storage::valid_mutation_hlc` instead,
+/// since a live value may never carry HLC 0.
 #[inline]
 fn valid_peer_hlc(hlc_ts: u64) -> bool {
     hlc_ts == 0 || directkv_storage::valid_mutation_hlc(hlc_ts)
@@ -156,9 +158,9 @@ fn rdma_outcome_hit(outcome: SlabReadOutcome, node_id: u32) -> Option<(u32, Clie
         } => (slot_idx, len, crc32c, hlc_ts, ReadPath::OneHopRdmaAssocDir),
         _ => return None,
     };
-    if !valid_peer_hlc(hlc_ts) {
-        // Treat a sentinel/invalid slab HLC as a malformed replica response
-        // and drop it instead of returning or caching it.
+    if !directkv_storage::valid_mutation_hlc(hlc_ts) {
+        // Treat a zero/sentinel/invalid slab HLC as a malformed replica
+        // response and drop it instead of returning or caching it.
         return None;
     }
     Some((
@@ -719,7 +721,7 @@ impl DirectKvClient {
             let req_id = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
             match self.tcp.rpc_get(addr, req_id, key, out_buf) {
                 Ok(resp) if DataStatus::from_u16(resp.status) == DataStatus::Ok => {
-                    if !valid_peer_hlc(resp.hlc_ts) {
+                    if !directkv_storage::valid_mutation_hlc(resp.hlc_ts) {
                         last_err = Some(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!(
@@ -730,7 +732,10 @@ impl DirectKvClient {
                         continue; // Malformed replica response -> failover.
                     }
                     let crc = crc32c_hw(out_buf);
-                    if resp.payload_crc32c != 0 && crc != resp.payload_crc32c {
+                    // Always compare: an empty payload has crc32c == 0, but a
+                    // forged 0 on non-empty payload must never bypass the
+                    // end-to-end integrity check.
+                    if crc != resp.payload_crc32c {
                         last_err = Some(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!("replica {} returned payload CRC mismatch", node_id),
@@ -863,9 +868,11 @@ impl DirectKvClient {
             let req_id = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
             if let Ok(resp) = self.tcp.rpc_get(desc.data_addr, req_id, key, &mut tmp) {
                 match DataStatus::from_u16(resp.status) {
-                    DataStatus::Ok if valid_peer_hlc(resp.hlc_ts) => {
+                    DataStatus::Ok if directkv_storage::valid_mutation_hlc(resp.hlc_ts) => {
                         let crc = crc32c_hw(&tmp);
-                        if resp.payload_crc32c == 0 || crc == resp.payload_crc32c {
+                        // Unconditional CRC check (empty payload legitimately
+                        // hashes to 0; forged 0 on non-empty data is rejected).
+                        if crc == resp.payload_crc32c {
                             self.put_hint(key, node_id, resp.slot_idx);
                             let res = ClientReadResult {
                                 len: tmp.len(),
@@ -918,31 +925,28 @@ impl DirectKvClient {
             ));
         }
 
-        // Newest state wins across BOTH values and exact tombstones; a
-        // tombstone beats a value at the exact same HLC, and a value beats a
-        // tombstone-less missing response at the same HLC.
+        // Newest state wins across BOTH values and exact tombstones using an
+        // explicit order-independent rank: tombstone (2) > value (1) >
+        // tombstone-less missing (0), comparing `(hlc_ts, rank)` so a
+        // tombstone always beats a value at the exact same HLC regardless of
+        // replica response order.
+        let rank = |r: &ReplicaResp| -> u8 {
+            if r.tombstone {
+                2
+            } else if r.result.is_some() {
+                1
+            } else {
+                0
+            }
+        };
         let mut best_idx: Option<usize> = None;
-        let mut stale_idx: Vec<usize> = Vec::new();
         for (i, r) in responses.iter().enumerate() {
             match best_idx {
                 None => best_idx = Some(i),
                 Some(b) => {
                     let cur = &responses[b];
-                    let cand_newer = r.hlc_ts > cur.hlc_ts
-                        || (r.hlc_ts == cur.hlc_ts
-                            && ((r.tombstone && !cur.tombstone)
-                                || (r.result.is_some() && cur.result.is_none())));
-                    if cand_newer {
-                        stale_idx.push(b);
+                    if (r.hlc_ts, rank(r)) > (cur.hlc_ts, rank(cur)) {
                         best_idx = Some(i);
-                    } else {
-                        let cur_newer = cur.hlc_ts > r.hlc_ts
-                            || (cur.hlc_ts == r.hlc_ts
-                                && ((cur.tombstone && !r.tombstone)
-                                    || (cur.result.is_some() && r.result.is_none())));
-                        if cur_newer {
-                            stale_idx.push(i);
-                        }
                     }
                 }
             }
@@ -951,6 +955,13 @@ impl DirectKvClient {
         let Some(bi) = best_idx else {
             return Ok(None);
         };
+        let best_key = (responses[bi].hlc_ts, rank(&responses[bi]));
+        let stale_idx: Vec<usize> = responses
+            .iter()
+            .enumerate()
+            .filter(|&(i, r)| i != bi && (r.hlc_ts, rank(r)) < best_key)
+            .map(|(i, _)| i)
+            .collect();
         let best_hlc = responses[bi].hlc_ts;
         if responses[bi].tombstone {
             // Newest state is an exact per-key tombstone: repair strictly
@@ -986,9 +997,10 @@ impl DirectKvClient {
             let best_data = responses[bi].data.clone();
             let best_crc = responses[bi].crc;
             // Repair only replicas whose state is strictly older than best.
-            // If the target rejects the repair as Stale (e.g. its global GC
-            // floor is newer than the winning value's HLC), fail closed: never
-            // fall back to deleting the live value at a synthetic floor HLC.
+            // A Stale repair carrying `hlc_ts == 0` is a global-GC-floor-only
+            // rejection on an absent key (no exact per-key conflict/tombstone)
+            // and is a best-effort skip; a nonzero rejection HLC indicates an
+            // exact per-key tombstone/newer version and fails closed.
             if directkv_storage::valid_mutation_hlc(best_hlc) {
                 for &si in &stale_idx {
                     let target = &responses[si];
@@ -1003,13 +1015,24 @@ impl DirectKvClient {
                                 self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
                             }
                             DataStatus::Stale => {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!(
-                                        "read-repair put to replica {} rejected as stale at hlc {}",
-                                        target.node_id, best_hlc
-                                    ),
-                                ));
+                                if resp.hlc_ts == 0 {
+                                    // Rejected solely by the replica's global
+                                    // GC floor on a key with no retained
+                                    // per-key state/tombstone. The quorum
+                                    // read is already established: treat this
+                                    // repair as a best-effort skip instead of
+                                    // failing the read or deleting live data.
+                                } else {
+                                    // Exact per-key tombstone/newer version
+                                    // conflict: fail closed.
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!(
+                                            "read-repair put to replica {} rejected as stale (conflict hlc {}) at hlc {}",
+                                            target.node_id, resp.hlc_ts, best_hlc
+                                        ),
+                                    ));
+                                }
                             }
                             _ => {}
                         }
@@ -2429,6 +2452,28 @@ mod tests {
             };
             assert!(rdma_outcome_hit(assoc, 1).is_none());
         }
+        // Live values (Ok / RDMA hit) may never carry HLC 0.
+        for hit in [
+            SlabReadOutcome::HitPrimaryDirect {
+                slot_idx: 1,
+                slot_gen: 1,
+                len: 8,
+                crc32c: 0,
+                hlc_ts: 0,
+            },
+            SlabReadOutcome::HitAssociativeDir {
+                slot_idx: 1,
+                slot_gen: 1,
+                len: 8,
+                crc32c: 0,
+                hlc_ts: 0,
+            },
+        ] {
+            assert!(
+                rdma_outcome_hit(hit, 1).is_none(),
+                "RDMA hit with hlc_ts == 0 must be rejected"
+            );
+        }
         let ok = SlabReadOutcome::HitPrimaryDirect {
             slot_idx: 1,
             slot_gen: 1,
@@ -2440,8 +2485,20 @@ mod tests {
     }
 
     enum FakeGetReply {
-        Ok { data: Vec<u8>, hlc: u64 },
-        NotFound { hlc: u64 },
+        Ok {
+            data: Vec<u8>,
+            hlc: u64,
+        },
+        /// Reply with an explicitly forged CRC (used to prove forged 0 is
+        /// rejected rather than bypassing integrity checks).
+        OkWithRawCrc {
+            data: Vec<u8>,
+            hlc: u64,
+            crc: u32,
+        },
+        NotFound {
+            hlc: u64,
+        },
     }
 
     type FakeOps = Arc<std::sync::Mutex<Vec<(u8, u64)>>>;
@@ -2488,21 +2545,26 @@ mod tests {
                     }
                 }
                 let op = directkv_core::protocol::DataOp::from_u8(hdr.opcode).unwrap();
-                let (status, body, hlc): (u16, Vec<u8>, u64) = match (op, &reply) {
+                let (status, body, hlc, crc): (u16, Vec<u8>, u64, u32) = match (op, &reply) {
                     (directkv_core::protocol::DataOp::Get, FakeGetReply::Ok { data, hlc }) => {
-                        (DataStatus::Ok as u16, data.clone(), *hlc)
+                        let crc = crc32c_hw(data);
+                        (DataStatus::Ok as u16, data.clone(), *hlc, crc)
                     }
+                    (
+                        directkv_core::protocol::DataOp::Get,
+                        FakeGetReply::OkWithRawCrc { data, hlc, crc },
+                    ) => (DataStatus::Ok as u16, data.clone(), *hlc, *crc),
                     (directkv_core::protocol::DataOp::Get, FakeGetReply::NotFound { hlc }) => {
-                        (DataStatus::NotFound as u16, Vec::new(), *hlc)
+                        (DataStatus::NotFound as u16, Vec::new(), *hlc, 0)
                     }
-                    _ => (DataStatus::Ok as u16, Vec::new(), 0),
+                    _ => (DataStatus::Ok as u16, Vec::new(), 0, 0),
                 };
                 let mut resp = directkv_core::protocol::DataFrameHeader::new(
                     op,
                     hdr.req_id,
                     hdr.key(),
                     body.len() as u32,
-                    0,
+                    crc,
                     hlc,
                 );
                 resp.status = status;
@@ -2652,5 +2714,149 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         drop(client);
         h1.join().unwrap();
+    }
+
+    #[test]
+    fn forged_zero_payload_crc_is_rejected_but_empty_payload_passes() {
+        let ops: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (n1, h1) = spawn_fake_data_node(
+            1,
+            FakeGetReply::OkWithRawCrc {
+                data: vec![0xABu8; 32],
+                hlc: 7,
+                crc: 0,
+            },
+            ops,
+        );
+        let client = fake_quorum_client(vec![n1]);
+        let key = BlockKey::from_bytes(952, b"forged-zero-crc");
+        let mut out = Vec::new();
+        let err = client
+            .get(key, &mut out)
+            .expect_err("forged payload_crc32c=0 on non-empty body must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let mut out = Vec::new();
+        assert!(
+            client.get_quorum_with_repair(key, &mut out).is_err(),
+            "quorum read must reject forged zero CRC too"
+        );
+        drop(client);
+        h1.join().unwrap();
+
+        // Empty payload legitimately hashes to 0 and must still pass.
+        let ops: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (n1, h1) = spawn_fake_data_node(
+            1,
+            FakeGetReply::Ok {
+                data: Vec::new(),
+                hlc: 9,
+            },
+            ops,
+        );
+        let client = fake_quorum_client(vec![n1]);
+        let key = BlockKey::from_bytes(953, b"empty-crc-zero");
+        let mut out = vec![0xAAu8; 4];
+        let res = client
+            .get(key, &mut out)
+            .expect("empty payload with crc 0 passes")
+            .expect("value present");
+        assert_eq!(res.len, 0);
+        assert_eq!(res.crc32c, 0);
+        assert_eq!(res.hlc_ts, 9);
+        assert!(out.is_empty());
+        drop(client);
+        h1.join().unwrap();
+    }
+
+    #[test]
+    fn ok_response_with_zero_or_sentinel_hlc_is_rejected() {
+        for bad_hlc in [0u64, u64::MAX - 1, u64::MAX] {
+            let ops: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (n1, h1) = spawn_fake_data_node(
+                1,
+                FakeGetReply::Ok {
+                    data: vec![0x5Au8; 16],
+                    hlc: bad_hlc,
+                },
+                ops,
+            );
+            let client = fake_quorum_client(vec![n1]);
+            let key = BlockKey::from_bytes(954, b"ok-bad-hlc");
+            let mut out = Vec::new();
+            let err = client
+                .get(key, &mut out)
+                .expect_err("Ok response with invalid HLC must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            let mut out = Vec::new();
+            assert!(
+                client.get_quorum_with_repair(key, &mut out).is_err(),
+                "quorum Ok with hlc={bad_hlc} must be rejected"
+            );
+            drop(client);
+            h1.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn equal_hlc_tie_break_prefers_tombstone_in_both_replica_orders() {
+        let payload = vec![0x3Cu8; 48];
+        let ops1: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ops2: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (n1, h1) = spawn_fake_data_node(1, FakeGetReply::NotFound { hlc: 100 }, ops1.clone());
+        let (n2, h2) = spawn_fake_data_node(
+            2,
+            FakeGetReply::Ok {
+                data: payload,
+                hlc: 100,
+            },
+            ops2.clone(),
+        );
+        let client = fake_quorum_client(vec![n1, n2]);
+        let ring = client.ring_snapshot();
+        let mut tombstone_first = None;
+        let mut value_first = None;
+        for i in 0..512u64 {
+            let key = BlockKey::from_bytes(960, &i.to_le_bytes());
+            let replicas = ring.preference_list(key, 2);
+            assert_eq!(replicas.len, 2);
+            if replicas.ids[0] == 1 {
+                tombstone_first.get_or_insert(key);
+            } else {
+                value_first.get_or_insert(key);
+            }
+            if tombstone_first.is_some() && value_first.is_some() {
+                break;
+            }
+        }
+        let tombstone_first = tombstone_first.expect("found key with tombstone replica first");
+        let value_first = value_first.expect("found key with value replica first");
+
+        for (label, key) in [
+            ("[tombstone@H, value@H]", tombstone_first),
+            ("[value@H, tombstone@H]", value_first),
+        ] {
+            let mut out = vec![0xAAu8; 8];
+            let res = client
+                .get_quorum_with_repair(key, &mut out)
+                .unwrap_or_else(|e| panic!("{label} quorum read failed: {e}"));
+            assert!(
+                res.is_none(),
+                "{label}: tombstone must beat value at equal HLC"
+            );
+            assert!(out.is_empty(), "{label}: tombstone read returns None");
+        }
+        // Both stale value replicas were repaired with durable deletes at H.
+        let ops2 = ops2.lock().unwrap().clone();
+        let delete_repairs = ops2
+            .iter()
+            .filter(|&&(op, hlc)| op == directkv_core::protocol::DataOp::Delete as u8 && hlc == 100)
+            .count();
+        assert_eq!(
+            delete_repairs, 2,
+            "both equal-HLC orders must delete-repair the stale value replica: {ops2:?}"
+        );
+        drop(client);
+        h1.join().unwrap();
+        h2.join().unwrap();
     }
 }

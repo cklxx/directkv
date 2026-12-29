@@ -136,6 +136,8 @@ struct DkvIbContext {
 extern "C" {
 
 int dkv_rdma_probe_devices(DkvRdmaDeviceInfo* out_devs, int max_devs) {
+    if (!out_devs && max_devs > 0) return -EINVAL;
+    if (max_devs < 0) max_devs = 0;
     auto& api = verbs_api();
     if (!api.init()) {
         return -ENOENT;
@@ -164,6 +166,7 @@ int dkv_rdma_probe_devices(DkvRdmaDeviceInfo* out_devs, int max_devs) {
 }
 
 DkvIbContext* dkv_rdma_open_and_reg(int dev_index, void* addr, size_t len, uint32_t* out_lkey, uint32_t* out_rkey) {
+    if (!addr || len == 0) return nullptr;
     auto& api = verbs_api();
     if (!api.init()) return nullptr;
 

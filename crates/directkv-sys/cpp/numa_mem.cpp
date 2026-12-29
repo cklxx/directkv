@@ -166,12 +166,11 @@ int dkv_attach_shm_arena(const char* shm_name, size_t len, int writable, DkvMemR
         return -e;
     }
 
-    madvise(ptr, aligned, MADV_HUGEPAGE);
+    out->is_hugepage = (madvise(ptr, aligned, MADV_HUGEPAGE) == 0) ? 1 : 0;
 
     out->ptr = ptr;
     out->len = aligned;
     out->shm_fd = fd;
-    out->is_hugepage = 1;
     return 0;
 }
 
