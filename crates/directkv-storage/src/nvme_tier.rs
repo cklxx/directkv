@@ -9,7 +9,7 @@
 //! - Upsert records carry `hlc_ts`; delete records persist durable tombstone markers.
 //! - Index/slot/header mismatches fail closed as `InvalidData` corruption.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::io;
 use std::path::PathBuf;
@@ -213,8 +213,66 @@ struct RingWorker {
     dma_pool: OwnedMemRegion,
     batch_cap: usize,
     free_slots: Vec<usize>,
+    in_free_list: Vec<bool>,
     slot_age: Vec<u64>,
+    write_order: VecDeque<(usize, u64)>,
     age_clock: u64,
+}
+
+impl RingWorker {
+    fn pop_free_slot(&mut self) -> Option<usize> {
+        let slot = self.free_slots.pop()?;
+        if slot < self.in_free_list.len() {
+            self.in_free_list[slot] = false;
+        }
+        Some(slot)
+    }
+
+    fn release_slot(&mut self, slot: usize) {
+        if slot < self.slot_age.len() {
+            self.slot_age[slot] = 0;
+        }
+        if slot < self.in_free_list.len() && !self.in_free_list[slot] {
+            self.in_free_list[slot] = true;
+            self.free_slots.push(slot);
+        }
+    }
+
+    fn record_slot_written(&mut self, slot: usize) {
+        self.age_clock = self.age_clock.wrapping_add(1);
+        if self.age_clock == 0 {
+            self.age_clock = 1;
+        }
+        self.slot_age[slot] = self.age_clock;
+        self.write_order.push_back((slot, self.age_clock));
+        if self.write_order.len() > self.slot_age.len().saturating_mul(2) {
+            let slot_age = &self.slot_age;
+            self.write_order
+                .retain(|&(s, age)| age != 0 && s < slot_age.len() && slot_age[s] == age);
+        }
+    }
+
+    fn pop_oldest_occupied(
+        &mut self,
+        count: usize,
+        slot_keys: &[Option<BlockKey>],
+    ) -> Vec<(usize, u64)> {
+        let mut victims = Vec::with_capacity(count);
+        while victims.len() < count {
+            let Some((slot, age)) = self.write_order.pop_front() else {
+                break;
+            };
+            if age != 0
+                && slot < self.slot_age.len()
+                && self.slot_age[slot] == age
+                && slot < slot_keys.len()
+                && slot_keys[slot].is_some()
+            {
+                victims.push((slot, age));
+            }
+        }
+        victims
+    }
 }
 
 pub struct NvmeTier {
@@ -922,17 +980,26 @@ impl NvmeTier {
         }
         let _gc_pruned = apply_lww_gc(&mut lww, &gc_plan.keys_to_prune);
 
-        let mut free_slots: Vec<usize> = (0..config.num_slots)
-            .filter(|&slot| slot_keys[slot].is_none())
-            .collect();
-        free_slots.reverse(); // pop() yields ascending slot indices
+        let mut free_slots: Vec<usize> = Vec::with_capacity(config.num_slots);
+        let mut in_free_list = vec![false; config.num_slots];
+        for slot in (0..config.num_slots).rev() {
+            if slot_keys[slot].is_none() {
+                free_slots.push(slot); // pop() yields ascending slot indices
+                in_free_list[slot] = true;
+            }
+        }
 
         let mut slot_age = vec![0u64; config.num_slots];
+        let mut write_order = VecDeque::with_capacity(config.num_slots);
         let mut age_clock = 0u64;
-        for slot in 0..config.num_slots {
-            if slot_keys[slot].is_some() {
+        for (slot, key_opt) in slot_keys.iter().enumerate() {
+            if key_opt.is_some() {
                 age_clock = age_clock.wrapping_add(1);
+                if age_clock == 0 {
+                    age_clock = 1;
+                }
                 slot_age[slot] = age_clock;
+                write_order.push_back((slot, age_clock));
             }
         }
 
@@ -953,7 +1020,9 @@ impl NvmeTier {
                 dma_pool,
                 batch_cap: geom.batch_cap,
                 free_slots,
+                in_free_list,
                 slot_age,
+                write_order,
                 age_clock,
             }),
             index: RwLock::new(index),
@@ -1290,6 +1359,9 @@ impl NvmeTier {
             return Ok(());
         }
 
+        // Lock order across all paths: log -> lww -> worker -> index -> slot_keys.
+        // Release `worker` before `fdatasync` and WAL `fsync` so concurrent L2
+        // reads never stall on disk sync.
         let mut cursor = 0usize;
         while cursor < accepted.len() {
             let mut guard = self.worker.lock();
@@ -1300,8 +1372,102 @@ impl NvmeTier {
             let chunk_len = cap.min(accepted.len() - cursor);
             let chunk = &accepted[cursor..cursor + chunk_len];
 
-            // 1. Prepare DMA buffers + validate ingress CRCs BEFORE mutating
-            //    any slot/free-list/WAL state.
+            // 1. Plan explicit free slots or oldest live victims via the O(1)
+            //    FIFO `write_order` queue. If evictions are needed, pre-check
+            //    ingress CRCs BEFORE writing eviction WAL records and drop
+            //    `worker` during the eviction WAL fsync.
+            let free_take = chunk_len.min(guard.free_slots.len());
+            let evict_needed = chunk_len - free_take;
+            let mut victim_info: Vec<(usize, BlockKey, u64)> = Vec::new();
+            if evict_needed > 0 {
+                for &(_, item) in chunk {
+                    if directkv_sys::crc32c_hw(item.payload) != item.payload_crc32c {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "nvme ingress CRC mismatch",
+                        ));
+                    }
+                }
+                let popped = {
+                    let slot_keys = self.slot_keys.lock();
+                    guard.pop_oldest_occupied(evict_needed, &slot_keys)
+                };
+                if popped.len() < evict_needed {
+                    for &(slot, age) in popped.iter().rev() {
+                        guard.write_order.push_front((slot, age));
+                    }
+                    return Err(io::Error::other("nvme ring has insufficient slots"));
+                }
+                victim_info.reserve(evict_needed);
+                {
+                    let idx = self.index.read();
+                    let slot_keys = self.slot_keys.lock();
+                    for &(slot, _) in &popped {
+                        let Some(old_key) = slot_keys[slot] else {
+                            for &(s, a) in popped.iter().rev() {
+                                guard.write_order.push_front((s, a));
+                            }
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "nvme slot free-list corruption",
+                            ));
+                        };
+                        let Some(entry) = idx
+                            .get(&old_key)
+                            .copied()
+                            .filter(|e| e.disk_slot as usize == slot)
+                        else {
+                            for &(s, a) in popped.iter().rev() {
+                                guard.write_order.push_front((s, a));
+                            }
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "nvme index/slot mismatch",
+                            ));
+                        };
+                        victim_info.push((slot, old_key, entry.hlc_ts));
+                    }
+                }
+                // Release `worker` during durable eviction WAL fsync.
+                drop(guard);
+                let mut evict_records: Vec<IndexRecord> = victim_info
+                    .iter()
+                    .map(|(_, key, hlc)| IndexRecord::evict_hlc(0, *key, *hlc))
+                    .collect();
+                if let Err(e) = log.append_batch(&mut evict_records) {
+                    let mut guard = self.worker.lock();
+                    for &(slot, age) in popped.iter().rev() {
+                        guard.write_order.push_front((slot, age));
+                    }
+                    return Err(e);
+                }
+                guard = self.worker.lock();
+                if self.io_dead.load(Ordering::Acquire) {
+                    // Eviction WAL already committed: reflect it in memory before failing.
+                    let mut idx_map = self.index.write();
+                    let mut slot_keys = self.slot_keys.lock();
+                    for &(slot, old_key, old_hlc) in &victim_info {
+                        if idx_map
+                            .get(&old_key)
+                            .is_some_and(|e| e.disk_slot as usize == slot)
+                        {
+                            idx_map.remove(&old_key);
+                        }
+                        if slot_keys[slot] == Some(old_key) {
+                            slot_keys[slot] = None;
+                        }
+                        let st = lww.entry(old_key).or_default();
+                        st.last_hlc = st.last_hlc.max(old_hlc);
+                        guard.release_slot(slot);
+                    }
+                    self.slot_evictions
+                        .fetch_add(victim_info.len() as u64, Ordering::Relaxed);
+                    return Err(Self::io_dead_error());
+                }
+            }
+
+            // 2. Prepare DMA buffers + validate ingress CRCs BEFORE mutating
+            //    any slot/free-list state.
             let mut io_lens = Vec::with_capacity(chunk_len);
             for (i, &(_, item)) in chunk.iter().enumerate() {
                 let buf_ptr = unsafe { guard.dma_pool.as_mut_ptr().add(i * self.slot_bytes) };
@@ -1339,60 +1505,9 @@ impl NvmeTier {
                 io_lens.push(io_len);
             }
 
-            // 2. Allocate explicit free slots, or durably evict the oldest
-            //    live occupants for the remainder before overwriting them.
-            let free_take = chunk_len.min(guard.free_slots.len());
-            let evict_needed = chunk_len - free_take;
-            let mut victim_slots: Vec<usize> = Vec::with_capacity(evict_needed);
-            let mut victim_info: Vec<(usize, BlockKey, u64)> = Vec::with_capacity(evict_needed);
-            if evict_needed > 0 {
-                let occupied: Vec<(u64, usize)> = {
-                    let slot_keys = self.slot_keys.lock();
-                    let mut occupied: Vec<(u64, usize)> = (0..self.config.num_slots)
-                        .filter(|&s| slot_keys[s].is_some())
-                        .map(|s| (guard.slot_age[s], s))
-                        .collect();
-                    occupied.sort_unstable();
-                    occupied
-                };
-                if occupied.len() < evict_needed {
-                    return Err(io::Error::other("nvme ring has insufficient slots"));
-                }
-                for &(_, slot) in occupied.iter().take(evict_needed) {
-                    victim_slots.push(slot);
-                }
-                {
-                    let idx = self.index.read();
-                    let slot_keys = self.slot_keys.lock();
-                    for &slot in &victim_slots {
-                        let Some(old_key) = slot_keys[slot] else {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "nvme slot free-list corruption",
-                            ));
-                        };
-                        let entry = idx
-                            .get(&old_key)
-                            .copied()
-                            .filter(|e| e.disk_slot as usize == slot)
-                            .ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "nvme index/slot mismatch",
-                                )
-                            })?;
-                        victim_info.push((slot, old_key, entry.hlc_ts));
-                    }
-                }
-            }
+            // Commit eviction accounting in memory while holding `worker` so
+            // no concurrent `read_one` can read a victim slot being overwritten.
             if !victim_info.is_empty() {
-                let mut evict_records: Vec<IndexRecord> = victim_info
-                    .iter()
-                    .map(|(_, key, hlc)| IndexRecord::evict_hlc(0, *key, *hlc))
-                    .collect();
-                // Durable eviction intent BEFORE any slab overwrite.
-                log.append_batch(&mut evict_records)?;
-                // Commit eviction accounting in memory only after WAL success.
                 {
                     let mut idx_map = self.index.write();
                     let mut slot_keys = self.slot_keys.lock();
@@ -1416,13 +1531,13 @@ impl NvmeTier {
 
             let mut assigned_slots = Vec::with_capacity(chunk_len);
             for _ in 0..free_take {
-                assigned_slots.push(guard.free_slots.pop().ok_or_else(|| {
+                assigned_slots.push(guard.pop_free_slot().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "nvme free-list underflow")
                 })?);
             }
-            assigned_slots.extend(victim_slots.iter().copied());
+            assigned_slots.extend(victim_info.iter().map(|&(slot, _, _)| slot));
 
-            // 3. Submit the O_DIRECT write batch.
+            // 3. Submit the O_DIRECT write batch via io_uring.
             let mut reqs = Vec::with_capacity(chunk_len);
             for i in 0..chunk_len {
                 let buf_ptr = unsafe { guard.dma_pool.as_mut_ptr().add(i * self.slot_bytes) };
@@ -1439,12 +1554,7 @@ impl NvmeTier {
             let mut cqes = vec![DkvIoCqe::default(); reqs.len()];
             let rollback_slots = |guard: &mut RingWorker| {
                 for &slot in &assigned_slots {
-                    if !guard.free_slots.contains(&slot) {
-                        guard.free_slots.push(slot);
-                    }
-                    if slot < guard.slot_age.len() {
-                        guard.slot_age[slot] = 0;
-                    }
+                    guard.release_slot(slot);
                 }
             };
             let submit_res = unsafe {
@@ -1490,10 +1600,15 @@ impl NvmeTier {
                 return Err(e);
             }
 
+            // Release `worker` BEFORE `fdatasync` + WAL `fsync` so concurrent
+            // L2 reads can proceed without waiting on disk sync.
+            drop(guard);
+
             // 3b. Flush the completed slot writes to stable storage BEFORE the
             //     WAL upsert records commit, so an acknowledged write can never
             //     reference slab bytes that are lost on power failure.
             if let Err(e) = self.sync_slab_data() {
+                let mut guard = self.worker.lock();
                 rollback_slots(&mut guard);
                 self.mark_io_dead();
                 return Err(e);
@@ -1514,13 +1629,15 @@ impl NvmeTier {
                 })
                 .collect();
             if let Err(e) = log.append_batch(&mut records) {
+                let mut guard = self.worker.lock();
                 rollback_slots(&mut guard);
                 return Err(e);
             }
 
             // 5. Publish committed state in memory.
-            let mut freed_slots = Vec::new();
             {
+                let mut guard = self.worker.lock();
+                let mut freed_slots = Vec::new();
                 let mut idx_map = self.index.write();
                 let mut slot_keys = self.slot_keys.lock();
                 for (i, rec) in records.iter().enumerate() {
@@ -1538,27 +1655,19 @@ impl NvmeTier {
                     let st = lww.entry(rec.key).or_default();
                     st.last_hlc = st.last_hlc.max(rec.hlc_ts);
                     st.tombstone_ts = None;
-                    guard.age_clock = guard.age_clock.wrapping_add(1);
-                    guard.slot_age[slot] = guard.age_clock;
+                    guard.record_slot_written(slot);
                     *written_total += 1;
                     settled[chunk[i].0] = true;
                     self.total_writes.fetch_add(1, Ordering::Relaxed);
                     self.total_bytes_written
                         .fetch_add(io_lens[i] as u64, Ordering::Relaxed);
                 }
-            }
-            for old_slot in freed_slots {
-                if old_slot < self.config.num_slots {
-                    let is_free = self.slot_keys.lock()[old_slot].is_none();
-                    if is_free && !guard.free_slots.contains(&old_slot) {
-                        guard.free_slots.push(old_slot);
-                    }
-                    if old_slot < guard.slot_age.len() {
-                        guard.slot_age[old_slot] = 0;
+                for old_slot in freed_slots {
+                    if old_slot < slot_keys.len() && slot_keys[old_slot].is_none() {
+                        guard.release_slot(old_slot);
                     }
                 }
             }
-            drop(guard);
             cursor += chunk_len;
         }
         let lww_cap = self.lww_gc_cap();
@@ -1589,6 +1698,11 @@ impl NvmeTier {
     pub fn read_one(&self, key: BlockKey, out_buf: &mut Vec<u8>) -> io::Result<Option<(u32, u64)>> {
         if self.io_dead.load(Ordering::Acquire) {
             return Err(Self::io_dead_error());
+        }
+        // Check `index.read()` BEFORE locking `worker` so L2 misses return
+        // immediately without blocking on concurrent disk I/O or syncs.
+        if !self.index.read().contains_key(&key) {
+            return Ok(None);
         }
         let mut guard = self.worker.lock();
         if self.io_dead.load(Ordering::Acquire) {
@@ -1648,113 +1762,25 @@ impl NvmeTier {
         Ok(Some((computed_crc, hlc_ts)))
     }
 
-    /// Zero-alloc high-throughput batched NVMe `io_uring` read + hardware CRC32C verification.
-    /// Reuses a single caller-supplied scratch buffer (or calls `on_block`) to avoid per-block heap faults.
-    pub fn read_batch_verify(
+    fn read_batch_with(
         &self,
         keys: &[BlockKey],
-        scratch: &mut Vec<u8>,
-    ) -> io::Result<(usize, u64)> {
+        mut on_block: impl FnMut(usize, BlockKey, NvmeIndexEntry, usize, *mut u8) -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.io_dead.load(Ordering::Acquire) {
             return Err(Self::io_dead_error());
         }
-        let mut guard = self.worker.lock();
-        if self.io_dead.load(Ordering::Acquire) {
-            return Err(Self::io_dead_error());
+        if keys.is_empty() {
+            return Ok(());
         }
-        let locs: Vec<Option<NvmeIndexEntry>> = {
+        // Fast path: if every key is absent from the index, return immediately
+        // without blocking on `worker`.
+        {
             let idx = self.index.read();
-            keys.iter().map(|k| idx.get(k).copied()).collect()
-        };
-        let cap = guard.batch_cap;
-        let mut cursor = 0usize;
-        let mut verified_count = 0usize;
-        let mut xor_crcs = 0u64;
-
-        while cursor < keys.len() {
-            let mut reqs = Vec::with_capacity(cap);
-            let mut map_back = Vec::with_capacity(cap);
-
-            while cursor < keys.len() && reqs.len() < cap {
-                if let Some(loc) = locs[cursor] {
-                    let slot_i = reqs.len();
-                    let buf_ptr =
-                        unsafe { guard.dma_pool.as_mut_ptr().add(slot_i * self.slot_bytes) };
-                    let io_len = align_up(DISK_HEADER_OFFSET + loc.payload_len as usize, 4096);
-                    reqs.push(DkvIoReq {
-                        user_data: slot_i as u64,
-                        fd: self.fd,
-                        len: io_len as u32,
-                        offset: (loc.disk_slot as u64) * (self.slot_bytes as u64),
-                        buf: buf_ptr as *mut c_void,
-                        is_write: 0,
-                        pad: [0; 7],
-                    });
-                    map_back.push((keys[cursor], io_len, loc));
-                }
-                cursor += 1;
-            }
-
-            if reqs.is_empty() {
-                break;
-            }
-            let mut cqes = vec![DkvIoCqe::default(); reqs.len()];
-            let done = match submit_batch(&mut guard, &reqs, &mut cqes, |expected, got| {
-                io::Error::other(format!(
-                    "short io_uring read completion: expected {}, got {}",
-                    expected, got
-                ))
-            }) {
-                Ok(d) => d,
-                Err(e) => {
-                    self.mark_io_dead();
-                    return Err(e);
-                }
-            };
-            for cqe in &cqes[..done] {
-                if cqe.res < 0 {
-                    return Err(io::Error::from_raw_os_error(-cqe.res));
-                }
-                let slot_i = validate_cqe_user_data(cqe, map_back.len())?;
-                let (key, io_len, loc) = map_back[slot_i];
-                if (cqe.res as usize) != io_len {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        format!(
-                            "short io_uring batch read: expected {} bytes, got {}",
-                            io_len, cqe.res
-                        ),
-                    ));
-                }
-                let buf_ptr = unsafe { guard.dma_pool.as_mut_ptr().add(slot_i * self.slot_bytes) };
-                let (crc, _) = decode_verify_block(
-                    buf_ptr,
-                    key,
-                    loc.payload_len,
-                    loc.hlc_ts,
-                    io_len,
-                    self.config.max_payload_len,
-                    scratch,
-                    true,
-                    true,
-                )?;
-                verified_count += 1;
-                xor_crcs ^= crc as u64;
-                self.total_reads.fetch_add(1, Ordering::Relaxed);
-                self.total_bytes_read
-                    .fetch_add(io_len as u64, Ordering::Relaxed);
+            if keys.iter().all(|k| !idx.contains_key(k)) {
+                return Ok(());
             }
         }
-        Ok((verified_count, xor_crcs))
-    }
-
-    /// High-throughput batched NVMe `io_uring` read (saturates NVMe queue depth!).
-    #[allow(clippy::type_complexity)]
-    pub fn read_batch(&self, keys: &[BlockKey]) -> io::Result<Vec<Option<(Vec<u8>, u32)>>> {
-        if self.io_dead.load(Ordering::Acquire) {
-            return Err(Self::io_dead_error());
-        }
-        let mut results = vec![None; keys.len()];
         let mut guard = self.worker.lock();
         if self.io_dead.load(Ordering::Acquire) {
             return Err(Self::io_dead_error());
@@ -1822,24 +1848,63 @@ impl NvmeTier {
                     ));
                 }
                 let buf_ptr = unsafe { guard.dma_pool.as_mut_ptr().add(slot_i * self.slot_bytes) };
-                let mut out = Vec::new();
-                let (crc, _) = decode_verify_block(
-                    buf_ptr,
-                    key,
-                    loc.payload_len,
-                    loc.hlc_ts,
-                    io_len,
-                    self.config.max_payload_len,
-                    &mut out,
-                    false,
-                    true,
-                )?;
-                results[orig_idx] = Some((out, crc));
+                on_block(orig_idx, key, loc, io_len, buf_ptr)?;
                 self.total_reads.fetch_add(1, Ordering::Relaxed);
                 self.total_bytes_read
                     .fetch_add(io_len as u64, Ordering::Relaxed);
             }
         }
+        Ok(())
+    }
+
+    /// Zero-alloc high-throughput batched NVMe `io_uring` read + hardware CRC32C verification.
+    /// Reuses a single caller-supplied scratch buffer to avoid per-block heap faults.
+    pub fn read_batch_verify(
+        &self,
+        keys: &[BlockKey],
+        scratch: &mut Vec<u8>,
+    ) -> io::Result<(usize, u64)> {
+        let mut verified_count = 0usize;
+        let mut xor_crcs = 0u64;
+        self.read_batch_with(keys, |_orig_idx, key, loc, io_len, buf_ptr| {
+            let (crc, _) = decode_verify_block(
+                buf_ptr,
+                key,
+                loc.payload_len,
+                loc.hlc_ts,
+                io_len,
+                self.config.max_payload_len,
+                scratch,
+                true,
+                true,
+            )?;
+            verified_count += 1;
+            xor_crcs ^= crc as u64;
+            Ok(())
+        })?;
+        Ok((verified_count, xor_crcs))
+    }
+
+    /// High-throughput batched NVMe `io_uring` read (saturates NVMe queue depth!).
+    #[allow(clippy::type_complexity)]
+    pub fn read_batch(&self, keys: &[BlockKey]) -> io::Result<Vec<Option<(Vec<u8>, u32)>>> {
+        let mut results = vec![None; keys.len()];
+        self.read_batch_with(keys, |orig_idx, key, loc, io_len, buf_ptr| {
+            let mut out = Vec::new();
+            let (crc, _) = decode_verify_block(
+                buf_ptr,
+                key,
+                loc.payload_len,
+                loc.hlc_ts,
+                io_len,
+                self.config.max_payload_len,
+                &mut out,
+                false,
+                true,
+            )?;
+            results[orig_idx] = Some((out, crc));
+            Ok(())
+        })?;
         Ok(results)
     }
 
@@ -1867,11 +1932,10 @@ impl NvmeTier {
                 "delete hlc_ts must be valid (non-zero and not a reserved sentinel)",
             ));
         }
-        // Consistent lock order: log -> worker -> lww -> index -> slot_keys.
-        let mut guard = self.worker.lock();
-        if self.io_dead.load(Ordering::Acquire) {
-            return Err(Self::io_dead_error());
-        }
+        // Consistent lock order: log -> lww -> worker -> index -> slot_keys.
+        // Do NOT hold `worker` during WAL fsync; acquire `worker` briefly only
+        // after WAL commit when returning a freed slot so concurrent L2 reads
+        // never stall on delete commits.
         let mut lww = self.lww.lock();
         let floor_hlc = self.gc_floor_hlc.load(Ordering::Acquire);
         let stored_state = lww.get(&key).copied();
@@ -1896,25 +1960,22 @@ impl NvmeTier {
             log.append_batch(std::slice::from_mut(&mut rec))?;
         }
         let had_live = live_entry.is_some();
-        if let Some(entry) = self.index.write().remove(&key) {
-            let slot = entry.disk_slot as usize;
-            {
-                let mut slot_keys = self.slot_keys.lock();
-                if slot < slot_keys.len() && slot_keys[slot] == Some(key) {
-                    slot_keys[slot] = None;
+        if had_live {
+            let mut guard = self.worker.lock();
+            if let Some(entry) = self.index.write().remove(&key) {
+                let slot = entry.disk_slot as usize;
+                {
+                    let mut slot_keys = self.slot_keys.lock();
+                    if slot < slot_keys.len() && slot_keys[slot] == Some(key) {
+                        slot_keys[slot] = None;
+                    }
                 }
-            }
-            if slot < self.config.num_slots && !guard.free_slots.contains(&slot) {
-                guard.free_slots.push(slot);
-            }
-            if slot < guard.slot_age.len() {
-                guard.slot_age[slot] = 0;
+                guard.release_slot(slot);
             }
         }
         let st = lww.entry(key).or_default();
         st.last_hlc = st.last_hlc.max(hlc_ts);
         st.tombstone_ts = Some(st.tombstone_ts.map_or(hlc_ts, |t| t.max(hlc_ts)));
-        drop(guard);
         let lww_cap = self.lww_gc_cap();
         // Durable tombstone committed + in-memory index updated: do not turn a
         // post-commit GC-floor bookkeeping failure into Err, or StorageEngine
@@ -2701,27 +2762,40 @@ mod tests {
                     "unexpected error: {err}"
                 );
             } else {
+                // `delete_with_outcome` commits the WAL tombstone BEFORE
+                // acquiring `worker` to return the freed slot, so marking
+                // `io_dead` after WAL commit must still finish removing the
+                // key in memory (staying consistent with WAL), and any
+                // subsequent mutation fails closed.
                 let worker_guard = tier.worker.lock();
-                let handle =
-                    std::thread::spawn(move || runner.delete_with_outcome(k0, 20).map(|_| ()));
+                let handle = std::thread::spawn(move || runner.delete_with_outcome(k0, 20));
                 let deadline = Instant::now() + Duration::from_secs(2);
                 loop {
-                    if tier.log.try_lock().is_none() {
+                    if tier.lww.try_lock().is_none() {
                         break;
                     }
-                    assert!(Instant::now() < deadline, "deleter never reached log lock");
+                    assert!(Instant::now() < deadline, "deleter never reached lww lock");
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 tier.mark_io_dead();
                 drop(worker_guard);
-                let err = handle
+                let outcome = handle
                     .join()
                     .unwrap()
-                    .expect_err("lock-blocked delete must fail closed after mark_io_dead");
+                    .expect("WAL-committed delete must finish updating memory");
+                assert_eq!(outcome, NvmeDeleteOutcome::Deleted { had_live: true });
+                assert!(
+                    !tier.contains(k0),
+                    "WAL-committed delete must remove live index entry"
+                );
+                let err = tier
+                    .delete_with_outcome(k0, 30)
+                    .expect_err("subsequent delete must fail closed after mark_io_dead");
                 assert!(
                     err.to_string().contains("poisoned"),
                     "unexpected error: {err}"
                 );
+                continue;
             }
             assert!(tier.contains(k0), "poisoned delete must not remove key");
         }
@@ -3621,5 +3695,75 @@ mod tests {
             .read_batch_verify(&[key], &mut Vec::new())
             .expect_err("batch verify must reject hlc_ts bit-flip");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn l2_miss_reads_do_not_block_on_worker_lock() {
+        let (dir, _guard) = unique_dir("miss-nonblocking");
+        let tier = NvmeTier::open(small_cfg(dir.join("node.slab"), 4, 0)).unwrap();
+        let present = BlockKey::new(0x90, 1);
+        let missing = BlockKey::new(0x90, 2);
+        tier.write_batch(&[batch_item(present, &sample_payload(1), 10)])
+            .unwrap();
+
+        // Hold `worker` lock (simulating an in-flight io_uring op): L2 miss
+        // paths must return immediately via `index.read()` without blocking.
+        let _worker_guard = tier.worker.lock();
+        let mut buf = Vec::new();
+        assert!(tier.read_one(missing, &mut buf).unwrap().is_none());
+        assert_eq!(tier.read_batch(&[missing]).unwrap(), vec![None]);
+        assert_eq!(
+            tier.read_batch_verify(&[missing], &mut buf).unwrap(),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn fifo_write_order_and_in_free_list_handle_overwrite_delete_and_eviction() {
+        let (dir, _guard) = unique_dir("fifo-evict-queue");
+        let num_slots = 4;
+        let tier = NvmeTier::open(small_cfg(dir.join("node.slab"), num_slots, 0)).unwrap();
+
+        // Repeatedly overwrite and delete to generate stale write_order entries
+        // and verify bounded queue compaction + O(1) free-list dedupe.
+        let k_churn = BlockKey::new(0xA0, 1);
+        for round in 1..=20u64 {
+            tier.write_batch(&[batch_item(k_churn, &sample_payload(round as u8), round)])
+                .unwrap();
+        }
+        assert_eq!(
+            tier.delete_with_outcome(k_churn, 100).unwrap(),
+            NvmeDeleteOutcome::Deleted { had_live: true }
+        );
+        {
+            let guard = tier.worker.lock();
+            assert_eq!(guard.free_slots.len(), num_slots);
+            assert!(guard.in_free_list.iter().all(|&b| b));
+            assert!(
+                guard.write_order.len() <= num_slots * 2,
+                "write_order queue must stay bounded by compaction"
+            );
+        }
+
+        // Fill all 4 slots in deterministic order k0..k3, then write k4..k5:
+        // FIFO eviction must evict k0 and k1 first while keeping k2..k5.
+        let keys: Vec<BlockKey> = (0..6u64).map(|i| BlockKey::new(0xA1, i)).collect();
+        for (i, &k) in keys[..4].iter().enumerate() {
+            tier.write_batch(&[batch_item(k, &sample_payload(i as u8), 200 + i as u64)])
+                .unwrap();
+        }
+        tier.write_batch(&[
+            batch_item(keys[4], &sample_payload(4), 204),
+            batch_item(keys[5], &sample_payload(5), 205),
+        ])
+        .unwrap();
+        assert!(!tier.contains(keys[0]));
+        assert!(!tier.contains(keys[1]));
+        for (i, &k) in keys[2..6].iter().enumerate() {
+            let mut buf = Vec::new();
+            let (_, hlc) = tier.read_one(k, &mut buf).unwrap().expect("live key");
+            assert_eq!(buf, sample_payload((i + 2) as u8));
+            assert_eq!(hlc, 202 + i as u64);
+        }
     }
 }
