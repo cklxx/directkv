@@ -14,7 +14,7 @@ fn near_future_hlc() -> u64 {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos() as u64;
-    now_ns.saturating_add(60 * 1_000_000_000)
+    now_ns.saturating_add(directkv_core::protocol::MAX_HLC_OBSERVE_SKEW_NS - 5 * 1_000_000_000)
 }
 
 fn start_node(node_id: u32, seeds: Vec<SocketAddr>) -> DirectKvNode {

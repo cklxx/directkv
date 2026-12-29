@@ -110,6 +110,11 @@ impl RateWindow {
             false
         }
     }
+
+    /// Non-consuming check whether a token is available in this window.
+    fn has_budget(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.window_start) >= RATE_WINDOW || self.count < self.limit
+    }
 }
 
 struct SourceRate {
@@ -296,21 +301,30 @@ impl GossipState {
     ) -> Vec<NodeDescriptor> {
         let mut out = Vec::with_capacity(members.len());
         let mut seen_unknown: HashSet<u32> = HashSet::new();
+        let mut seen_endpoints: HashSet<SocketAddr> = HashSet::new();
         let mut new_admitted = 0usize;
         for m in members {
             if membership.member_by_node_id(m.node_id).is_some() {
                 out.push(m);
                 continue;
             }
-            if m.incarnation > MAX_VALID_INCARNATION
+            let ctrl = normalize_addr(m.control_addr);
+            let data = normalize_addr(m.data_addr);
+            if m.incarnation >= MAX_VALID_INCARNATION
                 || m.incarnation > MAX_INITIAL_INDIRECT_INCARNATION
-                || m.control_addr.port() == 0
-                || m.data_addr.port() == 0
+                || ctrl.port() == 0
+                || data.port() == 0
                 || m.shm_name.len() > MAX_SHM_NAME_LEN
             {
                 continue;
             }
+            if !membership.precheck_new_member(&m, false) {
+                continue;
+            }
             if !seen_unknown.insert(m.node_id) {
+                continue;
+            }
+            if !seen_endpoints.insert(ctrl) || (data != ctrl && !seen_endpoints.insert(data)) {
                 continue;
             }
             if new_admitted >= MAX_NEW_MEMBERS_PER_ACK || !self.admission_rate.allow(now) {
@@ -675,18 +689,24 @@ fn handle_control_msg(
                 }
             }
             let now = Instant::now();
-            // Rate-limit brand-new member admission BEFORE touching the
-            // per-source bucket map or mutating membership: an unauthenticated
-            // sender must not be able to fill member slots, earn privileges, or
-            // permanently allocate source buckets by flooding unique
-            // self-admitting Ping descriptors. Configured bootstrap seeds are
-            // exempt from the admission gate (still bounded per-source below).
+            // Reject exhausted admission budget before allocating a source
+            // bucket, then run per-source limiting and descriptor precheck
+            // BEFORE consuming the global admission token so rejected /
+            // colliding-endpoint Pings cannot drain the shared budget.
+            // Configured bootstrap seeds are exempt from the admission gate
+            // (still bounded per-source below).
             let is_new_member = membership.member_by_node_id(from_id).is_none() && owner.is_none();
             let trusted_seed = state.trusted_seeds.contains(&src);
-            if is_new_member && !trusted_seed && !state.admission_rate.allow(now) {
+            if is_new_member && !trusted_seed && !state.admission_rate.has_budget(now) {
+                return;
+            }
+            if is_new_member && !membership.precheck_new_member(&sender_desc, true) {
                 return;
             }
             if !state.allow_ping_from(src, now, is_known_member) {
+                return;
+            }
+            if is_new_member && !trusted_seed && !state.admission_rate.allow(now) {
                 return;
             }
             // Never let an unrelated control endpoint hijack an existing
@@ -2628,6 +2648,62 @@ mod tests {
         assert_eq!(out.len(), 4);
         assert!(out.iter().all(|m| (200..204).contains(&m.node_id)));
         assert!(!state.admission_rate.allow(now));
+    }
+
+    #[test]
+    fn colliding_endpoint_ping_and_ack_descriptors_do_not_drain_admission_budget() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let existing = desc(2, "127.0.0.1:42002".parse().unwrap());
+        assert!(table.merge_member(existing.clone(), false));
+        let mut state = GossipState::new();
+        for i in 0..(MAX_NEW_MEMBER_ADMISSIONS_PER_SEC * 2) {
+            let src: SocketAddr = format!("127.0.0.1:{}", 43000 + i).parse().unwrap();
+            let mut d = desc(500 + i, src);
+            d.data_addr = existing.data_addr;
+            let msg = ControlMsg::Ping {
+                from_id: d.node_id,
+                seq: 1,
+                epoch: 0,
+                sender_desc: d,
+            };
+            handle_control_msg(&sock, &table, src, msg, &mut state);
+        }
+        assert_eq!(
+            state.admission_rate.count, 0,
+            "colliding-endpoint Pings must not drain the global admission budget"
+        );
+        let now = Instant::now();
+        state.admission_rate.window_start = now;
+        let mut colliding = Vec::new();
+        for j in 0..8u32 {
+            let mut d = desc(700 + j, format!("127.0.0.1:{}", 44000 + j).parse().unwrap());
+            d.data_addr = existing.data_addr;
+            colliding.push(d);
+        }
+        assert!(state.filter_ack_members(&table, colliding, now).is_empty());
+        assert_eq!(
+            state.admission_rate.count, 0,
+            "colliding-endpoint Acks must not drain the global admission budget"
+        );
+        let shared = desc(800, "127.0.0.1:44500".parse().unwrap());
+        let mut shared2 = shared.clone();
+        shared2.node_id = 801;
+        let mut shared3 = desc(802, "127.0.0.1:44502".parse().unwrap());
+        shared3.data_addr = shared.data_addr;
+        let out = state.filter_ack_members(&table, vec![shared, shared2, shared3], now);
+        assert_eq!(
+            out.len(),
+            1,
+            "per-batch duplicate endpoints must be dropped"
+        );
+        assert_eq!(state.admission_rate.count, 1);
+        let valid = desc(900, "127.0.0.1:44600".parse().unwrap());
+        assert_eq!(state.filter_ack_members(&table, vec![valid], now).len(), 1);
     }
 
     #[test]

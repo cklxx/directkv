@@ -612,27 +612,9 @@ impl SlabArena {
     }
 
     /// Attempt to insert or update a KV block without evicting any existing
-    /// directory entry or slot. Returns `Ok(None)` without mutating the arena
-    /// when an eviction would be required so callers can acquire eviction
-    /// fences only on actual eviction paths.
-    pub fn try_put_no_evict(
-        &self,
-        key: BlockKey,
-        payload: &[u8],
-        expected_crc: Option<u32>,
-        hlc_ts: u64,
-    ) -> io::Result<Option<SlabPutResult>> {
-        self.put_inner(
-            key,
-            payload,
-            expected_crc,
-            hlc_ts,
-            PutOpts::new(0, false, false),
-        )
-    }
-
-    /// Like `try_put_no_evict` while tagging the slot with `write_seq` for
-    /// exact equal-HLC eviction-victim supersede checks.
+    /// directory entry or slot, tagging the slot with `write_seq` for exact
+    /// equal-HLC eviction-victim supersede checks. Returns `Ok(None)` without
+    /// mutating the arena when an eviction would be required.
     pub fn try_put_no_evict_with_seq(
         &self,
         key: BlockKey,

@@ -900,7 +900,7 @@ mod tests {
         assert_eq!(DataStatus::from_u16(resp.status), DataStatus::NotFound);
 
         // A modest future skew within the configured window is accepted.
-        let within_skew = current_time_ns() + 60 * 1_000_000_000;
+        let within_skew = current_time_ns() + MAX_HLC_FUTURE_SKEW_NS / 2;
         let ok = send_put(addr, key, within_skew, &payload);
         assert_eq!(DataStatus::from_u16(ok.status), DataStatus::Ok);
     }
