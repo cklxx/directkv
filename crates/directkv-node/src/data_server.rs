@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use directkv_core::protocol::MAX_HLC_FUTURE_SKEW_NS;
 use directkv_core::protocol::{
     tune_tcp_socket, write_vectored_all, DATA_HEADER_LEN, MAX_DP_PAYLOAD, MAX_PREFIX_RESOLVE_BYTES,
     MAX_PREFIX_RESOLVE_KEYS,
@@ -28,12 +29,6 @@ pub const MAX_CONCURRENT_CONNECTIONS: usize = 256;
 /// default leaves at least half of the server's slots for other sources while
 /// preventing a single source from exhausting all 256 slots.
 pub const DEFAULT_MAX_CONNS_PER_SOURCE: usize = MAX_CONCURRENT_CONNECTIONS / 2;
-
-/// Maximum future clock skew accepted for inbound wire `Put`/`Delete` HLCs
-/// relative to the server's wall clock (5 minutes). Rejects far-future
-/// `MAX_VALID_HLC`-style timestamps that could poison LWW ordering / GC floors
-/// while tolerating small clock skew between cluster nodes.
-pub const MAX_HLC_FUTURE_SKEW_NS: u64 = 300 * 1_000_000_000;
 
 fn current_time_ns() -> u64 {
     SystemTime::now()
@@ -453,12 +448,18 @@ fn handle_connection(
                     }
                     let off = i * 16;
                     let k = BlockKey::from_le_bytes(rx_payload[off..off + 16].try_into().unwrap());
-                    // Resolve hints from the L1 directory only: never promote
-                    // cold L2 NVMe blocks into L1 during hint resolution.
+                    // Resolve hints from L1 without promoting cold L2 NVMe /
+                    // in-flight spill blocks into L1. Keys present there still
+                    // report a hit with a sentinel slot hint (no RDMA slot).
                     let resolved = storage
                         .slab
                         .lookup_hint(k)
-                        .map(|(sidx, _sgen, len)| (sidx, len));
+                        .map(|(sidx, _sgen, len)| (sidx, len))
+                        .or_else(|| {
+                            storage
+                                .contains_in_l2_or_inflight(k)
+                                .then_some((u32::MAX, 0))
+                        });
                     if let Some((sidx, len)) = resolved {
                         tx_payload.extend_from_slice(&1u32.to_le_bytes());
                         tx_payload.extend_from_slice(&sidx.to_le_bytes());

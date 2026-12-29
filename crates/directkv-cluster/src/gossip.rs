@@ -14,7 +14,9 @@ use directkv_core::protocol::{MAX_CONTROL_MEMBERS, MAX_SHM_NAME_LEN};
 use directkv_core::{ControlMsg, NodeDescriptor, NodeStatus};
 use parking_lot::Mutex;
 
-use crate::membership::{normalize_addr, MembershipTable, MAX_VALID_INCARNATION};
+use crate::membership::{
+    normalize_addr, MembershipTable, MAX_INITIAL_INDIRECT_INCARNATION, MAX_VALID_INCARNATION,
+};
 
 /// Hard preflight cap for a single UDP control datagram (well under the 64 KiB
 /// UDP/IP maximum, leaving headroom for both IPv4 and IPv6 headers).
@@ -298,6 +300,14 @@ impl GossipState {
         for m in members {
             if membership.member_by_node_id(m.node_id).is_some() {
                 out.push(m);
+                continue;
+            }
+            if m.incarnation > MAX_VALID_INCARNATION
+                || m.incarnation > MAX_INITIAL_INDIRECT_INCARNATION
+                || m.control_addr.port() == 0
+                || m.data_addr.port() == 0
+                || m.shm_name.len() > MAX_SHM_NAME_LEN
+            {
                 continue;
             }
             if !seen_unknown.insert(m.node_id) {
@@ -2585,6 +2595,42 @@ mod tests {
     }
 
     #[test]
+    fn invalid_high_incarnation_ack_members_do_not_consume_admission_budget() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let mut state = GossipState::new();
+        let now = Instant::now();
+        state.admission_rate.window_start = now;
+        for _ in 0..(MAX_NEW_MEMBER_ADMISSIONS_PER_SEC - 4) {
+            assert!(state.admission_rate.allow(now));
+        }
+        let mut members = Vec::new();
+        for j in 0..8u32 {
+            let mut m = desc(100 + j, format!("127.0.0.1:{}", 22000 + j).parse().unwrap());
+            m.incarnation = if j < 4 {
+                MAX_VALID_INCARNATION + 1
+            } else {
+                MAX_INITIAL_INDIRECT_INCARNATION + 1
+            };
+            members.push(m);
+        }
+        for j in 0..4u32 {
+            members.push(desc(
+                200 + j,
+                format!("127.0.0.1:{}", 23000 + j).parse().unwrap(),
+            ));
+        }
+        let out = state.filter_ack_members(&table, members, now);
+        assert_eq!(out.len(), 4);
+        assert!(out.iter().all(|m| (200..204).contains(&m.node_id)));
+        assert!(!state.admission_rate.allow(now));
+    }
+
+    #[test]
     fn inbound_ack_admission_is_per_ack_and_globally_rate_limited() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let table = MembershipTable::new(
@@ -2687,7 +2733,7 @@ mod tests {
         // Fill the source-bucket table with stale entries that must be recycled.
         let stale_now = now - Duration::from_secs(10);
         for i in 0..MAX_SOURCE_RATE_BUCKETS {
-            let addr: SocketAddr = format!("127.0.0.1:{}", 10000 + i).parse().unwrap();
+            let addr: SocketAddr = format!("192.0.2.1:{}", 10000 + i).parse().unwrap();
             state.source_ping_rate.insert(
                 addr,
                 SourceRate {

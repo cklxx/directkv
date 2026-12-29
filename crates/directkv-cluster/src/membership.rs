@@ -33,7 +33,7 @@ const MAX_INDIRECT_SELF_REFUTATION_JUMP: u64 = 1 << 20;
 
 /// Upper bound on accepting an unseen `node_id` purely from indirect gossip,
 /// preventing an attacker from pre-seeding a new identity near the ceiling.
-const MAX_INITIAL_INDIRECT_INCARNATION: u64 = 1 << 20;
+pub const MAX_INITIAL_INDIRECT_INCARNATION: u64 = 1 << 20;
 
 /// Canonicalize IPv4-mapped IPv6 socket addresses (`::ffff:a.b.c.d`) to plain
 /// IPv4 so endpoint ownership/collision checks cannot be bypassed by family

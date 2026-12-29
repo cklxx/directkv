@@ -276,10 +276,11 @@ fn stale_put_is_not_counted_as_quorum_ack_or_cached_in_l0() {
     let key = BlockKey::from_bytes(902, b"stale-put-quorum");
     let newer_payload = vec![0x22u8; 512];
     let stale_payload = vec![0x33u8; 512];
-    // Seed the node directly with an HLC greater than any client wall-clock HLC.
+    // Seed the node directly with a valid near-future HLC within the window.
+    let newer_hlc = near_future_hlc();
     assert!(
         node.storage
-            .put(key, &newer_payload, None, u64::MAX - 5)
+            .put(key, &newer_payload, None, newer_hlc)
             .unwrap()
             .applied
     );
@@ -298,7 +299,7 @@ fn stale_put_is_not_counted_as_quorum_ack_or_cached_in_l0() {
         .expect("get")
         .expect("newer value");
     assert_eq!(out, newer_payload);
-    assert_eq!(res.hlc_ts, u64::MAX - 5);
+    assert_eq!(res.hlc_ts, newer_hlc);
     client.shutdown();
 }
 
@@ -335,10 +336,11 @@ fn put_fails_when_any_replica_rejects_stale_even_if_w_acks_met() {
     // Seed only the first replica with a much newer HLC; the second replica
     // accepts the client put (satisfying W=1), but the stale rejection from
     // replica 0 must fail the write closed.
+    let newer_hlc = near_future_hlc();
     assert!(
         stale_node
             .storage
-            .put(key, &newer_payload, None, u64::MAX - 5)
+            .put(key, &newer_payload, None, newer_hlc)
             .unwrap()
             .applied
     );
@@ -355,7 +357,7 @@ fn put_fails_when_any_replica_rejects_stale_even_if_w_acks_met() {
         .get(key, &mut probe)
         .unwrap()
         .expect("newer");
-    assert_eq!(got.hlc_ts, u64::MAX - 5);
+    assert_eq!(got.hlc_ts, newer_hlc);
     assert_eq!(probe, newer_payload);
     client.shutdown();
 }
@@ -708,7 +710,7 @@ fn quorum_reads_and_deletes_keep_l0_cache_coherent() {
 
     // Tombstone wins in quorum read and removes the L0 entry so a plain get
     // cannot resurrect the deleted value from cache.
-    let tomb_ts = u64::MAX - 3;
+    let tomb_ts = near_future_hlc();
     assert!(node.storage.delete(key, tomb_ts).unwrap());
     let mut out = vec![0xAAu8; 8];
     assert!(client
