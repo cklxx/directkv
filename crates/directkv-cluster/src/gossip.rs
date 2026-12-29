@@ -667,6 +667,11 @@ fn handle_control_msg(
             let mut sender_desc = sender_desc;
             sender_desc.control_addr = normalize_addr(sender_desc.control_addr);
             sender_desc.data_addr = normalize_addr(sender_desc.data_addr);
+            // A live/restarted peer always self-describes as Alive; a wire
+            // Ping claiming Dead must never mark/keep a member Dead.
+            if sender_desc.status == NodeStatus::Dead {
+                return;
+            }
             // Reject poisoned/spliced descriptors claiming another sender's
             // identity, and require the claimed control endpoint to match the
             // actual UDP source (with a concrete non-zero port) before direct
@@ -1570,10 +1575,9 @@ mod tests {
             Duration::from_millis(900),
         );
         let victim_addr: SocketAddr = "127.0.0.1:46101".parse().unwrap();
-        let mut victim = desc(2, victim_addr);
+        let victim = desc(2, victim_addr);
         assert!(table.merge_member(victim.clone(), false));
-        victim.status = NodeStatus::Dead;
-        assert!(table.merge_member(victim.clone(), true));
+        assert!(table.mark_dead_for_test(2, Some(1)));
         let stale = Instant::now() - Duration::from_secs(30);
         table.set_last_heard(2, stale);
 
@@ -1633,10 +1637,7 @@ mod tests {
         victim_alive_attacker.data_addr = "127.0.0.1:46204".parse().unwrap();
         victim_alive_attacker.shm_name = "/hijacked".into();
         victim_alive_attacker.rkey = 0xBAD;
-        assert!(
-            table.merge_member(victim_dead.clone(), true),
-            "stage victim Dead via direct contact"
-        );
+        assert!(table.mark_dead_for_test(2, Some(1)));
         let ack = ControlMsg::Ack {
             from_id: 3,
             seq: 5,
@@ -1876,9 +1877,7 @@ mod tests {
         assert!(state.allow_ping_from(src, now, true));
         assert!(state.source_ping_rate.get(&src).unwrap().known_member);
         // Mark member Dead, then its next Ping must clear the sticky flag.
-        let mut dead = desc(2, src);
-        dead.status = NodeStatus::Dead;
-        assert!(table.merge_member(dead, true));
+        assert!(table.mark_dead_for_test(2, Some(1)));
         let msg = ControlMsg::Ping {
             from_id: 2,
             seq: 1,
@@ -2311,9 +2310,7 @@ mod tests {
         let mut suspect120 = desc(120, "127.0.0.1:30120".parse().unwrap());
         suspect120.status = NodeStatus::Suspect;
         assert!(table.merge_member(suspect120, false));
-        let mut dead121 = desc(121, "127.0.0.1:30121".parse().unwrap());
-        dead121.status = NodeStatus::Dead;
-        assert!(table.merge_member(dead121, true));
+        assert!(table.mark_dead_for_test(121, Some(1)));
 
         let mut state = GossipState::new();
         let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
@@ -2984,9 +2981,7 @@ mod tests {
         );
         assert!(table.merge_member(desc(2, alive_addr), false));
         assert!(table.merge_member(desc(3, dead_addr), false));
-        let mut dead = desc(3, dead_addr);
-        dead.status = NodeStatus::Dead;
-        assert!(table.merge_member(dead, true));
+        assert!(table.mark_dead_for_test(3, Some(1)));
         let mut state = GossipState::new();
         state.verified_peers.insert(alive_addr);
         state.verified_peers.insert(dead_addr);
@@ -3024,9 +3019,13 @@ mod tests {
                 let helper = desc(2, helper_addr);
                 assert!(table.merge_member(helper.clone(), false));
                 if let Some(status) = status {
-                    let mut staged = helper;
-                    staged.status = status;
-                    assert!(table.merge_member(staged, true));
+                    if status == NodeStatus::Dead {
+                        assert!(table.mark_dead_for_test(2, Some(1)));
+                    } else {
+                        let mut staged = helper;
+                        staged.status = status;
+                        assert!(table.merge_member(staged, true));
+                    }
                 }
             }
             assert!(table.merge_member(desc(3, target_addr), false));
@@ -3144,9 +3143,7 @@ mod tests {
             .map(|id| desc(id, format!("127.0.0.1:{}", 12000 + id).parse().unwrap()))
             .collect();
         table.merge_members(members, None);
-        let mut dead = desc(2, format!("127.0.0.1:{}", 12002).parse().unwrap());
-        dead.status = NodeStatus::Dead;
-        assert!(table.merge_member(dead, true));
+        assert!(table.mark_dead_for_test(2, Some(1)));
         let mut state = GossipState::new();
         let now = Instant::now();
         state.admission_rate.window_start = now;
@@ -3195,5 +3192,51 @@ mod tests {
         assert_eq!(snap.nodes.len(), crate::membership::MAX_MEMBERS);
         assert_eq!(snap.get_node(2).unwrap().status, NodeStatus::Suspect);
         assert!(snap.get_node(new_id).is_none());
+    }
+
+    #[test]
+    fn inbound_ping_with_dead_sender_desc_cannot_mark_live_member_dead() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let table = MembershipTable::new(
+            desc(1, sock.local_addr().unwrap()),
+            Duration::from_millis(400),
+            Duration::from_millis(900),
+        );
+        let known_addr: SocketAddr = "127.0.0.1:46301".parse().unwrap();
+        assert!(table.merge_member(desc(2, known_addr), true));
+        let mut state = GossipState::new();
+        let mut dead_self = desc(2, known_addr);
+        dead_self.status = NodeStatus::Dead;
+        dead_self.incarnation = 9;
+        let msg = ControlMsg::Ping {
+            from_id: 2,
+            seq: 1,
+            epoch: 0,
+            sender_desc: dead_self,
+        };
+        handle_control_msg(&sock, &table, known_addr, msg, &mut state);
+        let kept = table
+            .ring_snapshot()
+            .get_node(2)
+            .expect("member remains")
+            .clone();
+        assert_eq!(kept.status, NodeStatus::Alive);
+        assert_eq!(kept.incarnation, 1);
+        // Wire Dead in an Ack member list is likewise rejected, even from the
+        // authenticated direct sender.
+        let mut forged = desc(2, known_addr);
+        forged.status = NodeStatus::Dead;
+        forged.incarnation = 9;
+        state.insert_pending_outbound(known_addr, 7, Instant::now());
+        let ack = ControlMsg::Ack {
+            from_id: 2,
+            seq: 7,
+            epoch: 1,
+            members: vec![forged],
+        };
+        handle_control_msg(&sock, &table, known_addr, ack, &mut state);
+        let kept = table.ring_snapshot().get_node(2).unwrap().clone();
+        assert_eq!(kept.status, NodeStatus::Alive);
+        assert_eq!(kept.incarnation, 1);
     }
 }

@@ -559,21 +559,38 @@ pub(crate) fn validate_nvme_config(config: &NvmeConfig) -> io::Result<()> {
     compute_geometry(config).map(|_| ())
 }
 
-/// Read the on-disk slot header HLC for a legacy V1 record. Returns
-/// `Ok(None)` only when the referenced slot is a valid header now holding a
-/// different key (genuine slot reuse, safe to skip). A corrupt/unreadable
-/// header, a matching-key `payload_len` mismatch, or an invalid HLC for the
-/// matching key fails closed as `InvalidData`.
-fn read_disk_slot_hlc(
-    fd: i32,
+/// Parameters for validating a legacy V1 on-disk slot header/payload.
+struct LegacySlotQuery {
     slot_bytes: usize,
     slot: u32,
     key: BlockKey,
     expected_payload_len: u32,
     max_payload_len: usize,
+    /// Key that legitimately occupies `slot` in the final recovered index
+    /// (used to distinguish genuine slot reuse from a corrupted key field).
+    occupant: Option<BlockKey>,
+}
+
+/// Read the on-disk slot header HLC for a legacy V1 record. Returns
+/// `Ok(None)` only when the referenced slot holds a fully validated header
+/// for a different key that genuinely occupies the slot (genuine slot reuse,
+/// safe to skip). A corrupt/unreadable header or payload, a CRC/HLC/length
+/// mismatch, a corrupted key mismatch, or a matching-key `payload_len`
+/// mismatch fails closed as `InvalidData`.
+fn read_disk_slot_hlc(
+    fd: i32,
+    query: &LegacySlotQuery,
     scratch: &OwnedMemRegion,
 ) -> io::Result<Option<u64>> {
     let corrupt = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
+    let LegacySlotQuery {
+        slot_bytes,
+        slot,
+        key,
+        expected_payload_len,
+        max_payload_len,
+        occupant,
+    } = *query;
     if slot_bytes == 0 {
         return Err(corrupt("legacy V1 slot geometry is zero".into()));
     }
@@ -619,21 +636,88 @@ fn read_disk_slot_hlc(
             hdr.magic
         )));
     }
-    if hdr.key_lo != key.lo || hdr.key_hi != key.hi {
-        // Valid slot header for a different key: the slot was genuinely
-        // reused after the delete and can be skipped safely.
-        return Ok(None);
-    }
-    if hdr.payload_len != expected_payload_len || hdr.payload_len as usize > max_payload_len {
+    if hdr.payload_crc32c != hdr.bridge_whole_crc {
         return Err(corrupt(format!(
-            "legacy V1 slot payload_len mismatch: header {} != index {} for {key:?}",
-            hdr.payload_len, expected_payload_len
+            "legacy V1 slot header CRC mismatch: payload={:#x}, bridge={:#x} for {key:?}",
+            hdr.payload_crc32c, hdr.bridge_whole_crc
         )));
     }
     if !crate::valid_mutation_hlc(hdr.hlc_ts) {
         return Err(corrupt(format!(
             "legacy V1 slot header hlc_ts {} is invalid for {key:?}",
             hdr.hlc_ts
+        )));
+    }
+    let plen = hdr.payload_len as usize;
+    if plen > max_payload_len || DISK_HEADER_OFFSET + plen > slot_bytes {
+        return Err(corrupt(format!(
+            "legacy V1 slot payload_len {} exceeds slot bounds for {key:?}",
+            hdr.payload_len
+        )));
+    }
+    // Verify the payload CRC32C for BOTH matching and foreign-key headers so
+    // a corrupted slot cannot masquerade as genuine slot reuse.
+    let mut crc = 0u32;
+    let mut remaining = plen;
+    let mut read_off = offset
+        .checked_add(DISK_HEADER_OFFSET as u64)
+        .ok_or_else(|| corrupt("legacy V1 payload offset overflow".into()))?;
+    while remaining > 0 {
+        let chunk_len = remaining.min(4096);
+        let mut done = 0usize;
+        while done < chunk_len {
+            let rc = unsafe {
+                libc::pread(
+                    fd,
+                    (buf as *mut u8).add(done) as *mut libc::c_void,
+                    chunk_len - done,
+                    read_off
+                        .checked_add(done as u64)
+                        .ok_or_else(|| corrupt("legacy V1 payload read offset overflow".into()))?
+                        as libc::off_t,
+                )
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(corrupt(format!("legacy V1 slot payload unreadable: {err}")));
+            }
+            if rc == 0 {
+                return Err(corrupt(format!(
+                    "legacy V1 slot payload truncated for {key:?}"
+                )));
+            }
+            done += rc as usize;
+        }
+        let chunk = unsafe { std::slice::from_raw_parts(scratch.as_ptr(), chunk_len) };
+        let chunk_crc = directkv_sys::crc32c_hw(chunk);
+        crc = directkv_sys::crc32c_combine(crc, chunk_crc, chunk_len);
+        read_off += chunk_len as u64;
+        remaining -= chunk_len;
+    }
+    if crc != hdr.payload_crc32c {
+        return Err(corrupt(format!(
+            "legacy V1 slot payload CRC mismatch: header {:#x}, got {:#x} for {key:?}",
+            hdr.payload_crc32c, crc
+        )));
+    }
+    let hdr_key = BlockKey::new(hdr.key_lo, hdr.key_hi);
+    if hdr_key != key {
+        if occupant != Some(hdr_key) {
+            // Foreign header that is not the live occupant of this slot is
+            // corruption (e.g. bit-flipped key), not genuine slot reuse.
+            return Err(corrupt(format!(
+                "legacy V1 slot key mismatch: expected {key:?}, slot holds {hdr_key:?}"
+            )));
+        }
+        return Ok(None);
+    }
+    if hdr.payload_len != expected_payload_len {
+        return Err(corrupt(format!(
+            "legacy V1 slot payload_len mismatch: header {} != index {} for {key:?}",
+            hdr.payload_len, expected_payload_len
         )));
     }
     Ok(Some(hdr.hlc_ts))
@@ -999,11 +1083,14 @@ impl NvmeTier {
             let disk_hlc = match hdr_scratch.as_ref() {
                 Some(scratch) => read_disk_slot_hlc(
                     fd,
-                    slot_bytes,
-                    slot,
-                    key,
-                    payload_len,
-                    config.max_payload_len,
+                    &LegacySlotQuery {
+                        slot_bytes,
+                        slot,
+                        key,
+                        expected_payload_len: payload_len,
+                        max_payload_len: config.max_payload_len,
+                        occupant: slot_keys.get(slot as usize).copied().flatten(),
+                    },
                     scratch,
                 )?,
                 None => None,
@@ -1033,11 +1120,14 @@ impl NvmeTier {
             };
             let Some(hlc) = read_disk_slot_hlc(
                 fd,
-                slot_bytes,
-                slot,
-                key,
-                payload_len,
-                config.max_payload_len,
+                &LegacySlotQuery {
+                    slot_bytes,
+                    slot,
+                    key,
+                    expected_payload_len: payload_len,
+                    max_payload_len: config.max_payload_len,
+                    occupant: slot_keys.get(slot as usize).copied().flatten(),
+                },
                 scratch,
             )?
             else {
@@ -1423,7 +1513,7 @@ impl NvmeTier {
                 || state.tombstone_ts.is_some_and(|ts| item.hlc_ts <= ts)
                 || item.hlc_ts < state.last_hlc;
             if stale {
-                if allow_older_than_floor && !floor_stale {
+                if allow_older_than_floor {
                     // Durable NVMe state already supersedes this spill item;
                     // it is safe for the spiller to stop tracking it.
                     settled[orig_idx] = true;
@@ -4197,5 +4287,53 @@ mod tests {
         let tier = NvmeTier::open(cfg).expect("genuine slot reuse must still open cleanly");
         assert!(!tier.contains(old_key));
         assert!(tier.contains(new_key));
+    }
+
+    #[test]
+    fn v1_legacy_delete_corrupt_foreign_or_crc_slot_fails_closed() {
+        for case in [
+            "key_lo",
+            "key_hi",
+            "payload_crc32c",
+            "bridge_crc",
+            "payload",
+        ] {
+            let (dir, _guard) = unique_dir("v1-delete-corrupt2");
+            let path = dir.join("node.slab");
+            let cfg = small_cfg(path.clone(), 4, 0);
+            let key = BlockKey::new(0x61, 0x72);
+            let payload = sample_payload(8);
+            {
+                let tier = NvmeTier::open(cfg.clone()).unwrap();
+                tier.write_batch(&[batch_item(key, &payload, 777)]).unwrap();
+            }
+            write_v1_snapshot(&cfg, &[(key, 0, payload.len() as u32)]);
+            write_v1_delete_log(&cfg, key, 2);
+            {
+                use std::io::{Read, Seek, SeekFrom, Write};
+                let (offset, mask): (u64, u8) = match case {
+                    "key_lo" => (8, 0x01),
+                    "key_hi" => (16, 0x01),
+                    "payload_crc32c" => (24, 0x01),
+                    "bridge_crc" => (40, 0x01),
+                    _ => (4096, 0x01),
+                };
+                let mut f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .unwrap();
+                f.seek(SeekFrom::Start(offset)).unwrap();
+                let mut b = [0u8; 1];
+                f.read_exact(&mut b).unwrap();
+                f.seek(SeekFrom::Start(offset)).unwrap();
+                f.write_all(&[b[0] ^ mask]).unwrap();
+                f.sync_all().unwrap();
+            }
+            let err = NvmeTier::open(cfg)
+                .err()
+                .unwrap_or_else(|| panic!("{case}: corrupt legacy delete slot must fail closed"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{case}");
+        }
     }
 }
