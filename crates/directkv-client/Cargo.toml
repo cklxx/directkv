@@ -10,4 +10,3 @@ directkv-storage.workspace = true
 directkv-cluster.workspace = true
 directkv-node.workspace = true
 parking_lot.workspace = true
-libc.workspace = true

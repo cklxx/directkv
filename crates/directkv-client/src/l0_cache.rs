@@ -1,7 +1,6 @@
 //! Sharded L0 Client-Side DRAM Cache for ultra-hot LLM system-prompt KV blocks.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use directkv_core::BlockKey;
@@ -20,15 +19,17 @@ fn entry_cost(len: usize) -> usize {
 }
 
 struct CacheEntry {
-    data: Arc<Vec<u8>>,
+    data: Box<[u8]>,
     crc: u32,
     hlc_ts: u64,
     inserted: Instant,
+    seq: u64,
 }
 
 struct Shard {
     map: HashMap<BlockKey, CacheEntry>,
-    order: VecDeque<BlockKey>,
+    order: VecDeque<(BlockKey, u64)>,
+    next_seq: u64,
     bytes: usize,
     max_bytes: usize,
     ttl: Duration,
@@ -39,6 +40,7 @@ impl Shard {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
+            next_seq: 0,
             bytes: 0,
             max_bytes,
             ttl,
@@ -50,51 +52,69 @@ impl Shard {
         now.saturating_duration_since(entry.inserted) >= self.ttl
     }
 
-    fn insert(&mut self, key: BlockKey, mut data: Vec<u8>, crc: u32, hlc_ts: u64) {
-        if self.max_bytes == 0 || entry_cost(data.len()) > self.max_bytes {
+    #[inline]
+    fn prune_order(&mut self) {
+        if self.map.is_empty() {
+            self.order.clear();
+            return;
+        }
+        while let Some(&(k, seq)) = self.order.front() {
+            if self.map.get(&k).is_some_and(|e| e.seq == seq) {
+                break;
+            }
+            self.order.pop_front();
+        }
+        // Amortized O(1) compaction: only scan when stale duplicates exceed live entries.
+        if self.order.len() > self.map.len().saturating_mul(2).max(16) {
+            let map = &self.map;
+            self.order
+                .retain(|&(k, seq)| map.get(&k).is_some_and(|e| e.seq == seq));
+        }
+    }
+
+    fn insert(&mut self, key: BlockKey, data: Vec<u8>, crc: u32, hlc_ts: u64) {
+        let cost = entry_cost(data.len());
+        if self.max_bytes == 0 || cost > self.max_bytes {
             // An oversized refresh must invalidate any stale cached entry for
             // this key rather than leaving the older value live.
             self.remove(key);
             return;
         }
-        data.shrink_to_fit();
-        let cost = entry_cost(data.capacity());
-        if cost > self.max_bytes {
-            self.remove(key);
-            return;
-        }
+        let data = data.into_boxed_slice();
         if let Some(old) = self.map.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(entry_cost(old.data.capacity()));
-            // Refresh must move the key to MRU instead of leaving a stale
-            // entry in `order` that would push out live MRU keys later.
-            self.order.retain(|k| *k != key);
+            self.bytes = self.bytes.saturating_sub(entry_cost(old.data.len()));
         }
         while self.bytes.saturating_add(cost) > self.max_bytes {
-            if let Some(ev) = self.order.pop_front() {
-                if let Some(old) = self.map.remove(&ev) {
-                    self.bytes = self.bytes.saturating_sub(entry_cost(old.data.capacity()));
-                }
-            } else {
+            let Some((ev_key, ev_seq)) = self.order.pop_front() else {
                 break;
+            };
+            if self.map.get(&ev_key).is_some_and(|e| e.seq == ev_seq) {
+                if let Some(old) = self.map.remove(&ev_key) {
+                    self.bytes = self.bytes.saturating_sub(entry_cost(old.data.len()));
+                }
             }
         }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
         self.bytes = self.bytes.saturating_add(cost);
         self.map.insert(
             key,
             CacheEntry {
-                data: Arc::new(data),
+                data,
                 crc,
                 hlc_ts,
                 inserted: Instant::now(),
+                seq,
             },
         );
-        self.order.push_back(key);
+        self.order.push_back((key, seq));
+        self.prune_order();
     }
 
     fn remove(&mut self, key: BlockKey) -> bool {
         if let Some(old) = self.map.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(entry_cost(old.data.capacity()));
-            self.order.retain(|k| *k != key);
+            self.bytes = self.bytes.saturating_sub(entry_cost(old.data.len()));
+            self.prune_order();
             true
         } else {
             false
@@ -333,6 +353,28 @@ mod tests {
         cache.put(key, val, 1, 1);
         let shard = cache.shards[L0ClientCache::shard_idx(key)].read();
         let entry = shard.map.get(&key).expect("entry stored");
-        assert!(entry.data.capacity() < 1024);
+        assert_eq!(entry.data.len(), 4);
+        assert_eq!(shard.bytes, entry_cost(4));
+    }
+
+    #[test]
+    fn repeated_hot_key_refresh_keeps_order_queue_bounded() {
+        let cache = L0ClientCache::new(64 * 4096);
+        let cold = BlockKey { lo: 0, hi: 1 };
+        let hot = BlockKey { lo: 64, hi: 2 };
+        assert_eq!(L0ClientCache::shard_idx(cold), 0);
+        assert_eq!(L0ClientCache::shard_idx(hot), 0);
+
+        cache.put(cold, vec![1u8; 64], 1, 1);
+        for i in 0..500u64 {
+            cache.put(hot, vec![2u8; 64], i as u32, i + 2);
+        }
+        let shard = cache.shards[0].read();
+        assert_eq!(shard.map.len(), 2);
+        assert!(
+            shard.order.len() <= 32,
+            "stale generation entries must stay bounded, got {}",
+            shard.order.len()
+        );
     }
 }

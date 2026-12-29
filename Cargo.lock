@@ -33,7 +33,6 @@ dependencies = [
  "directkv-node",
  "directkv-storage",
  "directkv-sys",
- "libc",
  "parking_lot",
 ]
 

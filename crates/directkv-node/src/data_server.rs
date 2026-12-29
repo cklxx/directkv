@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -95,23 +96,6 @@ pub struct DataServer {
 }
 
 impl DataServer {
-    /// Start the server with an explicit per-connection idle timeout.
-    pub fn start_with_idle_timeout(
-        bind_addr: SocketAddr,
-        storage: Arc<StorageEngine>,
-        node_id: u32,
-        idle_timeout: Duration,
-    ) -> io::Result<Self> {
-        Self::start_with_limits(
-            bind_addr,
-            storage,
-            node_id,
-            idle_timeout,
-            MAX_CONCURRENT_CONNECTIONS,
-            DEFAULT_MAX_CONNS_PER_SOURCE,
-        )
-    }
-
     /// Start the server with explicit idle-timeout, total connection cap, and
     /// per-source (IPv4 address or IPv6 `/64`) connection cap.
     pub fn start_with_limits(
@@ -143,6 +127,7 @@ impl DataServer {
         let accept_thread = thread::Builder::new()
             .name(format!("dkv-data-accept-{}", node_id))
             .spawn(move || {
+                let listener_fd = listener.as_raw_fd();
                 let mut handles: Vec<JoinHandle<()>> = Vec::new();
                 while !stop.load(Ordering::Relaxed) {
                     // Reap finished connection threads so tracking stays bounded.
@@ -232,8 +217,16 @@ impl DataServer {
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(2));
+                            let mut pfd = libc::pollfd {
+                                fd: listener_fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            // Wake immediately on incoming connections (<10us) while staying
+                            // responsive to shutdown without busy-sleeping every 2ms.
+                            let _ = unsafe { libc::poll(&mut pfd, 1, 20) };
                         }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => {
                             thread::sleep(Duration::from_millis(5));
                         }
@@ -285,6 +278,7 @@ fn handle_connection(
     const RETAINED_BYTES: usize = 262_144;
     let mut rx_payload = Vec::new();
     let mut tx_payload = Vec::with_capacity(262_144);
+    let mut prefix_scratch = Vec::new();
     let mut last_activity = Instant::now();
     // Bound fresh connections that never deliver a complete header so idle
     // sockets cannot hold a per-IP/global slot for the long idle timeout.
@@ -455,7 +449,18 @@ fn handle_connection(
                 for i in 0..count {
                     let off = i * 16;
                     let k = BlockKey::from_le_bytes(rx_payload[off..off + 16].try_into().unwrap());
-                    if let Ok(Some((sidx, _sgen, len))) = storage.lookup_or_promote_hint(k) {
+                    let resolved = match storage.slab.lookup_hint(k) {
+                        Some((sidx, _sgen, len)) => Some((sidx, len)),
+                        None => {
+                            prefix_scratch.clear();
+                            storage
+                                .get(k, &mut prefix_scratch)
+                                .ok()
+                                .flatten()
+                                .map(|gr| (gr.slot_idx, gr.len as u32))
+                        }
+                    };
+                    if let Some((sidx, len)) = resolved {
                         tx_payload.extend_from_slice(&1u32.to_le_bytes());
                         tx_payload.extend_from_slice(&sidx.to_le_bytes());
                         tx_payload.extend_from_slice(&len.to_le_bytes());
@@ -510,6 +515,9 @@ fn handle_connection(
         }
         if tx_payload.capacity() > RETAINED_BYTES {
             tx_payload = Vec::new();
+        }
+        if prefix_scratch.capacity() > RETAINED_BYTES {
+            prefix_scratch = Vec::new();
         }
         last_activity = Instant::now();
     }

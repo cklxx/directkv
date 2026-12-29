@@ -15,9 +15,6 @@ extern "C" {
 // Hardware-accelerated 3-way parallel SSE4.2 CRC32C (Castagnoli 0x82F63B78).
 uint32_t dkv_crc32c_hw(uint32_t init_crc, const uint8_t* data, size_t len);
 
-// Reference bitwise CRC32C for verification.
-uint32_t dkv_crc32c_ref(uint32_t init_crc, const uint8_t* data, size_t len);
-
 // Fused single-pass AVX-512/AVX2 copy + hardware CRC32C.
 // When non_temporal != 0 and dst is 64-byte aligned, uses streaming NT stores
 // to avoid polluting L1/L2 cache during large DDR/RDMA block transfers.
