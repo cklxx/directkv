@@ -5,7 +5,7 @@
 //!   for 1-hop writes, cross-host reads, NVMe promotions, and batch LLM prefix resolution.
 
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -130,6 +130,50 @@ const MIN_RETRY_WINDOW: Duration = Duration::from_millis(10);
 struct PooledConn {
     stream: TcpStream,
     idle_since: Instant,
+}
+
+/// Read/write adapter bound to one absolute wall-clock RPC deadline: every
+/// syscall re-arms `SO_RCVTIMEO`/`SO_SNDTIMEO` with the remaining budget so a
+/// trickling peer can never extend an RPC past its deadline.
+struct DeadlineStream<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl<'a> DeadlineStream<'a> {
+    fn new(stream: &'a TcpStream, deadline: Instant) -> io::Result<Self> {
+        TcpPool::apply_deadline(stream, deadline)?;
+        Ok(Self { stream, deadline })
+    }
+
+    #[inline]
+    fn arm(&self) -> io::Result<()> {
+        TcpPool::apply_deadline(self.stream, self.deadline)
+    }
+}
+
+impl Read for DeadlineStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.arm()?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for DeadlineStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.arm()?;
+        self.stream.write(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        self.arm()?;
+        self.stream.write_vectored(bufs)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.arm()?;
+        self.stream.flush()
+    }
 }
 
 /// Hard cap on retained per-address pool buckets; idle/empty buckets are
@@ -286,17 +330,28 @@ impl TcpPool {
     /// valid response (e.g. the server closed an idle socket) is dropped and
     /// retried ONCE on a freshly opened TCP connection, all within one shared
     /// deadline so the retry cannot double the worst-case stall.
+    fn reset_deadline(&self, stream: &TcpStream) -> bool {
+        stream.set_read_timeout(Some(self.rpc_deadline)).is_ok()
+            && stream.set_write_timeout(Some(self.rpc_deadline)).is_ok()
+    }
+
     fn rpc_with_retry<T>(
         &self,
         addr: SocketAddr,
-        mut attempt: impl FnMut(&mut TcpStream) -> io::Result<T>,
+        mut attempt: impl FnMut(&mut DeadlineStream<'_>) -> io::Result<T>,
     ) -> io::Result<T>
     where
         T: ResponseStatus,
     {
         let deadline = Instant::now() + self.rpc_deadline;
-        let (mut stream, from_pool) = self.checkout_inner(addr)?;
-        let res = attempt(&mut stream);
+        let (stream, from_pool) = self.checkout_inner(addr)?;
+        let res = {
+            let mut ds = DeadlineStream::new(&stream, deadline)?;
+            attempt(&mut ds)
+        };
+        if res.is_ok() && !self.reset_deadline(&stream) {
+            return res;
+        }
         if res.is_ok() || !from_pool {
             return self.finish_rpc(addr, stream, res);
         }
@@ -309,12 +364,12 @@ impl TcpPool {
                 "RPC deadline exceeded before retry",
             ));
         }
-        let mut fresh = self.connect_fresh_for_retry(addr, deadline)?;
-        let res = attempt(&mut fresh);
-        if res.is_ok()
-            && (fresh.set_read_timeout(Some(self.rpc_deadline)).is_err()
-                || fresh.set_write_timeout(Some(self.rpc_deadline)).is_err())
-        {
+        let fresh = self.connect_fresh_for_retry(addr, deadline)?;
+        let res = {
+            let mut ds = DeadlineStream::new(&fresh, deadline)?;
+            attempt(&mut ds)
+        };
+        if res.is_ok() && !self.reset_deadline(&fresh) {
             return res;
         }
         self.finish_rpc(addr, fresh, res)
@@ -960,6 +1015,75 @@ mod tests {
             !server.join().unwrap(),
             "no fresh retry connection may be opened after the shared deadline expires"
         );
+    }
+
+    #[test]
+    fn trickling_peer_respects_absolute_rpc_deadline_on_fresh_and_pooled_sockets() {
+        for pooled in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_millis(500)))
+                    .unwrap();
+                let serve = |stream: &mut TcpStream, trickle: bool| {
+                    let mut req = [0u8; DATA_HEADER_LEN];
+                    if stream.read_exact(&mut req).is_err() {
+                        return false;
+                    }
+                    let hdr = DataFrameHeader::from_bytes(&req).unwrap();
+                    let plen = if trickle { 128u32 } else { 0 };
+                    let mut resp = DataFrameHeader::new(
+                        DataOp::Get,
+                        hdr.req_id,
+                        hdr.key(),
+                        plen,
+                        0,
+                        if plen == 0 { 7 } else { 0 },
+                    );
+                    resp.status = DataStatus::Ok as u16;
+                    if stream.write_all(&resp.to_bytes()).is_err() {
+                        return false;
+                    }
+                    if plen > 0 {
+                        let end = Instant::now() + Duration::from_millis(1500);
+                        while Instant::now() < end && stream.write_all(&[0u8]).is_ok() {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                    true
+                };
+                if pooled && !serve(&mut stream, false) {
+                    return;
+                }
+                serve(&mut stream, true);
+            });
+            let mut pool = TcpPool::new(2);
+            pool.rpc_deadline = Duration::from_millis(300);
+            let mut out = Vec::new();
+            if pooled {
+                let resp = pool
+                    .rpc_get(addr, 1, BlockKey::ZERO, &mut out)
+                    .expect("first request succeeds and pools socket");
+                assert_eq!(resp.status, DataStatus::Ok as u16);
+            }
+            let started = Instant::now();
+            let err = pool
+                .rpc_get(addr, 2, BlockKey::ZERO, &mut out)
+                .expect_err("trickling peer must time out at rpc_deadline");
+            let elapsed = started.elapsed();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::TimedOut,
+                "pooled={pooled} unexpected error: {err}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(1200),
+                "pooled={pooled} RPC exceeded deadline: {elapsed:?}"
+            );
+            server.join().unwrap();
+        }
     }
 
     #[test]

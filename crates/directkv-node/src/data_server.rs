@@ -5,7 +5,7 @@
 //! immediately to 1-hop one-sided RDMA reads.
 
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use directkv_core::protocol::MAX_HLC_FUTURE_SKEW_NS;
 use directkv_core::protocol::{
-    tune_tcp_socket, write_vectored_all, DATA_HEADER_LEN, MAX_DP_PAYLOAD, MAX_PREFIX_RESOLVE_BYTES,
+    tune_tcp_socket, DATA_HEADER_LEN, MAX_DP_PAYLOAD, MAX_PREFIX_RESOLVE_BYTES,
     MAX_PREFIX_RESOLVE_KEYS,
 };
 use directkv_core::{BlockKey, DataFrameHeader, DataOp, DataStatus};
@@ -29,6 +29,52 @@ pub const MAX_CONCURRENT_CONNECTIONS: usize = 256;
 /// default leaves at least half of the server's slots for other sources while
 /// preventing a single source from exhausting all 256 slots.
 pub const DEFAULT_MAX_CONNS_PER_SOURCE: usize = MAX_CONCURRENT_CONNECTIONS / 2;
+/// Default global cap on in-flight request/response payload bytes across all
+/// data-plane connections handled by one server.
+pub const DEFAULT_MAX_INFLIGHT_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
+
+/// RAII reservation against the server-wide in-flight payload byte budget.
+struct PayloadBudgetGuard {
+    budget: Arc<AtomicUsize>,
+    reserved: usize,
+}
+
+impl PayloadBudgetGuard {
+    fn try_reserve(budget: &Arc<AtomicUsize>, bytes: usize) -> Option<Self> {
+        let mut cur = budget.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(bytes)?;
+            if next > DEFAULT_MAX_INFLIGHT_PAYLOAD_BYTES {
+                return None;
+            }
+            match budget.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Some(Self {
+                        budget: budget.clone(),
+                        reserved: bytes,
+                    })
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn shrink(&mut self, new_bytes: usize) {
+        if new_bytes < self.reserved {
+            let delta = self.reserved - new_bytes;
+            self.budget.fetch_sub(delta, Ordering::AcqRel);
+            self.reserved = new_bytes;
+        }
+    }
+}
+
+impl Drop for PayloadBudgetGuard {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.budget.fetch_sub(self.reserved, Ordering::AcqRel);
+        }
+    }
+}
 
 fn current_time_ns() -> u64 {
     SystemTime::now()
@@ -88,6 +134,8 @@ pub struct DataServer {
     pub total_requests: Arc<AtomicU64>,
     /// High-water mark of the per-connection receive payload buffer capacity.
     pub peak_rx_payload_bytes: Arc<AtomicUsize>,
+    /// Shared in-flight payload byte budget across all data connections.
+    pub payload_budget: Arc<AtomicUsize>,
 }
 
 impl DataServer {
@@ -109,6 +157,7 @@ impl DataServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let total_requests = Arc::new(AtomicU64::new(0));
         let peak_rx_payload_bytes = Arc::new(AtomicUsize::new(0));
+        let payload_budget = Arc::new(AtomicUsize::new(0));
         let active_connections = Arc::new(AtomicUsize::new(0));
         let per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -116,6 +165,7 @@ impl DataServer {
         let stop = shutdown.clone();
         let reqs = total_requests.clone();
         let peak_rx = peak_rx_payload_bytes.clone();
+        let budget = payload_budget.clone();
         let active = active_connections.clone();
         let per_ip = per_ip_counts.clone();
 
@@ -162,6 +212,7 @@ impl DataServer {
                             let reqs_c = reqs.clone();
                             let active_c = active.clone();
                             let peak_c = peak_rx.clone();
+                            let budget_c = budget.clone();
                             let per_ip_c = per_ip.clone();
                             let spawned = thread::Builder::new()
                                 .name(format!("dkv-data-conn-{}", node_id))
@@ -194,6 +245,7 @@ impl DataServer {
                                         stop_c,
                                         reqs_c,
                                         peak_c,
+                                        budget_c,
                                         idle_timeout,
                                     );
                                 });
@@ -239,6 +291,7 @@ impl DataServer {
             accept_thread: Mutex::new(Some(accept_thread)),
             total_requests,
             peak_rx_payload_bytes,
+            payload_budget,
         })
     }
 
@@ -267,12 +320,13 @@ fn handle_connection(
     shutdown: Arc<AtomicBool>,
     total_requests: Arc<AtomicU64>,
     peak_rx_payload_bytes: Arc<AtomicUsize>,
+    payload_budget: Arc<AtomicUsize>,
     idle_timeout: Duration,
 ) {
     let mut hdr_buf = [0u8; DATA_HEADER_LEN];
     const RETAINED_BYTES: usize = 262_144;
     let mut rx_payload = Vec::new();
-    let mut tx_payload = Vec::with_capacity(262_144);
+    let mut tx_payload = Vec::new();
     let mut last_activity = Instant::now();
     // Bound fresh connections that never deliver a complete header so idle
     // sockets cannot hold a per-IP/global slot for the long idle timeout.
@@ -325,9 +379,51 @@ fn handle_connection(
         if plen > limit || bad_prefix {
             let mut resp = DataFrameHeader::new(op, req.req_id, req.key(), 0, 0, 0);
             resp.status = DataStatus::BadRequest as u16;
-            let _ = stream.write_all(&resp.to_bytes());
+            let _ = write_all_deadline(
+                &mut stream,
+                &resp.to_bytes(),
+                Instant::now() + FRAME_TIMEOUT,
+                &shutdown,
+            );
             break;
         }
+        // Reserve the announced body bytes before buffering them. On budget
+        // exhaustion, fail closed with StorageErr without reading the body
+        // into memory, then close the connection.
+        let _payload_guard = if plen > 0 {
+            match PayloadBudgetGuard::try_reserve(&payload_budget, plen) {
+                Some(guard) => Some(guard),
+                None => {
+                    let mut drain = [0u8; 4096];
+                    let mut remaining = plen;
+                    while remaining > 0 {
+                        let chunk = remaining.min(drain.len());
+                        if read_exact_deadline(
+                            &mut stream,
+                            &mut drain[..chunk],
+                            &shutdown,
+                            frame_deadline,
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                        remaining -= chunk;
+                    }
+                    let mut resp = DataFrameHeader::new(op, req.req_id, req.key(), 0, 0, 0);
+                    resp.status = DataStatus::StorageErr as u16;
+                    let _ = write_all_deadline(
+                        &mut stream,
+                        &resp.to_bytes(),
+                        Instant::now() + FRAME_TIMEOUT,
+                        &shutdown,
+                    );
+                    break;
+                }
+            }
+        } else {
+            None
+        };
         if plen > 0 {
             rx_payload.clear();
             let mut received = 0usize;
@@ -357,6 +453,7 @@ fn handle_connection(
 
         total_requests.fetch_add(1, Ordering::Relaxed);
         let key = req.key();
+        let resp_deadline = Instant::now() + FRAME_TIMEOUT;
 
         match op {
             DataOp::Put => {
@@ -395,7 +492,9 @@ fn handle_connection(
                         }
                     }
                 }
-                if stream.write_all(&resp.to_bytes()).is_err() {
+                if write_all_deadline(&mut stream, &resp.to_bytes(), resp_deadline, &shutdown)
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -403,34 +502,73 @@ fn handle_connection(
             DataOp::Get => {
                 tx_payload.clear();
                 let mut resp = DataFrameHeader::new(DataOp::Get, req.req_id, key, 0, 0, 0);
-                match storage.get(key, &mut tx_payload) {
-                    Ok(Some(gr)) if gr.len <= MAX_DP_PAYLOAD => {
-                        resp.status = DataStatus::Ok as u16;
-                        resp.payload_len = gr.len as u32;
-                        resp.payload_crc32c = gr.crc32c;
-                        resp.hlc_ts = gr.hlc_ts;
-                        resp.slot_idx = gr.slot_idx;
-                        resp.slot_gen_lo = (gr.slot_gen & 0xFFFF_FFFF) as u32;
-                        let hb = resp.to_bytes();
-                        if write_vectored_all(&mut stream, &hb, &tx_payload[..gr.len]).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(None) => {
-                        resp.status = DataStatus::NotFound as u16;
-                        // Report ONLY the exact per-key tombstone (0 if none).
-                        // Never leak the global GC floor as a per-key tombstone.
-                        resp.hlc_ts = storage.exact_tombstone_hlc(key);
-                        if stream.write_all(&resp.to_bytes()).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Some(_)) | Err(_) => {
+                let get_cap = storage.slab.config.max_payload_len.min(MAX_DP_PAYLOAD);
+                match PayloadBudgetGuard::try_reserve(&payload_budget, get_cap) {
+                    None => {
                         resp.status = DataStatus::StorageErr as u16;
-                        if stream.write_all(&resp.to_bytes()).is_err() {
+                        if write_all_deadline(
+                            &mut stream,
+                            &resp.to_bytes(),
+                            resp_deadline,
+                            &shutdown,
+                        )
+                        .is_err()
+                        {
                             break;
                         }
                     }
+                    Some(mut guard) => match storage.get(key, &mut tx_payload) {
+                        Ok(Some(gr)) if gr.len <= MAX_DP_PAYLOAD => {
+                            guard.shrink(gr.len);
+                            resp.status = DataStatus::Ok as u16;
+                            resp.payload_len = gr.len as u32;
+                            resp.payload_crc32c = gr.crc32c;
+                            resp.hlc_ts = gr.hlc_ts;
+                            resp.slot_idx = gr.slot_idx;
+                            resp.slot_gen_lo = (gr.slot_gen & 0xFFFF_FFFF) as u32;
+                            let hb = resp.to_bytes();
+                            if write_vectored_all_deadline(
+                                &mut stream,
+                                &hb,
+                                &tx_payload[..gr.len],
+                                resp_deadline,
+                                &shutdown,
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            resp.status = DataStatus::NotFound as u16;
+                            // Report ONLY the exact per-key tombstone (0 if none).
+                            // Never leak the global GC floor as a per-key tombstone.
+                            resp.hlc_ts = storage.exact_tombstone_hlc(key);
+                            if write_all_deadline(
+                                &mut stream,
+                                &resp.to_bytes(),
+                                resp_deadline,
+                                &shutdown,
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(Some(_)) | Err(_) => {
+                            resp.status = DataStatus::StorageErr as u16;
+                            if write_all_deadline(
+                                &mut stream,
+                                &resp.to_bytes(),
+                                resp_deadline,
+                                &shutdown,
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    },
                 }
             }
 
@@ -483,7 +621,15 @@ fn handle_connection(
                 );
                 resp.status = DataStatus::Ok as u16;
                 let hb = resp.to_bytes();
-                if write_vectored_all(&mut stream, &hb, &tx_payload).is_err() {
+                if write_vectored_all_deadline(
+                    &mut stream,
+                    &hb,
+                    &tx_payload,
+                    resp_deadline,
+                    &shutdown,
+                )
+                .is_err()
+                {
                     break;
                 }
             }
@@ -500,7 +646,9 @@ fn handle_connection(
                     };
                     resp.hlc_ts = storage.exact_tombstone_hlc(key);
                 }
-                if stream.write_all(&resp.to_bytes()).is_err() {
+                if write_all_deadline(&mut stream, &resp.to_bytes(), resp_deadline, &shutdown)
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -508,7 +656,9 @@ fn handle_connection(
             DataOp::Ping => {
                 let mut resp = DataFrameHeader::new(DataOp::Ping, req.req_id, key, 0, 0, 0);
                 resp.status = DataStatus::Ok as u16;
-                if stream.write_all(&resp.to_bytes()).is_err() {
+                if write_all_deadline(&mut stream, &resp.to_bytes(), resp_deadline, &shutdown)
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -600,6 +750,96 @@ fn read_exact_deadline(
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn remaining_write_budget(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "response write deadline exceeded",
+        ))
+    } else {
+        Ok(remaining)
+    }
+}
+
+/// Write `buf` while re-arming the socket write timeout with the remaining
+/// absolute deadline and honoring shutdown before every syscall chunk.
+fn write_all_deadline(
+    stream: &mut TcpStream,
+    buf: &[u8],
+    deadline: Instant,
+    shutdown: &AtomicBool,
+) -> io::Result<()> {
+    let mut off = 0usize;
+    while off < buf.len() {
+        if shutdown.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "shutting down"));
+        }
+        let _ = stream.set_write_timeout(Some(remaining_write_budget(deadline)?));
+        match stream.write(&buf[off..]) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero")),
+            Ok(n) => off += n,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                // Re-check the absolute deadline and shutdown flag.
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Vectored header+payload write bounded by one absolute wall-clock deadline.
+fn write_vectored_all_deadline(
+    stream: &mut TcpStream,
+    hdr: &[u8],
+    payload: &[u8],
+    deadline: Instant,
+    shutdown: &AtomicBool,
+) -> io::Result<()> {
+    let mut h_off = 0usize;
+    let mut p_off = 0usize;
+    while h_off < hdr.len() || p_off < payload.len() {
+        if shutdown.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "shutting down"));
+        }
+        let _ = stream.set_write_timeout(Some(remaining_write_budget(deadline)?));
+        let mut slices = [IoSlice::new(&[]), IoSlice::new(&[])];
+        let mut count = 0;
+        if h_off < hdr.len() {
+            slices[count] = IoSlice::new(&hdr[h_off..]);
+            count += 1;
+        }
+        if p_off < payload.len() {
+            slices[count] = IoSlice::new(&payload[p_off..]);
+            count += 1;
+        }
+        let n = match stream.write_vectored(&slices[..count]) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero")),
+            Ok(n) => n,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let h_rem = hdr.len() - h_off;
+        if n <= h_rem {
+            h_off += n;
+        } else {
+            h_off = hdr.len();
+            p_off += n - h_rem;
         }
     }
     Ok(())
@@ -1067,6 +1307,60 @@ mod tests {
             elapsed < PRE_HEADER_TIMEOUT + Duration::from_secs(2),
             "fresh idle connection was not closed at short pre-header deadline: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn exhausted_payload_budget_fails_closed_and_releases_on_drop() {
+        let mut cfg = NodeConfig::local_default(1, 8, 4096);
+        cfg.enable_shm_rdma = false;
+        cfg.try_mlock = false;
+        let node = DirectKvNode::start(cfg).unwrap();
+        let addr = node.data_server.local_addr;
+        let key = BlockKey::from_bytes(84, b"server-budget");
+
+        let budget = Arc::new(AtomicUsize::new(0));
+        let full = PayloadBudgetGuard::try_reserve(&budget, DEFAULT_MAX_INFLIGHT_PAYLOAD_BYTES)
+            .expect("full budget reserves once");
+        assert!(PayloadBudgetGuard::try_reserve(&budget, 1).is_none());
+        drop(full);
+        assert_eq!(budget.load(Ordering::Acquire), 0);
+        let small = PayloadBudgetGuard::try_reserve(&budget, 7).unwrap();
+        assert_eq!(budget.load(Ordering::Acquire), 7);
+        drop(small);
+        assert_eq!(budget.load(Ordering::Acquire), 0);
+
+        // Exhaust the server's shared budget: Put and Get fail closed.
+        node.data_server
+            .payload_budget
+            .store(DEFAULT_MAX_INFLIGHT_PAYLOAD_BYTES, Ordering::SeqCst);
+        let payload = vec![0x5Au8; 128];
+        assert_eq!(
+            DataStatus::from_u16(send_put(addr, key, 10, &payload).status),
+            DataStatus::StorageErr
+        );
+        let (resp, body) = send_get(addr, key);
+        assert_eq!(DataStatus::from_u16(resp.status), DataStatus::StorageErr);
+        assert!(body.is_empty());
+
+        // Releasing the budget allows normal requests and reservations drain.
+        node.data_server
+            .payload_budget
+            .store(0, Ordering::SeqCst);
+        let ok = send_put(addr, key, 10, &payload);
+        assert_eq!(DataStatus::from_u16(ok.status), DataStatus::Ok);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while node.data_server.payload_budget.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline, "payload budget leaked after put");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (resp, body) = send_get(addr, key);
+        assert_eq!(DataStatus::from_u16(resp.status), DataStatus::Ok);
+        assert_eq!(body, payload);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while node.data_server.payload_budget.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline, "payload budget leaked after get");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
