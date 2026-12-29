@@ -99,6 +99,12 @@ pub struct ClientMetrics {
 const RDMA_RETRY_ATTEMPTS: usize = 4;
 /// Hard cap on descriptors merged from one topology refresh round.
 const MAX_TOPOLOGY_MEMBERS: usize = 2048;
+/// Hard cap on control endpoints probed per topology refresh so a large or
+/// ghost-filled membership cannot serialize 150ms timeouts across every node.
+const MAX_REFRESH_TARGETS: usize = 16;
+/// Budget reserved among refresh targets for Suspect/Dead endpoints so a
+/// directly reachable restarted node can revive itself via SnapshotResp.
+const MAX_REFRESH_RECOVERY_TARGETS: usize = 4;
 
 fn rdma_read_with_retry(
     reader: &directkv_core::RemoteSlabReader,
@@ -1002,7 +1008,32 @@ fn bind_udp_for_target(target: &SocketAddr) -> io::Result<UdpSocket> {
     Ok(sock)
 }
 
-static SNAPSHOT_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+thread_local! {
+    static TL_SNAPSHOT_NONCE_STATE: std::collections::hash_map::RandomState =
+        std::collections::hash_map::RandomState::new();
+}
+
+static SNAPSHOT_NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Unpredictable per-request `SnapshotReq.seq` nonce so responses cannot be
+/// forged/replayed by guessing a sequential counter. Mixes OS-entropy-seeded
+/// `RandomState` keys, wall clock, process id, and a monotonic counter.
+fn next_snapshot_nonce() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let seq = SNAPSHOT_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mixed = TL_SNAPSHOT_NONCE_STATE.with(|state| {
+        let mut h = state.build_hasher();
+        h.write_u64(current_time_ns());
+        h.write_u64(seq);
+        h.write_u64(std::process::id() as u64);
+        h.finish()
+    });
+    if mixed == 0 {
+        seq.max(1)
+    } else {
+        mixed
+    }
+}
 
 #[inline]
 fn topology_status_rank(status: NodeStatus) -> u8 {
@@ -1032,7 +1063,7 @@ fn client_sentinel_descriptor(node_id: u32) -> NodeDescriptor {
 }
 
 fn new_client_membership() -> MembershipTable {
-    MembershipTable::new(
+    MembershipTable::new_client_sentinel(
         client_sentinel_descriptor(u32::MAX),
         Duration::from_secs(60),
         Duration::from_secs(120),
@@ -1065,18 +1096,53 @@ fn refresh_topology_once(
     snapshot_lock: &RwLock<Arc<RoutingSnapshot>>,
     table: &MembershipTable,
 ) -> io::Result<usize> {
-    // Try all known alive nodes first, then static seeds (zero master!)
-    let mut targets: Vec<SocketAddr> = {
+    // Try static seeds first, then a bounded set of known alive nodes plus a
+    // bounded recovery budget of Suspect/Dead endpoints (zero master!). Target
+    // probing is capped so a large/ghost-filled membership cannot serialize
+    // 150ms recv timeouts across every node on each refresh.
+    let (alive_addrs, recovery_addrs): (Vec<SocketAddr>, Vec<SocketAddr>) = {
         let r = ring_lock.read();
-        r.nodes
-            .values()
-            .filter(|n| n.status == NodeStatus::Alive)
-            .map(|n| n.control_addr)
-            .collect()
+        let mut alive = Vec::new();
+        let mut recovering = Vec::new();
+        for n in r.nodes.values() {
+            if n.status == NodeStatus::Alive {
+                alive.push(n.control_addr);
+            } else {
+                recovering.push(n.control_addr);
+            }
+        }
+        (alive, recovering)
     };
+    let mut targets: Vec<SocketAddr> = Vec::with_capacity(MAX_REFRESH_TARGETS);
+    let mut seen_targets: HashSet<SocketAddr> = HashSet::with_capacity(MAX_REFRESH_TARGETS);
     for &s in seeds {
-        if !targets.contains(&s) {
+        if targets.len() >= MAX_REFRESH_TARGETS {
+            break;
+        }
+        if seen_targets.insert(s) {
             targets.push(s);
+        }
+    }
+    let recovery_budget = if recovery_addrs.is_empty() {
+        0
+    } else {
+        MAX_REFRESH_RECOVERY_TARGETS.min(MAX_REFRESH_TARGETS)
+    };
+    let alive_cap = MAX_REFRESH_TARGETS.saturating_sub(recovery_budget);
+    for addr in alive_addrs {
+        if targets.len() >= alive_cap {
+            break;
+        }
+        if seen_targets.insert(addr) {
+            targets.push(addr);
+        }
+    }
+    for addr in recovery_addrs.into_iter().take(recovery_budget) {
+        if targets.len() >= MAX_REFRESH_TARGETS {
+            break;
+        }
+        if seen_targets.insert(addr) {
+            targets.push(addr);
         }
     }
 
@@ -1104,7 +1170,7 @@ fn refresh_topology_once(
                 v6_sock.as_ref().unwrap()
             }
         };
-        let req_seq = SNAPSHOT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+        let req_seq = next_snapshot_nonce();
         let req = ControlMsg::SnapshotReq { seq: req_seq }.encode();
         if sock.send_to(&req, target).is_err() {
             continue;
@@ -1131,15 +1197,13 @@ fn refresh_topology_once(
                     if seq != req_seq {
                         continue;
                     }
-                    // Identify the responder's own descriptor (the one whose
-                    // control_addr matches the queried/responding endpoint) so
-                    // its direct Alive rejoin beats stale indirect suspicion.
-                    // Only that single descriptor gets direct-contact
-                    // semantics; any duplicate/stale entry for the same node
-                    // in the same response remains indirect.
-                    let sender_idx = members.iter().position(|m| m.control_addr == src);
-                    for (idx, m) in members.into_iter().enumerate() {
-                        let direct = sender_idx == Some(idx);
+                    // Bind direct-contact semantics ONLY to the pre-refresh
+                    // table's known owner of the responding endpoint. Unknown
+                    // sources get indirect admission only and can never
+                    // mutate an existing endpoint via direct contact.
+                    let src_owner = table.member_by_control_addr(src).map(|d| d.node_id);
+                    for m in members.into_iter() {
+                        let direct = Some(m.node_id) == src_owner && m.control_addr == src;
                         let id = m.node_id;
                         match collected.get(&id) {
                             Some((cur, cur_direct))
@@ -1170,6 +1234,9 @@ fn refresh_topology_once(
     }
 
     if responses == 0 {
+        // Still run expiry so stale ghosts do not accumulate while the
+        // control plane is unreachable.
+        let _ = table.sweep_timeouts();
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "failed to query topology snapshot from any node",
@@ -1201,7 +1268,26 @@ fn refresh_topology_once(
         }
     }
     let sentinel_id = table.self_id();
+    let observed: Vec<(u32, NodeDescriptor)> = collected
+        .iter()
+        .map(|(&id, (desc, _))| (id, desc.clone()))
+        .collect();
     table.merge_members_with_direct(collected.into_values());
+    // Refresh liveness for members confirmed Alive by an accepted snapshot,
+    // then sweep timeouts so ghosts of dead/decommissioned nodes expire.
+    for (id, desc) in observed {
+        if id == sentinel_id {
+            continue;
+        }
+        let observed_alive = desc.status == NodeStatus::Alive
+            && table
+                .member_by_node_id(id)
+                .is_some_and(|cur| cur.status == NodeStatus::Alive && cur == desc);
+        if observed_alive {
+            table.mark_heard(id);
+        }
+    }
+    let _ = table.sweep_timeouts();
     let mut new_ring = table.ring_snapshot();
     new_ring.nodes.remove(&sentinel_id);
     new_ring.rebuild_vnodes();
@@ -1562,6 +1648,154 @@ mod tests {
             .encode();
             sock.send_to(&resp, src).unwrap();
         })
+    }
+
+    #[test]
+    fn non_seed_dead_member_recovers_via_restarted_alive_snapshot() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let srv_addr = server.local_addr().unwrap();
+        let node1 = NodeDescriptor {
+            node_id: 1,
+            control_addr: srv_addr,
+            ..snapshot_member(1)
+        };
+        let node2_ctrl: SocketAddr = "127.0.0.1:45999".parse().unwrap();
+        let node2_data: SocketAddr = "127.0.0.1:46999".parse().unwrap();
+        let node2_alive1 = NodeDescriptor {
+            node_id: 2,
+            incarnation: 1,
+            status: NodeStatus::Alive,
+            control_addr: node2_ctrl,
+            data_addr: node2_data,
+            ..snapshot_member(2)
+        };
+        let mut node2_dead = node2_alive1.clone();
+        node2_dead.status = NodeStatus::Dead;
+        let mut node2_alive2 = node2_alive1.clone();
+        node2_alive2.incarnation = 2;
+        let resp_node1 = node1.clone();
+        let resp_alive1 = node2_alive1.clone();
+        let resp_dead = node2_dead.clone();
+        let resp_alive2 = node2_alive2.clone();
+        let server_thread = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            for round in 0..3 {
+                let (n, src) = server.recv_from(&mut buf).unwrap();
+                let seq = match ControlMsg::decode(&buf[..n]).unwrap() {
+                    ControlMsg::SnapshotReq { seq } => seq,
+                    _ => panic!("expected SnapshotReq"),
+                };
+                let members = match round {
+                    0 => vec![resp_node1.clone(), resp_alive1.clone()],
+                    1 => vec![resp_node1.clone(), resp_dead.clone()],
+                    _ => vec![resp_node1.clone(), resp_alive2.clone()],
+                };
+                let resp = ControlMsg::SnapshotResp {
+                    seq,
+                    epoch: (round + 1) as u64,
+                    members,
+                }
+                .encode();
+                server.send_to(&resp, src).unwrap();
+            }
+        });
+
+        let table = new_client_membership();
+        let ring = RwLock::new(ConsistentHashRing::new(128));
+        let rdma = ShmRdmaFabric::new();
+        let epoch = AtomicU64::new(0);
+        let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
+            ConsistentHashRing::new(128),
+            &rdma,
+        )));
+        assert_eq!(
+            refresh_topology_once(&[srv_addr], &ring, &rdma, &epoch, &snap, &table).unwrap(),
+            2
+        );
+        assert_eq!(
+            refresh_topology_once(&[srv_addr], &ring, &rdma, &epoch, &snap, &table).unwrap(),
+            1,
+            "snapshot Dead report must remove node2 from alive ring"
+        );
+        assert_eq!(
+            refresh_topology_once(&[srv_addr], &ring, &rdma, &epoch, &snap, &table).unwrap(),
+            2,
+            "restarted non-seed node must recover from persistent membership Dead"
+        );
+        let r = ring.read();
+        let recovered = r.get_node(2).expect("node2 recovered");
+        assert_eq!(recovered.status, NodeStatus::Alive);
+        assert_eq!(recovered.incarnation, 2);
+        assert_eq!(recovered.control_addr, node2_ctrl);
+        assert_eq!(recovered.data_addr, node2_data);
+        drop(r);
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn snapshot_responder_cannot_gain_direct_for_victim_node_id() {
+        let good_ctrl: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let good_data: SocketAddr = "127.0.0.1:42001".parse().unwrap();
+        let victim = NodeDescriptor {
+            node_id: 2,
+            incarnation: 1,
+            status: NodeStatus::Alive,
+            control_addr: good_ctrl,
+            data_addr: good_data,
+            ..snapshot_member(2)
+        };
+        let table = new_client_membership();
+        assert!(table.merge_member(victim.clone(), false));
+
+        // Unknown source (not the pre-refresh owner of its endpoint) tries to
+        // claim victim node_id with direct-contact semantics.
+        let attacker_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let attacker_addr = attacker_sock.local_addr().unwrap();
+        let mut spoof = victim.clone();
+        spoof.incarnation = 2;
+        spoof.control_addr = attacker_addr;
+        spoof.data_addr = "127.0.0.1:42002".parse().unwrap();
+        let resp = spoof.clone();
+        let handle = spawn_one_responder(attacker_sock, vec![resp], 9);
+
+        let ring = RwLock::new(ConsistentHashRing::new(128));
+        let rdma = ShmRdmaFabric::new();
+        let epoch = AtomicU64::new(0);
+        let snap = RwLock::new(Arc::new(RoutingSnapshot::from_ring(
+            ConsistentHashRing::new(128),
+            &rdma,
+        )));
+        assert_eq!(
+            refresh_topology_once(&[attacker_addr], &ring, &rdma, &epoch, &snap, &table).unwrap(),
+            1
+        );
+        let r = ring.read();
+        let kept = r.get_node(2).expect("victim must remain");
+        assert_eq!(kept.control_addr, good_ctrl);
+        assert_eq!(kept.data_addr, good_data);
+        assert_eq!(
+            kept.incarnation, 1,
+            "spoofing unknown responder must not gain direct endpoint mutation"
+        );
+        drop(r);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn snapshot_request_nonces_are_nonzero_and_not_sequential() {
+        let mut seen = HashSet::new();
+        for _ in 0..16 {
+            let n = next_snapshot_nonce();
+            assert_ne!(n, 0, "snapshot request nonce must be non-zero");
+            assert!(seen.insert(n), "nonce must not repeat");
+        }
+        let a = next_snapshot_nonce();
+        let b = next_snapshot_nonce();
+        assert_ne!(
+            b,
+            a.wrapping_add(1),
+            "nonce must not be a predictable sequential counter"
+        );
     }
 
     #[test]

@@ -223,6 +223,16 @@ impl NvmeStripedTier {
             xor_crcs.load(Ordering::Relaxed),
         ))
     }
+
+    /// Minimum GC floor across backing tiers. Used by the engine to detect a
+    /// lagging tier after a partial advance so a retry catches it up.
+    pub fn min_gc_floor_hlc(&self) -> u64 {
+        self.tiers
+            .iter()
+            .map(|t| t.gc_floor_hlc())
+            .min()
+            .unwrap_or(0)
+    }
 }
 
 impl NvmeBackend for NvmeStripedTier {
@@ -285,11 +295,26 @@ impl NvmeBackend for NvmeStripedTier {
             .unwrap_or(0)
     }
 
+    fn min_gc_floor_hlc(&self) -> u64 {
+        NvmeStripedTier::min_gc_floor_hlc(self)
+    }
+
     fn advance_gc_floor_hlc(&self, floor: u64) -> io::Result<()> {
+        // Best-effort: advance EVERY tier even if one fails, recording the
+        // first error so healthy tiers are not left behind and a retry can
+        // catch up the failed tier using the minimum floor.
+        let mut first_err: Option<io::Error> = None;
         for tier in &self.tiers {
-            tier.advance_gc_floor_hlc(floor)?;
+            if let Err(e) = tier.advance_gc_floor_hlc(floor) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
         }
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     fn stats(&self) -> NvmeStats {

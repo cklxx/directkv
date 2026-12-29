@@ -80,6 +80,12 @@ pub trait NvmeBackend: Send + Sync {
     fn gc_floor_hlc(&self) -> u64 {
         0
     }
+    /// Minimum durable floor across backing tiers. Single-tier backends report
+    /// their own floor; striped backends report the lagging tier so retries
+    /// always catch it up.
+    fn min_gc_floor_hlc(&self) -> u64 {
+        self.gc_floor_hlc()
+    }
     /// Durably advance the GC HLC floor watermark.
     fn advance_gc_floor_hlc(&self, _floor: u64) -> io::Result<()> {
         Ok(())
@@ -109,6 +115,9 @@ impl NvmeBackend for NvmeTier {
         NvmeTier::recovered_key_states(self)
     }
     fn gc_floor_hlc(&self) -> u64 {
+        NvmeTier::gc_floor_hlc(self)
+    }
+    fn min_gc_floor_hlc(&self) -> u64 {
         NvmeTier::gc_floor_hlc(self)
     }
     fn advance_gc_floor_hlc(&self, floor: u64) -> io::Result<()> {
@@ -627,7 +636,9 @@ impl NvmeTier {
                 return Err(e);
             }
         }
-        if !slab_existed {
+        // Missing OR pre-existing zero-byte slabs are created/re-initialized in
+        // place, so the parent directory entry must be synced for both cases.
+        if fresh_slab || !slab_existed {
             let sync_res = if fail_new_slab_dir_sync {
                 Err(io::Error::other(
                     "injected new slab parent dir sync_all failure",
@@ -777,10 +788,10 @@ impl NvmeTier {
         drop(hdr_scratch);
         let (gc_keys_to_prune, gc_pruned_max) = plan_lww_gc(&index, &lww, MAX_LWW_STATES);
         let gc_floor = replayed.gc_floor_hlc.max(gc_pruned_max);
-        if gc_floor == u64::MAX {
+        if gc_floor > crate::MAX_VALID_HLC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "persisted gc_floor_hlc must be strictly below u64::MAX",
+                "persisted gc_floor_hlc must not use a reserved HLC sentinel",
             ));
         }
         // Persist the floor BEFORE pruning any tombstones/watermarks in memory.
@@ -896,10 +907,10 @@ impl NvmeTier {
         if max_hlc == 0 {
             return Ok(());
         }
-        if max_hlc == u64::MAX {
+        if max_hlc > crate::MAX_VALID_HLC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "gc floor must be strictly below u64::MAX",
+                "gc floor must not use a reserved HLC sentinel",
             ));
         }
         let cur = self.gc_floor_hlc.load(Ordering::Acquire);
@@ -1076,7 +1087,7 @@ impl NvmeTier {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "nvme mutation hlc_ts must be non-zero and not u64::MAX",
+                "nvme mutation hlc_ts must be valid (non-zero and not a reserved sentinel)",
             ));
         }
         let mut lww = self.lww.lock();
@@ -1705,7 +1716,7 @@ impl NvmeTier {
         if !crate::valid_mutation_hlc(hlc_ts) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "delete hlc_ts must be non-zero and not u64::MAX",
+                "delete hlc_ts must be valid (non-zero and not a reserved sentinel)",
             ));
         }
         // Consistent lock order: log -> worker -> lww -> index -> slot_keys.
@@ -2837,6 +2848,57 @@ mod tests {
     }
 
     #[test]
+    fn p2_5_zero_byte_slab_reinit_fsyncs_parent_dir() {
+        let (dir, _guard) = unique_dir("zero-slab-dirsync");
+        let path = dir.join("node.slab");
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        let cfg = small_cfg(path.clone(), 4, 0);
+        let err = NvmeTier::open_inner_with_faults(cfg.clone(), true, false)
+            .err()
+            .expect("zero-byte slab re-init must run parent-dir fsync");
+        assert!(err.to_string().contains("injected new slab parent dir"));
+        assert!(
+            !path.exists(),
+            "failed zero-byte slab re-init must unlink the slab"
+        );
+        // Healthy retry re-initializes the slab cleanly.
+        let tier = NvmeTier::open(cfg).expect("re-init zero-byte slab");
+        assert!(!tier.is_poisoned());
+        assert!(std::fs::metadata(&path).unwrap().len() > 0);
+    }
+
+    #[test]
+    fn p2_3_striped_advance_gc_floor_advances_all_tiers_and_tracks_min() {
+        let (dir, _guard) = unique_dir("striped-gc-floor-partial");
+        let d0 = dir.join("d0");
+        let d1 = dir.join("d1");
+        std::fs::create_dir_all(&d0).unwrap();
+        std::fs::create_dir_all(&d1).unwrap();
+        let striped = NvmeStripedTier::open(make_cfg(d0.join("node.slab"), vec![d1])).unwrap();
+        assert_eq!(striped.disk_count(), 2);
+        // Fail the FIRST tier's WAL append so a naive `?` loop would abort
+        // before advancing the second tier.
+        striped.tier(0).log.lock().faults.fail_append_sync = true;
+        let err = striped
+            .advance_gc_floor_hlc(100)
+            .expect_err("partial advance must report the failed tier");
+        assert!(!err.to_string().is_empty());
+        assert_eq!(striped.tier(0).gc_floor_hlc(), 0);
+        assert_eq!(
+            striped.tier(1).gc_floor_hlc(),
+            100,
+            "healthy tier must still advance after first tier failure"
+        );
+        assert_eq!(striped.gc_floor_hlc(), 100);
+        assert_eq!(
+            striped.min_gc_floor_hlc(),
+            0,
+            "min tier floor exposes the lagging tier for retry"
+        );
+    }
+
+    #[test]
     fn p2_3_missing_slab_with_nonempty_sidecars_fails_closed() {
         let (dir, _guard) = unique_dir("missing-slab-sidecar");
         let path = dir.join("node.slab");
@@ -2927,7 +2989,7 @@ mod tests {
         let tier = NvmeTier::open(cfg).unwrap();
         let key = BlockKey::new(0x81, 1);
         let payload = sample_payload(3);
-        for bad_hlc in [0u64, u64::MAX] {
+        for bad_hlc in [0u64, u64::MAX - 1, u64::MAX] {
             let err = tier
                 .write_batch(&[batch_item(key, &payload, bad_hlc)])
                 .expect_err("poison/zero write_batch HLC must be rejected");
@@ -2941,11 +3003,13 @@ mod tests {
         assert_eq!(tier.recovered_key_states().len(), 0);
         assert_eq!(tier.gc_floor_hlc(), 0);
 
-        let err = tier
-            .advance_gc_floor_hlc(u64::MAX)
-            .expect_err("gc floor at u64::MAX must be rejected");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(tier.gc_floor_hlc(), 0);
+        for bad_floor in [u64::MAX - 1, u64::MAX] {
+            let err = tier
+                .advance_gc_floor_hlc(bad_floor)
+                .expect_err("reserved HLC floor sentinel must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(tier.gc_floor_hlc(), 0);
+        }
 
         // Tier stays writable after rejected sentinels (no permanent lock).
         assert_eq!(

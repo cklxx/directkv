@@ -21,11 +21,26 @@ pub const MAX_VALID_INCARNATION: u64 = u64::MAX - 2;
 
 /// Maximum incarnation leap accepted from indirect (non-direct-contact)
 /// gossip relative to the currently known incarnation, so unverified member
-/// lists cannot pin a peer/self at the saturation ceiling.
+/// lists cannot pin a peer at the saturation ceiling.
 const MAX_INDIRECT_INCARNATION_JUMP: u64 = 1;
+
+/// Maximum incarnation increase a single indirect (unverified) self-view may
+/// apply to our own descriptor. A restarted node still outbids reasonable
+/// stale incarnations, while a forged `Suspect@(MAX_VALID - 1)` cannot jump
+/// self straight to the saturation ceiling. Direct contact may refute up to
+/// the ceiling.
+const MAX_INDIRECT_SELF_REFUTATION_JUMP: u64 = 1 << 20;
+
+/// Upper bound on accepting an unseen `node_id` purely from indirect gossip,
+/// preventing an attacker from pre-seeding a new identity near the ceiling.
+const MAX_INITIAL_INDIRECT_INCARNATION: u64 = 1 << 20;
 
 struct TableInner {
     self_id: u32,
+    /// True when `self_id` is a synthetic client sentinel that is not a real
+    /// cluster member. Capacity accounting excludes it so a full
+    /// `MAX_MEMBERS`-node cluster fits alongside the sentinel.
+    synthetic_self: bool,
     ring: ConsistentHashRing,
     last_heard: HashMap<u32, Instant>,
     suspect_since: HashMap<u32, Instant>,
@@ -44,6 +59,26 @@ impl MembershipTable {
         suspect_timeout: Duration,
         dead_timeout: Duration,
     ) -> Self {
+        Self::new_with_self_mode(self_desc, suspect_timeout, dead_timeout, false)
+    }
+
+    /// Create a table whose `self_desc` is a synthetic client sentinel rather
+    /// than a real cluster node. The sentinel does not consume one of the
+    /// `MAX_MEMBERS` real-member slots, so a 1024-node cluster still fits.
+    pub fn new_client_sentinel(
+        self_desc: NodeDescriptor,
+        suspect_timeout: Duration,
+        dead_timeout: Duration,
+    ) -> Self {
+        Self::new_with_self_mode(self_desc, suspect_timeout, dead_timeout, true)
+    }
+
+    fn new_with_self_mode(
+        self_desc: NodeDescriptor,
+        suspect_timeout: Duration,
+        dead_timeout: Duration,
+        synthetic_self: bool,
+    ) -> Self {
         let self_id = self_desc.node_id;
         let mut ring = ConsistentHashRing::new(128);
         ring.upsert_member(self_desc);
@@ -52,6 +87,7 @@ impl MembershipTable {
         Self {
             inner: RwLock::new(TableInner {
                 self_id,
+                synthetic_self,
                 ring,
                 last_heard,
                 suspect_since: HashMap::new(),
@@ -178,8 +214,8 @@ impl MembershipTable {
     /// Merge a batch of descriptors with an explicit per-descriptor
     /// `direct_contact` flag. The indirect incarnation jump cap is enforced
     /// against each node's PRE-BATCH incarnation (or its first appearance in
-    /// this packet for a new node), so duplicate descriptors for the same
-    /// `node_id` in one packet cannot chain multiple `+1` jumps.
+    /// this packet for a new node), including self, so duplicate descriptors
+    /// for the same `node_id` in one packet cannot chain multiple jumps.
     pub fn merge_members_with_direct<I>(&self, members: I)
     where
         I: IntoIterator<Item = (NodeDescriptor, bool)>,
@@ -190,22 +226,35 @@ impl MembershipTable {
         let entries: Vec<(NodeDescriptor, bool)> = members.into_iter().collect();
         let mut baseline: HashMap<u32, u64> = HashMap::new();
         for (m, _) in &entries {
-            if m.node_id == self_id {
-                continue;
-            }
             if let Some(cur) = g.ring.nodes.get(&m.node_id) {
                 baseline.entry(m.node_id).or_insert(cur.incarnation);
             }
         }
+        let self_baseline = baseline.get(&self_id).copied();
         let mut any_changed = false;
         for (m, direct) in entries {
-            if m.node_id != self_id {
-                let base = *baseline.entry(m.node_id).or_insert(m.incarnation);
-                if !direct && m.incarnation > base.saturating_add(MAX_INDIRECT_INCARNATION_JUMP) {
-                    // Unverified indirect gossip cannot chain jumps within one
-                    // packet.
+            let base = *baseline.entry(m.node_id).or_insert(m.incarnation);
+            if m.node_id == self_id {
+                if !direct && m.incarnation > base.saturating_add(MAX_INDIRECT_SELF_REFUTATION_JUMP)
+                {
                     continue;
                 }
+                // One packet may raise our own incarnation at most once;
+                // subsequent self descriptors in the same batch cannot chain
+                // additional jumps.
+                if self_baseline.is_some_and(|b| {
+                    g.ring
+                        .nodes
+                        .get(&self_id)
+                        .is_some_and(|cur| cur.incarnation > b)
+                }) {
+                    continue;
+                }
+            } else if !direct && m.incarnation > base.saturating_add(MAX_INDIRECT_INCARNATION_JUMP)
+            {
+                // Unverified indirect gossip cannot chain jumps within one
+                // packet.
+                continue;
             }
             any_changed |= merge_one_locked(&mut g, m, direct, now).changed;
         }
@@ -398,6 +447,25 @@ fn endpoint_fields_differ(a: &NodeDescriptor, b: &NodeDescriptor) -> bool {
         || a.numa_node != b.numa_node
 }
 
+/// Identity endpoint fields that must match before indirect Alive gossip may
+/// revive a Dead member (data/control endpoints, SHM name, RDMA rkey).
+fn revive_endpoint_matches(cur: &NodeDescriptor, desc: &NodeDescriptor) -> bool {
+    desc.data_addr == cur.data_addr
+        && desc.control_addr == cur.control_addr
+        && desc.shm_name == cur.shm_name
+        && desc.rkey == cur.rkey
+}
+
+/// Number of real cluster members currently occupying table slots. A
+/// synthetic client sentinel does not count against `MAX_MEMBERS`.
+fn member_slots_used(g: &TableInner) -> usize {
+    if g.synthetic_self {
+        g.ring.nodes.len().saturating_sub(1)
+    } else {
+        g.ring.nodes.len()
+    }
+}
+
 /// Merge one descriptor into the table.
 fn merge_one_locked(
     g: &mut TableInner,
@@ -427,11 +495,18 @@ fn merge_one_locked(
                     // ceiling.
                     return MergeOutcome::REJECTED;
                 }
+                let new_inc = desc.incarnation + 1;
+                if !direct_contact
+                    && new_inc.saturating_sub(me.incarnation) > MAX_INDIRECT_SELF_REFUTATION_JUMP
+                {
+                    // A single forged indirect suspicion near the ceiling must
+                    // not jump self straight to MAX_VALID.
+                    return MergeOutcome::REJECTED;
+                }
                 // A restarted node must be able to refute a peer's stale high
-                // incarnation for us (e.g. Alive@5 when we restarted at 1), so
-                // the indirect jump cap deliberately does not apply to self
-                // refutation; only the sentinel ceiling above bounds it.
-                me.incarnation = desc.incarnation + 1;
+                // incarnation for us (e.g. Alive@5 when we restarted at 1),
+                // bounded by the indirect jump cap above.
+                me.incarnation = new_inc;
                 me.status = NodeStatus::Alive;
                 return MergeOutcome {
                     accepted: true,
@@ -447,14 +522,17 @@ fn merge_one_locked(
             if desc.incarnation >= MAX_VALID_INCARNATION {
                 return MergeOutcome::REJECTED;
             }
-            // A restarted self at a low incarnation must be able to outbid a
-            // stale high Alive incarnation regardless of how it was learned;
-            // only the sentinel ceiling bounds the jump.
+            let new_inc = desc.incarnation + 1;
+            if !direct_contact
+                && new_inc.saturating_sub(me.incarnation) > MAX_INDIRECT_SELF_REFUTATION_JUMP
+            {
+                return MergeOutcome::REJECTED;
+            }
             // A peer still remembers an older Alive incarnation (or endpoint)
             // for us (e.g. we restarted with a fresh socket). Outbid it so
             // peers accept our new descriptor instead of wedging on the stale
             // high incarnation / endpoint.
-            me.incarnation = desc.incarnation + 1;
+            me.incarnation = new_inc;
             me.status = NodeStatus::Alive;
             return MergeOutcome {
                 accepted: true,
@@ -465,6 +543,15 @@ fn merge_one_locked(
     }
 
     let prev = g.ring.nodes.get(&desc.node_id).cloned();
+    if prev.is_none()
+        && !direct_contact
+        && (desc.incarnation >= MAX_VALID_INCARNATION
+            || desc.incarnation > MAX_INITIAL_INDIRECT_INCARNATION)
+    {
+        // An unseen identity may not be pre-seeded near the incarnation
+        // ceiling via unverified gossip.
+        return MergeOutcome::REJECTED;
+    }
     if g.ring
         .nodes
         .values()
@@ -475,20 +562,26 @@ fn merge_one_locked(
         // already owned by another node_id.
         return MergeOutcome::REJECTED;
     }
-    if prev.is_none() && g.ring.nodes.len() >= MAX_MEMBERS {
+    if prev.is_none() && member_slots_used(g) >= MAX_MEMBERS {
         // Bounded table: reclaim the oldest Dead entry first. Verified direct
         // contacts may also replace an oldest Suspect; otherwise new
         // descriptors are rejected so the table can never grow unbounded.
         if !try_evict_oldest_locked(g, NodeStatus::Dead) && direct_contact {
             let _ = try_evict_oldest_locked(g, NodeStatus::Suspect);
         }
-        if g.ring.nodes.len() >= MAX_MEMBERS {
+        if member_slots_used(g) >= MAX_MEMBERS {
             return MergeOutcome::REJECTED;
         }
     }
     let endpoint_changed = prev
         .as_ref()
         .is_some_and(|cur| endpoint_fields_differ(cur, &desc));
+    let revive_dead = prev.as_ref().is_some_and(|cur| {
+        cur.status == NodeStatus::Dead
+            && desc.status == NodeStatus::Alive
+            && desc.incarnation >= cur.incarnation
+            && revive_endpoint_matches(cur, &desc)
+    });
     if !direct_contact {
         if let Some(cur) = &prev {
             // Unverified gossip (indirect Ack/Snapshot member lists) may only
@@ -497,14 +590,16 @@ fn merge_one_locked(
             // mutation (even for Dead entries or higher incarnations) blocks
             // the two-descriptor Dead-then-Alive endpoint hijack as well as
             // silent data_addr/shm_name rewrites. Only direct contact (or the
-            // node's own live report) may move or refresh member metadata.
-            if endpoint_changed {
+            // node's own live report) may move or refresh member metadata,
+            // except unchanged-endpoint Alive reviving a Dead member.
+            if endpoint_changed && !revive_dead {
                 return MergeOutcome::REJECTED;
             }
-            if cur.status == NodeStatus::Dead && desc.status != NodeStatus::Dead {
-                // Indirect gossip must never transition a Dead member back to
-                // Suspect or Alive (or take over its identity with a fresh
-                // descriptor). Only direct contact may revive it.
+            if cur.status == NodeStatus::Dead && desc.status != NodeStatus::Dead && !revive_dead {
+                // Indirect gossip may revive a Dead member only via Alive with
+                // an unchanged endpoint and incarnation >= current (e.g. a
+                // restarted node rejoining); it must never transition Dead to
+                // Suspect or take over the identity with a fresh endpoint.
                 return MergeOutcome::REJECTED;
             }
             if desc.incarnation
@@ -530,9 +625,11 @@ fn merge_one_locked(
                     false
                 } else {
                     // Equal incarnation: Dead > Suspect > Alive, plus direct
-                    // contact Alive lets a restarted Suspect/Dead entry rejoin.
+                    // contact or unchanged-endpoint Alive lets a restarted
+                    // Suspect/Dead entry rejoin.
                     status_rank(desc.status) > status_rank(cur.status)
                         || (direct_contact && desc.status == NodeStatus::Alive)
+                        || (revive_dead && desc.status == NodeStatus::Alive)
                 }
             } else {
                 false
@@ -547,9 +644,10 @@ fn merge_one_locked(
         .as_ref()
         .is_none_or(|cur| desc.incarnation > cur.incarnation);
     if desc.status == NodeStatus::Alive {
-        if direct_contact || higher_incarnation {
-            // Direct contact or higher-incarnation Alive refutation resets the
-            // liveness timestamp instead of leaving a stale entry.
+        if direct_contact || higher_incarnation || revive_dead {
+            // Direct contact, higher-incarnation Alive refutation, or a Dead
+            // revive resets the liveness timestamp instead of leaving a stale
+            // entry.
             g.last_heard.insert(desc.node_id, now);
         } else {
             g.last_heard.entry(desc.node_id).or_insert(now);
@@ -1060,24 +1158,57 @@ mod tests {
     }
 
     #[test]
-    fn unauthenticated_indirect_cannot_resurrect_dead_even_with_same_endpoint() {
+    fn indirect_alive_with_same_endpoint_revives_dead_but_mutation_cannot() {
         let t = table();
         let original = desc(2, 1, NodeStatus::Alive);
         assert!(t.merge_member(original.clone(), true));
         let mut dead = original.clone();
         dead.status = NodeStatus::Dead;
         assert!(t.merge_member(dead.clone(), false));
+        // A changed endpoint can never revive a Dead member indirectly.
+        let mut hijack = original.clone();
+        hijack.status = NodeStatus::Alive;
+        hijack.incarnation = 2;
+        hijack.data_addr = "127.0.0.1:59999".parse().unwrap();
+        assert!(
+            !t.merge_member(hijack, false),
+            "indirect endpoint mutation must not revive a Dead member"
+        );
+        assert_eq!(
+            t.ring_snapshot().get_node(2).unwrap().status,
+            NodeStatus::Dead
+        );
+
+        // Same endpoint (e.g. restarted node reusing its configured address)
+        // revives Dead via indirect Alive at >= incarnation.
         let mut alive_higher = original.clone();
         alive_higher.incarnation = 2;
         assert!(
-            !t.merge_member(alive_higher.clone(), false),
-            "indirect gossip must not resurrect a Dead member"
+            t.merge_member(alive_higher, false),
+            "indirect Alive with unchanged endpoint must revive Dead"
         );
         let kept = t.ring_snapshot().get_node(2).unwrap().clone();
-        assert_eq!(kept.status, NodeStatus::Dead);
-        assert_eq!(kept.incarnation, 1);
+        assert_eq!(kept.status, NodeStatus::Alive);
+        assert_eq!(kept.incarnation, 2);
+        assert!(
+            !t.inner.read().dead_since.contains_key(&2),
+            "dead timer must clear on revive"
+        );
+
+        // Equal-incarnation indirect Alive with unchanged endpoint also revives.
+        let mut dead2 = kept.clone();
+        dead2.status = NodeStatus::Dead;
+        assert!(t.merge_member(dead2, false));
+        assert!(t.merge_member(kept.clone(), false));
+        let kept = t.ring_snapshot().get_node(2).unwrap().clone();
+        assert_eq!(kept.status, NodeStatus::Alive);
+        assert_eq!(kept.incarnation, 2);
+
         // Direct contact at equal incarnation may still rejoin.
-        assert!(t.merge_member(original, true));
+        let mut dead3 = kept.clone();
+        dead3.status = NodeStatus::Dead;
+        assert!(t.merge_member(dead3, false));
+        assert!(t.merge_member(kept.clone(), true));
         assert_eq!(
             t.ring_snapshot().get_node(2).unwrap().status,
             NodeStatus::Alive
@@ -1182,6 +1313,134 @@ mod tests {
         let me = t.self_descriptor();
         assert_eq!(me.incarnation, 1);
         assert_eq!(me.status, NodeStatus::Alive);
+    }
+
+    #[test]
+    fn indirect_self_refutation_jump_cap_and_batch_single_jump() {
+        // A single forged near-ceiling Suspect/Dead must not jump self from a
+        // low incarnation straight to MAX_VALID.
+        for status in [NodeStatus::Suspect, NodeStatus::Dead] {
+            let t = table();
+            assert!(
+                !t.merge_member(desc(1, MAX_VALID_INCARNATION - 1, status), false),
+                "indirect {status:?} near the ceiling must not jump self to MAX_VALID"
+            );
+            let me = t.self_descriptor();
+            assert_eq!(me.incarnation, 1);
+            assert_eq!(me.status, NodeStatus::Alive);
+        }
+        // A stale indirect Alive with a changed endpoint is likewise capped.
+        let t = table();
+        let mut stale_alive = desc(1, MAX_VALID_INCARNATION - 1, NodeStatus::Alive);
+        stale_alive.control_addr = "127.0.0.1:29995".parse().unwrap();
+        assert!(!t.merge_member(stale_alive, false));
+        assert_eq!(t.self_descriptor().incarnation, 1);
+        // Direct contact may still refute a large stale incarnation below the
+        // ceiling.
+        let t = table();
+        assert!(t.merge_member(
+            desc(1, MAX_VALID_INCARNATION - 1, NodeStatus::Suspect),
+            true
+        ));
+        assert_eq!(t.self_descriptor().incarnation, MAX_VALID_INCARNATION);
+
+        // One batch cannot chain multiple self incarnation jumps.
+        let t = table();
+        t.merge_members_with_direct(vec![
+            (desc(1, 5, NodeStatus::Suspect), false),
+            (desc(1, 6, NodeStatus::Suspect), false),
+            (desc(1, 7, NodeStatus::Dead), false),
+        ]);
+        let me = t.self_descriptor();
+        assert_eq!(
+            me.incarnation, 6,
+            "a single packet may raise self incarnation at most once"
+        );
+        assert_eq!(me.status, NodeStatus::Alive);
+    }
+
+    #[test]
+    fn unseen_indirect_descriptor_rejects_near_ceiling_incarnation() {
+        let t = table();
+        for (id, inc) in [
+            (2u32, MAX_INITIAL_INDIRECT_INCARNATION + 1),
+            (3u32, MAX_VALID_INCARNATION - 1),
+            (4u32, MAX_VALID_INCARNATION),
+            (6u32, MAX_VALID_INCARNATION + 1),
+            (7u32, u64::MAX),
+        ] {
+            assert!(
+                !t.merge_member(desc(id, inc, NodeStatus::Alive), false),
+                "unseen indirect node id={id} inc={inc} must be rejected"
+            );
+            assert!(t.ring_snapshot().get_node(id).is_none());
+        }
+        // A modest unseen indirect descriptor is still admitted.
+        assert!(t.merge_member(desc(5, 5, NodeStatus::Alive), false));
+        assert!(t.ring_snapshot().get_node(5).is_some());
+    }
+
+    #[test]
+    fn client_sentinel_table_fits_max_members_and_sweeps_ghosts() {
+        let make_sentinel = || {
+            let mut d = desc(1, 0, NodeStatus::Alive);
+            d.node_id = u32::MAX;
+            d.arena_id = u32::MAX as u64;
+            d.control_addr = "127.0.0.1:0".parse().unwrap();
+            d.data_addr = "127.0.0.1:0".parse().unwrap();
+            d
+        };
+        let t = MembershipTable::new_client_sentinel(
+            make_sentinel(),
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+        );
+        let members: Vec<NodeDescriptor> = (1..=MAX_MEMBERS as u32)
+            .map(|id| desc(id, 1, NodeStatus::Alive))
+            .collect();
+        t.merge_members(members, None);
+        let snap = t.ring_snapshot();
+        assert_eq!(
+            snap.nodes.len(),
+            MAX_MEMBERS + 1,
+            "synthetic sentinel must not consume a real-member slot"
+        );
+        assert!(snap.get_node(u32::MAX).is_some());
+        for id in 1..=MAX_MEMBERS as u32 {
+            assert!(snap.get_node(id).is_some(), "member {id} must fit");
+        }
+        let extra = MAX_MEMBERS as u32 + 1;
+        assert!(!t.merge_member(desc(extra, 1, NodeStatus::Alive), false));
+        assert!(t.ring_snapshot().get_node(extra).is_none());
+
+        // Ghost expiry: an unheard member transitions Alive -> Suspect -> Dead
+        // and is pruned from every map once its retention expires.
+        let ghost = MembershipTable::new_client_sentinel(
+            make_sentinel(),
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+        );
+        assert!(ghost.merge_member(desc(2, 1, NodeStatus::Alive), false));
+        let old = Instant::now() - Duration::from_secs(5);
+        ghost.set_last_heard(2, old);
+        ghost.sweep_timeouts();
+        assert_eq!(
+            ghost.ring_snapshot().get_node(2).unwrap().status,
+            NodeStatus::Suspect
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        ghost.sweep_timeouts();
+        assert_eq!(
+            ghost.ring_snapshot().get_node(2).unwrap().status,
+            NodeStatus::Dead
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        ghost.sweep_timeouts();
+        assert!(
+            ghost.ring_snapshot().get_node(2).is_none(),
+            "ghost must be removed after Dead retention"
+        );
+        assert!(!ghost.last_heard_contains(2));
     }
 
     #[test]
