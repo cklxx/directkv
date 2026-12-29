@@ -1210,14 +1210,29 @@ impl DirectKvClient {
         let Some(bi) = best_idx else {
             return Ok(None);
         };
-        let best_key = (responses[bi].hlc_ts, rank(&responses[bi]));
+        let best_hlc = responses[bi].hlc_ts;
+        if !responses[bi].tombstone {
+            let best_crc = responses[bi].crc;
+            let crc_conflict = responses.iter().any(|r| {
+                !r.tombstone && r.result.is_some() && r.hlc_ts == best_hlc && r.crc != best_crc
+            });
+            if crc_conflict {
+                if let Some(l0) = &self.l0 {
+                    l0.remove_at(key, best_hlc);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("read quorum observed conflicting CRCs at equal hlc {best_hlc}"),
+                ));
+            }
+        }
+        let best_key = (best_hlc, rank(&responses[bi]));
         let stale_idx: Vec<usize> = responses
             .iter()
             .enumerate()
             .filter(|&(i, r)| i != bi && (r.hlc_ts, rank(r)) < best_key)
             .map(|(i, _)| i)
             .collect();
-        let best_hlc = responses[bi].hlc_ts;
         if responses[bi].tombstone {
             // Newest state is an exact per-key tombstone: repair strictly
             // older replicas with a durable delete at the winning HLC, never
@@ -1289,11 +1304,6 @@ impl DirectKvClient {
         } else if let Some(best_res) = responses[bi].result {
             let best_data = std::mem::take(&mut responses[bi].data);
             let best_crc = responses[bi].crc;
-            // Publish the winning value to L0 BEFORE read-repair so a failed
-            // repair never leaves an older cached L0 value live.
-            if let Some(l0) = &self.l0 {
-                l0.put(key, best_data.clone(), best_crc, best_hlc);
-            }
             // Repair only replicas whose state is strictly older than best.
             // A Stale repair carrying `hlc_ts == 0` is a global-GC-floor-only
             // rejection on an absent key (no exact per-key conflict/tombstone)
@@ -1360,6 +1370,9 @@ impl DirectKvClient {
                                 }
                             }
                             DataStatus::BadRequest => {
+                                if let Some(l0) = &self.l0 {
+                                    l0.remove_at(key, best_hlc);
+                                }
                                 return Err(io::Error::new(
                                     io::ErrorKind::InvalidInput,
                                     format!(
@@ -1369,6 +1382,9 @@ impl DirectKvClient {
                                 ));
                             }
                             status => {
+                                if let Some(l0) = &self.l0 {
+                                    l0.remove_at(key, best_hlc);
+                                }
                                 return Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
                                     format!(
@@ -1379,6 +1395,9 @@ impl DirectKvClient {
                             }
                         },
                         Err(e) => {
+                            if let Some(l0) = &self.l0 {
+                                l0.remove_at(key, best_hlc);
+                            }
                             return Err(io::Error::new(
                                 e.kind(),
                                 format!(
@@ -1390,7 +1409,10 @@ impl DirectKvClient {
                     }
                 }
             }
-            if self.l0.is_some() {
+            if let Some(l0) = &self.l0 {
+                // Publish only after all read-repairs succeed so a failed
+                // quorum read never leaves unconfirmed data in L0.
+                l0.put(key, best_data.clone(), best_crc, best_hlc);
                 out_buf.clear();
                 out_buf.extend_from_slice(&best_data);
             } else {
@@ -3482,7 +3504,7 @@ mod tests {
     fn transient_future_clock_bad_request_rolls_back_and_recovers() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
-        const FUTURE_SKEW_NS: u64 = 300 * 1_000_000_000;
+        const FUTURE_SKEW_NS: u64 = directkv_core::protocol::MAX_HLC_FUTURE_SKEW_NS;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let desc = NodeDescriptor {
@@ -3756,7 +3778,7 @@ mod tests {
     }
 
     #[test]
-    fn quorum_read_publishes_l0_before_failed_read_repair() {
+    fn quorum_read_failed_repair_never_leaves_unconfirmed_l0_value() {
         let payload = vec![0x66u8; 64];
         let ops1: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
         let ops2: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3784,12 +3806,46 @@ mod tests {
             .expect_err("failed read-repair must fail closed");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let mut cached = Vec::new();
-        assert_eq!(
-            client.l0.as_ref().unwrap().get(key, &mut cached),
-            Some((crc32c_hw(&payload), 100)),
-            "failed repair must not leave older L0 value live"
+        assert!(
+            client.l0.as_ref().unwrap().get(key, &mut cached).is_none(),
+            "failed repair must leave no confirmed value in L0"
         );
-        assert_eq!(cached, payload);
+        drop(client);
+        h1.join().unwrap();
+        h2.join().unwrap();
+    }
+
+    #[test]
+    fn quorum_read_rejects_equal_hlc_conflicting_crc() {
+        let ops1: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ops2: FakeOps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (n1, h1) = spawn_fake_data_node(
+            1,
+            FakeGetReply::Ok {
+                data: vec![0xA1u8; 48],
+                hlc: 200,
+            },
+            ops1,
+        );
+        let (n2, h2) = spawn_fake_data_node(
+            2,
+            FakeGetReply::Ok {
+                data: vec![0xB2u8; 48],
+                hlc: 200,
+            },
+            ops2,
+        );
+        let mut client = fake_quorum_client(vec![n1, n2]);
+        client.l0 = Some(L0ClientCache::new(64 * 1024));
+        let key = BlockKey::from_bytes(984, b"equal-hlc-crc-conflict");
+        client.l0.as_ref().unwrap().put(key, vec![0u8; 8], 1, 50);
+        let mut out = Vec::new();
+        let err = client
+            .get_quorum_with_repair(key, &mut out)
+            .expect_err("equal-HLC conflicting CRCs must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let mut cached = Vec::new();
+        assert!(client.l0.as_ref().unwrap().get(key, &mut cached).is_none());
         drop(client);
         h1.join().unwrap();
         h2.join().unwrap();
@@ -3826,7 +3882,7 @@ mod tests {
         let (calls_h, barrier_h) = (calls.clone(), barrier.clone());
         let (desc, stop) = spawn_put_responder(1, move |hdr| {
             let idx = calls_h.fetch_add(1, Ordering::SeqCst);
-            if hdr.hlc_ts > current_time_ns() + 300 * 1_000_000_000 {
+            if hdr.hlc_ts > current_time_ns() + directkv_core::protocol::MAX_HLC_FUTURE_SKEW_NS {
                 if idx < 2 {
                     barrier_h.wait();
                 }

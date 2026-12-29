@@ -11,13 +11,13 @@ use crate::key::BlockKey;
 pub const MAX_DP_PAYLOAD: usize = 64 * 1024 * 1024;
 
 /// Maximum future clock skew accepted for inbound wire `Put`/`Delete` HLCs
-/// relative to a server's wall clock (5 minutes).
-pub const MAX_HLC_FUTURE_SKEW_NS: u64 = 300 * 1_000_000_000;
+/// relative to a server's wall clock (30 seconds).
+pub const MAX_HLC_FUTURE_SKEW_NS: u64 = 30 * 1_000_000_000;
 
 /// Maximum future skew clients accept for observed/validated wire HLCs.
 /// Strictly below `MAX_HLC_FUTURE_SKEW_NS` to leave a clock-drift and latency
 /// margin below the server's own future-skew acceptance boundary.
-pub const MAX_HLC_OBSERVE_SKEW_NS: u64 = 270 * 1_000_000_000;
+pub const MAX_HLC_OBSERVE_SKEW_NS: u64 = 25 * 1_000_000_000;
 
 /// Hard cap on PrefixResolve request payload bytes (returned early as BadRequest).
 pub const MAX_PREFIX_RESOLVE_BYTES: usize = 4 * 1024 * 1024;

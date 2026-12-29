@@ -883,35 +883,6 @@ impl NvmeTier {
         } else {
             None
         };
-        let resolve_hlc = |hlc: u64, slot: u32, key: BlockKey| -> io::Result<u64> {
-            if hlc != 0 {
-                validate_hlc(hlc)?;
-                return Ok(hlc);
-            }
-            match hdr_scratch.as_ref() {
-                Some(scratch) => {
-                    let disk_hlc = read_disk_slot_hlc(
-                        fd,
-                        slot_bytes,
-                        slot,
-                        key,
-                        config.max_payload_len,
-                        scratch,
-                    );
-                    match disk_hlc {
-                        Some(hlc) if crate::valid_mutation_hlc(hlc) => Ok(hlc),
-                        _ => Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "legacy record disk header unreadable or has invalid hlc_ts",
-                        )),
-                    }
-                }
-                None => Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "legacy record requires disk header read",
-                )),
-            }
-        };
         for e in &replayed.snapshot {
             validate_hlc(e.hlc_ts)?;
             if e.delete {
@@ -929,17 +900,18 @@ impl NvmeTier {
                 st.last_hlc = st.last_hlc.max(e.hlc_ts);
             } else {
                 validate(e.disk_slot, e.payload_len)?;
-                let hlc_ts = resolve_hlc(e.hlc_ts, e.disk_slot, e.key)?;
+                // Legacy V1 records carry hlc 0 and are resolved lazily from
+                // the final live index after all replay records finish.
                 let _ = apply_upsert(
                     &mut index,
                     &mut slot_keys,
                     e.key,
                     e.disk_slot,
                     e.payload_len,
-                    hlc_ts,
+                    e.hlc_ts,
                 );
                 let st = lww.entry(e.key).or_default();
-                st.last_hlc = st.last_hlc.max(hlc_ts);
+                st.last_hlc = st.last_hlc.max(e.hlc_ts);
                 st.tombstone_ts = None;
             }
         }
@@ -960,18 +932,44 @@ impl NvmeTier {
                 st.last_hlc = st.last_hlc.max(op.hlc_ts);
             } else {
                 validate(op.disk_slot, op.payload_len)?;
-                let hlc_ts = resolve_hlc(op.hlc_ts, op.disk_slot, op.key)?;
                 let _ = apply_upsert(
                     &mut index,
                     &mut slot_keys,
                     op.key,
                     op.disk_slot,
                     op.payload_len,
-                    hlc_ts,
+                    op.hlc_ts,
                 );
                 let st = lww.entry(op.key).or_default();
-                st.last_hlc = st.last_hlc.max(hlc_ts);
+                st.last_hlc = st.last_hlc.max(op.hlc_ts);
                 st.tombstone_ts = None;
+            }
+        }
+        // Resolve deferred legacy V1 zero-HLC upserts ONLY from the final live
+        // index: slots deleted/reused during replay must not brick open().
+        let deferred: Vec<(BlockKey, u32)> = index
+            .iter()
+            .filter(|(k, _)| lww.get(*k).is_none_or(|st| st.last_hlc == 0))
+            .map(|(&k, e)| (k, e.disk_slot))
+            .collect();
+        for (key, slot) in deferred {
+            let disk_hlc = match hdr_scratch.as_ref() {
+                Some(scratch) => {
+                    read_disk_slot_hlc(fd, slot_bytes, slot, key, config.max_payload_len, scratch)
+                }
+                None => None,
+            };
+            let Some(hlc) = disk_hlc.filter(|&h| crate::valid_mutation_hlc(h)) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "legacy record disk header unreadable or has invalid hlc_ts",
+                ));
+            };
+            if let Some(st) = lww.get_mut(&key) {
+                st.last_hlc = hlc;
+            }
+            if let Some(entry) = index.get_mut(&key) {
+                entry.hlc_ts = hlc;
             }
         }
         drop(hdr_scratch);
@@ -2763,6 +2761,74 @@ mod tests {
                 .expect("legacy disk header with reserved HLC sentinel must fail closed");
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
+    }
+
+    #[test]
+    fn p2_5_v1_deleted_reused_slot_reopen_succeeds() {
+        let (dir, _guard) = unique_dir("v1-reused-slot");
+        let path = dir.join("node.slab");
+        let cfg = small_cfg(path.clone(), 4, 0);
+        let old_key = BlockKey::new(0x11, 0x22);
+        let new_key = BlockKey::new(0x33, 0x44);
+        let old_payload = sample_payload(1);
+        let new_payload = sample_payload(2);
+        {
+            let tier = NvmeTier::open(cfg.clone()).unwrap();
+            tier.write_batch(&[NvmeBatchItem {
+                key: new_key,
+                payload: &new_payload,
+                payload_crc32c: directkv_sys::crc32c_hw(&new_payload),
+                hlc_ts: 888,
+            }])
+            .unwrap();
+        }
+        // V1 snapshot: old_key upsert at slot 0 (hlc 0). V1 log: delete
+        // old_key, then upsert new_key into the same reused slot 0.
+        let mut snap = Vec::new();
+        snap.extend_from_slice(&0x444B_5653u32.to_le_bytes());
+        snap.extend_from_slice(&1u32.to_le_bytes());
+        snap.extend_from_slice(&1u64.to_le_bytes());
+        snap.extend_from_slice(&1u32.to_le_bytes());
+        snap.extend_from_slice(&old_key.lo.to_le_bytes());
+        snap.extend_from_slice(&old_key.hi.to_le_bytes());
+        snap.extend_from_slice(&0u32.to_le_bytes());
+        snap.extend_from_slice(&(old_payload.len() as u32).to_le_bytes());
+        let crc = directkv_sys::crc32c_hw(&snap);
+        snap.extend_from_slice(&crc.to_le_bytes());
+        let mut log = Vec::new();
+        for (seq, key, len, delete) in [
+            (2u64, old_key, 0u32, 1u32),
+            (3, new_key, new_payload.len() as u32, 0),
+        ] {
+            let mut rec = Vec::with_capacity(44);
+            rec.extend_from_slice(&0x444B_564Cu32.to_le_bytes());
+            rec.extend_from_slice(&seq.to_le_bytes());
+            rec.extend_from_slice(&key.lo.to_le_bytes());
+            rec.extend_from_slice(&key.hi.to_le_bytes());
+            rec.extend_from_slice(&0u32.to_le_bytes());
+            rec.extend_from_slice(&len.to_le_bytes());
+            rec.extend_from_slice(&delete.to_le_bytes());
+            let crc = directkv_sys::crc32c_hw(&rec);
+            rec.extend_from_slice(&crc.to_le_bytes());
+            log.extend_from_slice(&rec);
+        }
+        std::fs::write(crate::index_log::snapshot_path_for(&cfg.path), &snap).unwrap();
+        std::fs::write(crate::index_log::log_path_for(&cfg.path), &log).unwrap();
+
+        let tier = NvmeTier::open(cfg).unwrap();
+        assert!(!tier.contains(old_key));
+        assert!(tier.contains(new_key));
+        let states = tier.recovered_key_states();
+        let (_, last_hlc, tomb) = states
+            .iter()
+            .find(|(k, _, _)| *k == new_key)
+            .copied()
+            .expect("reused-slot key recovered");
+        assert_eq!(last_hlc, 888, "final live V1 upsert seeds HLC from disk");
+        assert_eq!(tomb, None);
+        let mut buf = Vec::new();
+        tier.read_one(new_key, &mut buf).unwrap();
+        assert_eq!(buf, new_payload);
     }
 
     #[test]

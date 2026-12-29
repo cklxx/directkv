@@ -134,7 +134,6 @@ impl Shard {
         if hlc_ts == 0 {
             return;
         }
-        let prev = self.floor.get(&key).copied();
         let mut new_val = (hlc_ts, crc);
         if let Some(&(cur_hlc, cur_crc)) = self.floor.get(&key) {
             if hlc_ts < cur_hlc {
@@ -160,22 +159,19 @@ impl Shard {
                 .min();
             if weakest_other.is_none_or(|r| key_rank <= r) {
                 // The incoming record (e.g. a lower-HLC tombstone) is the
-                // weakest victim: restore/reject it without evicting stronger
-                // existing floors/tombstones.
-                match prev {
-                    Some(old) => {
-                        self.floor.insert(key, old);
-                    }
-                    None => {
-                        self.floor.remove(&key);
-                    }
-                }
+                // weakest victim: drop it (the floor was already at cap, so
+                // `key` had no prior floor) without evicting stronger entries.
+                self.floor.remove(&key);
                 return;
             }
             let target = MAX_REMOVED_HLC_PER_SHARD - MAX_REMOVED_HLC_PER_SHARD / 8;
             let remove_count = self.floor.len() - target;
-            let mut victims: Vec<(BlockKey, (bool, u64))> =
-                self.floor.iter().map(|(&k, &v)| (k, rank(v))).collect();
+            let mut victims: Vec<(BlockKey, (bool, u64))> = self
+                .floor
+                .iter()
+                .filter(|(&k, _)| k != key)
+                .map(|(&k, &v)| (k, rank(v)))
+                .collect();
             victims.sort_unstable_by_key(|&(_, r)| r);
             for (vkey, _) in victims.into_iter().take(remove_count) {
                 self.floor.remove(&vkey);
@@ -670,6 +666,28 @@ mod tests {
                 "existing stronger tombstone must not be evicted"
             );
         }
+    }
+
+    #[test]
+    fn incoming_tombstone_survives_floor_batch_prune() {
+        let mk = |hi: u64| BlockKey { lo: 0, hi };
+        let mut shard = Shard::new(4096, Duration::from_secs(30));
+        let eviction_floors = MAX_REMOVED_HLC_PER_SHARD / 8; // 512
+        for i in 0..MAX_REMOVED_HLC_PER_SHARD as u64 {
+            if i < eviction_floors as u64 {
+                shard.record_floor(mk(i + 1), 10, Some(0xAA));
+            } else {
+                shard.record_floor(mk(i + 1), 10_000 + i, None);
+            }
+        }
+        let incoming = mk(MAX_REMOVED_HLC_PER_SHARD as u64 + 100);
+        shard.record_floor(incoming, 5_000, None);
+        assert_eq!(
+            shard.floor.get(&incoming),
+            Some(&(5_000, None)),
+            "incoming tombstone ranked within the old 513-entry prune batch must stay retained"
+        );
+        assert_eq!(shard.floor.len(), MAX_REMOVED_HLC_PER_SHARD * 7 / 8);
     }
 
     #[test]

@@ -200,6 +200,52 @@ impl MembershipTable {
         self.inner.read().ring.nodes.get(&node_id).cloned()
     }
 
+    /// Preflight check for a previously-unknown descriptor before consuming
+    /// the global admission budget. Verifies endpoint ownership, table
+    /// capacity/reclaimability, and unseen-indirect incarnation bounds,
+    /// mirroring the corresponding `merge_one_locked` rejection rules.
+    pub fn precheck_new_member(&self, desc: &NodeDescriptor, direct: bool) -> bool {
+        if desc.incarnation > MAX_VALID_INCARNATION
+            || desc.shm_name.len() > MAX_SHM_NAME_LEN
+            || desc.control_addr.port() == 0
+            || desc.data_addr.port() == 0
+        {
+            return false;
+        }
+        let g = self.inner.read();
+        let known = g.ring.nodes.contains_key(&desc.node_id);
+        if !known
+            && !direct
+            && (desc.incarnation >= MAX_VALID_INCARNATION
+                || desc.incarnation > MAX_INITIAL_INDIRECT_INCARNATION)
+        {
+            return false;
+        }
+        let ctrl = normalize_addr(desc.control_addr);
+        let data = normalize_addr(desc.data_addr);
+        for addr in [ctrl, data] {
+            if g.by_ctrl_addr
+                .get(&addr)
+                .is_some_and(|&id| id != desc.node_id)
+                || g.by_data_addr
+                    .get(&addr)
+                    .is_some_and(|&id| id != desc.node_id)
+            {
+                return false;
+            }
+        }
+        if known || member_slots_used(&g) < MAX_MEMBERS {
+            return true;
+        }
+        let has_status = |status: NodeStatus| {
+            g.ring
+                .nodes
+                .iter()
+                .any(|(&id, n)| id != g.self_id && n.status == status)
+        };
+        has_status(NodeStatus::Dead) || (direct && has_status(NodeStatus::Suspect))
+    }
+
     /// Look up a currently known member by its control-plane UDP endpoint in O(1).
     pub fn member_by_control_addr(&self, addr: SocketAddr) -> Option<NodeDescriptor> {
         let g = self.inner.read();
