@@ -812,6 +812,97 @@ mod tests {
     }
 
     #[test]
+    fn uring_reaps_all_cqes_in_mixed_success_and_error_batch() {
+        let mut ring = IoUringEngine::new(8).expect("io_uring_create");
+        let base_dir = if std::path::Path::new("/data00").is_dir() {
+            std::path::PathBuf::from("/data00")
+        } else {
+            std::env::temp_dir()
+        };
+        let test_file = base_dir
+            .join(format!("dkv_uring_mixed_{}.bin", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let (fd, _is_direct) =
+            IoUringEngine::open_direct_file(&test_file, 64 * 1024).expect("open_direct");
+        let path_c = std::ffi::CString::new(test_file.as_str()).unwrap();
+        let ro_fd = unsafe { libc::open(path_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        assert!(
+            ro_fd >= 0,
+            "open read-only fd: {}",
+            io::Error::last_os_error()
+        );
+
+        let wbuf = OwnedMemRegion::alloc_ddr(4096, None, false).unwrap();
+        let rbuf = OwnedMemRegion::alloc_ddr(4096, None, false).unwrap();
+        unsafe {
+            ptr::write_bytes(wbuf.as_mut_ptr(), 0x5A, 4096);
+        }
+        let reqs = [
+            DkvIoReq {
+                user_data: 0,
+                fd,
+                len: 4096,
+                offset: 0,
+                buf: wbuf.as_mut_ptr() as *mut c_void,
+                is_write: 1,
+                pad: [0; 7],
+            },
+            DkvIoReq {
+                user_data: 1,
+                fd: ro_fd,
+                len: 4096,
+                offset: 0,
+                buf: wbuf.as_mut_ptr() as *mut c_void,
+                is_write: 1, // write on O_RDONLY fd completes with -EBADF
+                pad: [0; 7],
+            },
+        ];
+        let mut cqes = [DkvIoCqe::default(); 2];
+        // SAFETY: buffers are live DDR regions and cqes.len() == reqs.len().
+        let n = unsafe { ring.submit_and_wait(&reqs, &mut cqes, 2) }
+            .expect("mixed batch must reap every submitted completion");
+        assert_eq!(n, 2, "all submitted SQEs must complete before return");
+        let mut seen = [false; 2];
+        for cqe in &cqes[..2] {
+            assert!(cqe.user_data < 2);
+            seen[cqe.user_data as usize] = true;
+            if cqe.user_data == 0 {
+                assert_eq!(cqe.res, 4096, "valid write must succeed");
+            } else {
+                assert_eq!(cqe.res, -(libc::EBADF), "read-only fd write must error");
+            }
+        }
+        assert_eq!(seen, [true, true], "both CQEs must be reaped exactly once");
+
+        // Ring must remain healthy and return only fresh completions for the
+        // next batch after a batch containing error results.
+        let rreqs = [DkvIoReq {
+            user_data: 0,
+            fd,
+            len: 4096,
+            offset: 0,
+            buf: rbuf.as_mut_ptr() as *mut c_void,
+            is_write: 0,
+            pad: [0; 7],
+        }];
+        let mut rcqes = [DkvIoCqe::default(); 1];
+        // SAFETY: buffers are live DDR regions and rcqes.len() == rreqs.len().
+        let n = unsafe { ring.submit_and_wait(&rreqs, &mut rcqes, 1) }
+            .expect("follow-up read batch must succeed");
+        assert_eq!(n, 1);
+        assert_eq!(rcqes[0].user_data, 0);
+        assert_eq!(rcqes[0].res, 4096);
+        unsafe {
+            let got = std::slice::from_raw_parts(rbuf.as_ptr(), 4096);
+            assert!(got.iter().all(|&b| b == 0x5A));
+            libc::close(ro_fd);
+            libc::close(fd);
+        }
+        let _ = std::fs::remove_file(&test_file);
+    }
+
+    #[test]
     fn crc32c_combine_handles_length_bits_at_and_above_48() {
         let a = 0x1234_5678u32;
         let b = 0x9ABC_DEF0u32;
