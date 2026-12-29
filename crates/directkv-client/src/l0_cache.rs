@@ -35,10 +35,10 @@ struct Shard {
     bytes: usize,
     max_bytes: usize,
     ttl: Duration,
-    /// High-water HLC watermark for keys removed/invalidated (e.g. by a
-    /// tombstone, stale PUT rejection, or expiry) so a slow older GET cannot
-    /// re-populate the cache below the observed removal HLC.
-    removed_hlc: HashMap<BlockKey, u64>,
+    /// Per-key HLC floor plus optional payload CRC: removals record `None`
+    /// (reject `<= hlc`), while TTL/LRU evictions record `Some(crc)` so only
+    /// the exact same value at the same HLC can be re-cached.
+    floor: HashMap<BlockKey, (u64, Option<u32>)>,
 }
 
 impl Shard {
@@ -50,7 +50,7 @@ impl Shard {
             bytes: 0,
             max_bytes,
             ttl,
-            removed_hlc: HashMap::new(),
+            floor: HashMap::new(),
         }
     }
 
@@ -80,11 +80,11 @@ impl Shard {
     }
 
     fn insert(&mut self, key: BlockKey, data: Vec<u8>, crc: u32, hlc_ts: u64) {
-        // Monotonic by HLC: never let a slower older read overwrite a newer
-        // cached value, and reject inserts at/below a recorded removal
-        // watermark (e.g. after a tombstone or stale-put invalidation).
-        if let Some(&removed) = self.removed_hlc.get(&key) {
-            if hlc_ts <= removed {
+        // Monotonic by HLC floor: reject stale inserts below the floor and
+        // tile conflicts at the same HLC unless the floor came from an
+        // eviction of the exact same CRC (TTL/LRU re-cache), never a tombstone.
+        if let Some(&(floor_hlc, floor_crc)) = self.floor.get(&key) {
+            if hlc_ts < floor_hlc || (hlc_ts == floor_hlc && floor_crc != Some(crc)) {
                 return;
             }
         }
@@ -109,9 +109,7 @@ impl Shard {
                 break;
             };
             if self.map.get(&ev_key).is_some_and(|e| e.seq == ev_seq) {
-                if let Some(old) = self.map.remove(&ev_key) {
-                    self.bytes = self.bytes.saturating_sub(entry_cost(old.data.len()));
-                }
+                let _ = self.evict_entry(ev_key);
             }
         }
         let seq = self.next_seq;
@@ -128,27 +126,37 @@ impl Shard {
             },
         );
         self.order.push_back((key, seq));
-        self.removed_hlc.remove(&key);
+        self.floor.remove(&key);
         self.prune_order();
     }
 
-    fn record_removed_hlc(&mut self, key: BlockKey, hlc_ts: u64) {
+    fn record_floor(&mut self, key: BlockKey, hlc_ts: u64, crc: Option<u32>) {
         if hlc_ts == 0 {
             return;
         }
-        let cur = self.removed_hlc.get(&key).copied().unwrap_or(0);
-        if hlc_ts > cur {
-            self.removed_hlc.insert(key, hlc_ts);
+        let mut new_val = (hlc_ts, crc);
+        if let Some(&(cur_hlc, cur_crc)) = self.floor.get(&key) {
+            if hlc_ts < cur_hlc {
+                return;
+            }
+            if hlc_ts == cur_hlc {
+                if cur_crc.is_none() || (crc.is_some() && crc == cur_crc) {
+                    return;
+                }
+                // Tombstone wins an equal-HLC tie; conflicting CRCs fail closed.
+                new_val = (hlc_ts, None);
+            }
         }
-        if self.removed_hlc.len() > MAX_REMOVED_HLC_PER_SHARD {
+        self.floor.insert(key, new_val);
+        if self.floor.len() > MAX_REMOVED_HLC_PER_SHARD {
             if let Some(victim) = self
-                .removed_hlc
+                .floor
                 .iter()
                 .filter(|(&k, _)| k != key)
-                .min_by_key(|(_, &v)| v)
+                .min_by_key(|(_, &(v, _))| v)
                 .map(|(&k, _)| k)
             {
-                self.removed_hlc.remove(&victim);
+                self.floor.remove(&victim);
             }
         }
     }
@@ -179,16 +187,17 @@ impl Shard {
             entry_hlc.max(hlc_ts)
         };
         if watermark > 0 {
-            self.record_removed_hlc(key, watermark);
+            self.record_floor(key, watermark, None);
         }
         evicted
     }
 
-    /// Reclaim an entry (e.g. expired) without recording a removal watermark,
-    /// so an unchanged hot key at the same HLC can be cached again.
+    /// Reclaim an entry (TTL expiry or LRU eviction) and record its HLC/CRC
+    /// so only the exact same value at the same HLC can be re-cached.
     fn evict_entry(&mut self, key: BlockKey) -> Option<CacheEntry> {
         let old = self.map.remove(&key)?;
         self.bytes = self.bytes.saturating_sub(entry_cost(old.data.len()));
+        self.record_floor(key, old.hlc_ts, Some(old.crc));
         self.prune_order();
         Some(old)
     }
@@ -481,7 +490,7 @@ mod tests {
         for i in 0..(MAX_REMOVED_HLC_PER_SHARD as u64 + 64) {
             cache.remove_at(BlockKey { lo: 0, hi: i + 1 }, 1_000 + i);
         }
-        assert!(cache.shards[0].read().removed_hlc.len() <= MAX_REMOVED_HLC_PER_SHARD);
+        assert!(cache.shards[0].read().floor.len() <= MAX_REMOVED_HLC_PER_SHARD);
     }
 
     #[test]
@@ -543,5 +552,47 @@ mod tests {
             "stale generation entries must stay bounded, got {}",
             shard.order.len()
         );
+    }
+    #[test]
+    fn eviction_floor_rejects_stale_refill_and_different_crc_equal_hlc() {
+        let cache = L0ClientCache::with_ttl(64 * 1024, Duration::from_millis(30));
+        let key = BlockKey { lo: 12, hi: 12 };
+        let payload = vec![0x5Au8; 48];
+        cache.put(key, payload.clone(), 0x1234, 777);
+        let mut out = Vec::new();
+        assert_eq!(cache.get(key, &mut out), Some((0x1234, 777)));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(cache.get(key, &mut out).is_none());
+        cache.put(key, payload.clone(), 0x1234, 776);
+        assert!(cache.get(key, &mut out).is_none(), "stale GET rejected");
+        cache.put(key, payload.clone(), 0x9999, 777);
+        assert!(
+            cache.get(key, &mut out).is_none(),
+            "equal-HLC different CRC rejected"
+        );
+        cache.put(key, payload.clone(), 0x1234, 777);
+        assert_eq!(cache.get(key, &mut out), Some((0x1234, 777)));
+
+        // LRU eviction records the same floor semantics for the victim.
+        let lru = L0ClientCache::new(64 * 400);
+        let a = BlockKey { lo: 0, hi: 1 };
+        let b = BlockKey { lo: 64, hi: 2 };
+        let c = BlockKey { lo: 128, hi: 3 };
+        lru.put(a, vec![1u8; 100], 1, 10);
+        lru.put(b, vec![2u8; 100], 2, 20);
+        lru.put(c, vec![3u8; 100], 3, 30);
+        assert!(lru.get(a, &mut out).is_none());
+        lru.put(a, vec![1u8; 100], 1, 9);
+        assert!(
+            lru.get(a, &mut out).is_none(),
+            "LRU victim stale refill rejected"
+        );
+        lru.put(a, vec![1u8; 100], 9, 10);
+        assert!(
+            lru.get(a, &mut out).is_none(),
+            "LRU victim CRC mismatch rejected"
+        );
+        lru.put(a, vec![1u8; 100], 1, 10);
+        assert_eq!(lru.get(a, &mut out), Some((1, 10)));
     }
 }

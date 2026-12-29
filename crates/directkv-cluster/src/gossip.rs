@@ -742,12 +742,17 @@ fn handle_control_msg(
             // equal the exact target we asked it to probe. Indirect contact
             // never grants direct-contact merge semantics.
             if let Some(&(expected_target, _)) = state.pending_relays.get(&(src, seq)) {
-                if src_owner.is_some() && from_id == expected_target {
+                if from_id == expected_target {
                     state.pending_relays.remove(&(src, seq));
-                    membership.mark_heard(from_id);
-                    let now = Instant::now();
-                    let members = state.filter_ack_members(membership, members, now);
-                    membership.merge_members(members, None);
+                    let helper_alive = src_owner
+                        .as_ref()
+                        .is_some_and(|m| m.status == NodeStatus::Alive);
+                    if helper_alive && membership.member_by_node_id(expected_target).is_some() {
+                        membership.mark_heard(from_id);
+                        let now = Instant::now();
+                        let members = state.filter_ack_members(membership, members, now);
+                        membership.merge_members(members, None);
+                    }
                 }
                 return;
             }
@@ -2872,5 +2877,46 @@ mod tests {
             state.verified_peers.len(),
             MAX_VERIFIED_PEERS
         );
+    }
+    #[test]
+    fn relayed_ack_from_non_alive_helper_does_not_refresh_or_merge() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for status in [NodeStatus::Suspect, NodeStatus::Dead] {
+            let table = MembershipTable::new(
+                desc(1, sock.local_addr().unwrap()),
+                Duration::from_millis(400),
+                Duration::from_millis(900),
+            );
+            let helper_addr: SocketAddr = "127.0.0.1:48201".parse().unwrap();
+            let target_addr: SocketAddr = "127.0.0.1:48202".parse().unwrap();
+            let helper = desc(2, helper_addr);
+            assert!(table.merge_member(helper.clone(), false));
+            let mut staged = helper;
+            staged.status = status;
+            assert!(table.merge_member(staged, false));
+            let target = desc(3, target_addr);
+            assert!(table.merge_member(target.clone(), false));
+            let stale = Instant::now() - Duration::from_secs(30);
+            table.set_last_heard(3, stale);
+            let mut state = GossipState::new();
+            state.insert_pending_relay(helper_addr, 77, 3, Instant::now());
+            let ack = ControlMsg::Ack {
+                from_id: 3,
+                seq: 77,
+                epoch: 1,
+                members: vec![target, desc(4, "127.0.0.1:48204".parse().unwrap())],
+            };
+            handle_control_msg(&sock, &table, helper_addr, ack, &mut state);
+            assert!(state.pending_relays.is_empty());
+            assert_eq!(
+                table.last_heard_at(3),
+                Some(stale),
+                "relayed Ack from {status:?} helper must not refresh liveness"
+            );
+            assert!(
+                table.ring_snapshot().get_node(4).is_none(),
+                "relayed Ack from {status:?} helper must not merge members"
+            );
+        }
     }
 }
