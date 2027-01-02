@@ -3,15 +3,15 @@
   "backend": "clang-llvm",
   "compiler": "clang version 18.1.8",
   "sources": [
-    {"path": "hlc_lww.ca", "sha256": "da2bb8cdb62a7d1f82d86188cdf12c6a9784898471546ea75278fdc989cf8646"}
+    {"path": "hlc_lww.ca", "sha256": "e2180fdfe86fbe9951f0a1f35dd404fe80ca25ac1417a67618c1e3bff4973848"}
   ],
-  "canonical_ir_sha256": "09e9405519225b761357aaf653314e6b1f0259409170e5d26992bcb890a226d8",
-  "verify_llvm_ir_sha256": "63cf5178e8882e7d0e0d90bf612f8518912aaa32a7205a83054c7fb1350dd13a",
-  "release_llvm_ir_sha256": "4579162162eacbc301dd30a3aa535f8a16dbf1f7357c54f1876921379cf4a96b",
-  "header_sha256": "b1a1206bf2b9918cc98d4e014f7f414a31eb36d4f0295372b8381e8a7456bd59",
+  "canonical_ir_sha256": "29f51830efa0d59780a670f351c86f29da264484864764add810e2b7562891cc",
+  "verify_llvm_ir_sha256": "1a061fdc018c273dee3ab9b972e7f766a608d820ea8d9d1060c732cc39af7f4b",
+  "release_llvm_ir_sha256": "b5a738607645e2afafe994411aff09f498d3aadd065e7ef206d2d2a75d887894",
+  "header_sha256": "0381fd40556e36aebc321aaf14fde2d4524293dc34d8c83762be76907b9efc02",
   "emitted_targets": ["rust"],
-  "rust_sha256": "1aaac3f6253a74215504a10670830649a5256ae61328e4e171ee77e2600fc985",
-  "native_archive_sha256": "80e49a1835cb04e6e660a8a7617f106fd4e9a67277d1dffc49613c5fbed64019",
+  "rust_sha256": "5c2b240e968476c108bb5062075dbda0d161a12a90fefa06f6c17f343ff71532",
+  "native_archive_sha256": "f6aacd99f506d69602130d1a1baeaa9215b33e768d2fe3c2ac8adfe38b780870",
   "verified_cases": 58114,
   "extern_policy": "require_real",
   "extern_stubbed": [],

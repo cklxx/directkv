@@ -27,6 +27,18 @@ type HlcIssueOut = {
 type PutGateDecision = Allow | RejectStaleOrFloor
 type NvmeDeleteDecision = FloorRejected | Stale | DeleteAppend
 
+type PutGateReq = {
+  hlc_ts: i64,
+  gc_floor_hlc: i64,
+  has_pruned_tomb: bool,
+  pruned_tomb_ts: i64,
+  has_state: bool,
+  state_last_hlc: i64,
+  has_state_tomb: bool,
+  state_tomb_ts: i64,
+  key_live_outside_state: bool
+}
+
 // 1. Legal mutation / GC-floor HLC watermark: nonzero and <= u64::MAX - 2 (-3i64).
 op is_valid_mutation_hlc(hlc: i64) -> bool
   budget mem <= 0B, steps <= 16
@@ -34,10 +46,7 @@ op is_valid_mutation_hlc(hlc: i64) -> bool
   rule   when hlc == 0i64 || hlc == -2i64 || hlc == -1i64 => out == false
   rule   when hlc != 0i64 && hlc != -2i64 && hlc != -1i64 => out == true
 {
-  if hlc == 0i64 || hlc == -2i64 || hlc == -1i64 {
-    return false;
-  }
-  return true;
+  return hlc != 0i64 && hlc != -2i64 && hlc != -1i64;
 }
 
 // 2. Client HLC issue: strictly greater than `issued`, >= `now_ns`, and never
@@ -118,53 +127,37 @@ op decide_hlc_rollback(issued: i64, rolled_back: i64, committed: i64, max_pendin
 // 5. StorageEngine put admission gate (mirrors `put_is_stale_or_floor_blocked`).
 // Guarantees a pruned or active tombstone at/above `hlc_ts`, an older write
 // below `state_last_hlc`, or a pre-floor absent key is strictly rejected.
-op decide_put_gate(
-  hlc_ts: i64,
-  gc_floor_hlc: i64,
-  has_pruned_tomb: bool,
-  pruned_tomb_ts: i64,
-  has_state: bool,
-  state_last_hlc: i64,
-  has_state_tomb: bool,
-  state_tomb_ts: i64,
-  key_live_outside_state: bool
-) -> PutGateDecision
+op decide_put_gate(req: PutGateReq) -> PutGateDecision
   budget mem <= 0B, steps <= 48
   trace  forbid io
-  rule   when has_pruned_tomb && (((hlc_ts >= 0i64) && (pruned_tomb_ts < 0i64)) || (((hlc_ts < 0i64) == (pruned_tomb_ts < 0i64)) && (hlc_ts <= pruned_tomb_ts)))
+  rule   when req.has_pruned_tomb && (((req.hlc_ts >= 0i64) && (req.pruned_tomb_ts < 0i64)) || (((req.hlc_ts < 0i64) == (req.pruned_tomb_ts < 0i64)) && (req.hlc_ts <= req.pruned_tomb_ts)))
            => out == PutGateDecision.RejectStaleOrFloor
-  rule   when has_state && has_state_tomb && (((hlc_ts >= 0i64) && (state_tomb_ts < 0i64)) || (((hlc_ts < 0i64) == (state_tomb_ts < 0i64)) && (hlc_ts <= state_tomb_ts)))
+  rule   when req.has_state && req.has_state_tomb && (((req.hlc_ts >= 0i64) && (req.state_tomb_ts < 0i64)) || (((req.hlc_ts < 0i64) == (req.state_tomb_ts < 0i64)) && (req.hlc_ts <= req.state_tomb_ts)))
            => out == PutGateDecision.RejectStaleOrFloor
-  rule   when has_state && (((hlc_ts >= 0i64) && (state_last_hlc < 0i64)) || (((hlc_ts < 0i64) == (state_last_hlc < 0i64)) && (hlc_ts < state_last_hlc)))
+  rule   when req.has_state && (((req.hlc_ts >= 0i64) && (req.state_last_hlc < 0i64)) || (((req.hlc_ts < 0i64) == (req.state_last_hlc < 0i64)) && (req.hlc_ts < req.state_last_hlc)))
            => out == PutGateDecision.RejectStaleOrFloor
-  rule   when gc_floor_hlc != 0i64 && !has_state && !key_live_outside_state
-              && (((hlc_ts >= 0i64) && (gc_floor_hlc < 0i64)) || (((hlc_ts < 0i64) == (gc_floor_hlc < 0i64)) && (hlc_ts <= gc_floor_hlc)))
+  rule   when req.gc_floor_hlc != 0i64 && !req.has_state && !req.key_live_outside_state
+              && (((req.hlc_ts >= 0i64) && (req.gc_floor_hlc < 0i64)) || (((req.hlc_ts < 0i64) == (req.gc_floor_hlc < 0i64)) && (req.hlc_ts <= req.gc_floor_hlc)))
            => out == PutGateDecision.RejectStaleOrFloor
-  rule   when !(has_pruned_tomb && (((hlc_ts >= 0i64) && (pruned_tomb_ts < 0i64)) || (((hlc_ts < 0i64) == (pruned_tomb_ts < 0i64)) && (hlc_ts <= pruned_tomb_ts))))
-              && !(has_state && has_state_tomb && (((hlc_ts >= 0i64) && (state_tomb_ts < 0i64)) || (((hlc_ts < 0i64) == (state_tomb_ts < 0i64)) && (hlc_ts <= state_tomb_ts))))
-              && !(has_state && (((hlc_ts >= 0i64) && (state_last_hlc < 0i64)) || (((hlc_ts < 0i64) == (state_last_hlc < 0i64)) && (hlc_ts < state_last_hlc))))
-              && !(gc_floor_hlc != 0i64 && !has_state && !key_live_outside_state && (((hlc_ts >= 0i64) && (gc_floor_hlc < 0i64)) || (((hlc_ts < 0i64) == (gc_floor_hlc < 0i64)) && (hlc_ts <= gc_floor_hlc))))
+  rule   when !(req.has_pruned_tomb && (((req.hlc_ts >= 0i64) && (req.pruned_tomb_ts < 0i64)) || (((req.hlc_ts < 0i64) == (req.pruned_tomb_ts < 0i64)) && (req.hlc_ts <= req.pruned_tomb_ts))))
+              && !(req.has_state && req.has_state_tomb && (((req.hlc_ts >= 0i64) && (req.state_tomb_ts < 0i64)) || (((req.hlc_ts < 0i64) == (req.state_tomb_ts < 0i64)) && (req.hlc_ts <= req.state_tomb_ts))))
+              && !(req.has_state && (((req.hlc_ts >= 0i64) && (req.state_last_hlc < 0i64)) || (((req.hlc_ts < 0i64) == (req.state_last_hlc < 0i64)) && (req.hlc_ts < req.state_last_hlc))))
+              && !(req.gc_floor_hlc != 0i64 && !req.has_state && !req.key_live_outside_state && (((req.hlc_ts >= 0i64) && (req.gc_floor_hlc < 0i64)) || (((req.hlc_ts < 0i64) == (req.gc_floor_hlc < 0i64)) && (req.hlc_ts <= req.gc_floor_hlc))))
            => out == PutGateDecision.Allow
 {
-  if has_pruned_tomb {
-    if ((hlc_ts >= 0i64) && (pruned_tomb_ts < 0i64)) || (((hlc_ts < 0i64) == (pruned_tomb_ts < 0i64)) && (hlc_ts <= pruned_tomb_ts)) {
+  if req.has_pruned_tomb && (((req.hlc_ts >= 0i64) && (req.pruned_tomb_ts < 0i64)) || (((req.hlc_ts < 0i64) == (req.pruned_tomb_ts < 0i64)) && (req.hlc_ts <= req.pruned_tomb_ts))) {
+    return PutGateDecision.RejectStaleOrFloor;
+  }
+  if req.has_state {
+    if req.has_state_tomb && (((req.hlc_ts >= 0i64) && (req.state_tomb_ts < 0i64)) || (((req.hlc_ts < 0i64) == (req.state_tomb_ts < 0i64)) && (req.hlc_ts <= req.state_tomb_ts))) {
+      return PutGateDecision.RejectStaleOrFloor;
+    }
+    if ((req.hlc_ts >= 0i64) && (req.state_last_hlc < 0i64)) || (((req.hlc_ts < 0i64) == (req.state_last_hlc < 0i64)) && (req.hlc_ts < req.state_last_hlc)) {
       return PutGateDecision.RejectStaleOrFloor;
     }
   }
-  if has_state {
-    if has_state_tomb {
-      if ((hlc_ts >= 0i64) && (state_tomb_ts < 0i64)) || (((hlc_ts < 0i64) == (state_tomb_ts < 0i64)) && (hlc_ts <= state_tomb_ts)) {
-        return PutGateDecision.RejectStaleOrFloor;
-      }
-    }
-    if ((hlc_ts >= 0i64) && (state_last_hlc < 0i64)) || (((hlc_ts < 0i64) == (state_last_hlc < 0i64)) && (hlc_ts < state_last_hlc)) {
-      return PutGateDecision.RejectStaleOrFloor;
-    }
-  }
-  if gc_floor_hlc != 0i64 && !has_state && !key_live_outside_state {
-    if ((hlc_ts >= 0i64) && (gc_floor_hlc < 0i64)) || (((hlc_ts < 0i64) == (gc_floor_hlc < 0i64)) && (hlc_ts <= gc_floor_hlc)) {
-      return PutGateDecision.RejectStaleOrFloor;
-    }
+  if req.gc_floor_hlc != 0i64 && !req.has_state && !req.key_live_outside_state && (((req.hlc_ts >= 0i64) && (req.gc_floor_hlc < 0i64)) || (((req.hlc_ts < 0i64) == (req.gc_floor_hlc < 0i64)) && (req.hlc_ts <= req.gc_floor_hlc))) {
+    return PutGateDecision.RejectStaleOrFloor;
   }
   return PutGateDecision.Allow;
 }
@@ -195,18 +188,14 @@ op decide_nvme_delete(
               || (((hlc_ts < 0i64) && (last_hlc >= 0i64)) || (((hlc_ts < 0i64) == (last_hlc < 0i64)) && (hlc_ts > last_hlc)))
 {
   let has_retained: bool = has_stored_state || has_live_entry;
-  if gc_floor_hlc != 0i64 && !has_retained {
-    if ((hlc_ts >= 0i64) && (gc_floor_hlc < 0i64)) || (((hlc_ts < 0i64) == (gc_floor_hlc < 0i64)) && (hlc_ts <= gc_floor_hlc)) {
-      return NvmeDeleteDecision.FloorRejected;
-    }
+  if gc_floor_hlc != 0i64 && !has_retained && (((hlc_ts >= 0i64) && (gc_floor_hlc < 0i64)) || (((hlc_ts < 0i64) == (gc_floor_hlc < 0i64)) && (hlc_ts <= gc_floor_hlc))) {
+    return NvmeDeleteDecision.FloorRejected;
   }
   if ((hlc_ts >= 0i64) && (last_hlc < 0i64)) || (((hlc_ts < 0i64) == (last_hlc < 0i64)) && (hlc_ts < last_hlc)) {
     return NvmeDeleteDecision.Stale;
   }
-  if !has_live_entry && has_tombstone {
-    if ((hlc_ts >= 0i64) && (tombstone_ts < 0i64)) || (((hlc_ts < 0i64) == (tombstone_ts < 0i64)) && (hlc_ts <= tombstone_ts)) {
-      return NvmeDeleteDecision.Stale;
-    }
+  if !has_live_entry && has_tombstone && (((hlc_ts >= 0i64) && (tombstone_ts < 0i64)) || (((hlc_ts < 0i64) == (tombstone_ts < 0i64)) && (hlc_ts <= tombstone_ts))) {
+    return NvmeDeleteDecision.Stale;
   }
   return NvmeDeleteDecision.DeleteAppend;
 }

@@ -52,11 +52,21 @@ impl DirectkvHlcLwwNvmeDeleteDecision {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectkvHlcLwwPutGateReq {
+    pub hlc_ts: i64,
+    pub gc_floor_hlc: i64,
+    pub has_pruned_tomb: bool,
+    pub pruned_tomb_ts: i64,
+    pub has_state: bool,
+    pub state_last_hlc: i64,
+    pub has_state_tomb: bool,
+    pub state_tomb_ts: i64,
+    pub key_live_outside_state: bool,
+}
+
 pub fn directkv_hlc_lww_is_valid_mutation_hlc(hlc: i64) -> bool {
-    if hlc == 0i64 || hlc == 2i64.wrapping_neg() || hlc == 1i64.wrapping_neg() {
-        return false;
-    }
-    true
+    hlc != 0i64 && hlc != 2i64.wrapping_neg() && hlc != 1i64.wrapping_neg()
 }
 
 pub fn directkv_hlc_lww_decide_hlc_issue(issued: i64, now_ns: i64) -> DirectkvHlcLwwHlcIssueOut {
@@ -106,44 +116,34 @@ pub fn directkv_hlc_lww_decide_hlc_rollback(issued: i64, rolled_back: i64, commi
     issued
 }
 
-pub fn directkv_hlc_lww_decide_put_gate(hlc_ts: i64, gc_floor_hlc: i64, has_pruned_tomb: bool, pruned_tomb_ts: i64, has_state: bool, state_last_hlc: i64, has_state_tomb: bool, state_tomb_ts: i64, key_live_outside_state: bool) -> DirectkvHlcLwwPutGateDecision {
-    if has_pruned_tomb {
-        if hlc_ts >= 0i64 && pruned_tomb_ts < 0i64 || (hlc_ts < 0i64) == (pruned_tomb_ts < 0i64) && hlc_ts <= pruned_tomb_ts {
+pub fn directkv_hlc_lww_decide_put_gate(req: DirectkvHlcLwwPutGateReq) -> DirectkvHlcLwwPutGateDecision {
+    if req.has_pruned_tomb && (req.hlc_ts >= 0i64 && req.pruned_tomb_ts < 0i64 || (req.hlc_ts < 0i64) == (req.pruned_tomb_ts < 0i64) && req.hlc_ts <= req.pruned_tomb_ts) {
+        return DirectkvHlcLwwPutGateDecision::RejectStaleOrFloor;
+    }
+    if req.has_state {
+        if req.has_state_tomb && (req.hlc_ts >= 0i64 && req.state_tomb_ts < 0i64 || (req.hlc_ts < 0i64) == (req.state_tomb_ts < 0i64) && req.hlc_ts <= req.state_tomb_ts) {
+            return DirectkvHlcLwwPutGateDecision::RejectStaleOrFloor;
+        }
+        if req.hlc_ts >= 0i64 && req.state_last_hlc < 0i64 || (req.hlc_ts < 0i64) == (req.state_last_hlc < 0i64) && req.hlc_ts < req.state_last_hlc {
             return DirectkvHlcLwwPutGateDecision::RejectStaleOrFloor;
         }
     }
-    if has_state {
-        if has_state_tomb {
-            if hlc_ts >= 0i64 && state_tomb_ts < 0i64 || (hlc_ts < 0i64) == (state_tomb_ts < 0i64) && hlc_ts <= state_tomb_ts {
-                return DirectkvHlcLwwPutGateDecision::RejectStaleOrFloor;
-            }
-        }
-        if hlc_ts >= 0i64 && state_last_hlc < 0i64 || (hlc_ts < 0i64) == (state_last_hlc < 0i64) && hlc_ts < state_last_hlc {
-            return DirectkvHlcLwwPutGateDecision::RejectStaleOrFloor;
-        }
-    }
-    if gc_floor_hlc != 0i64 && !has_state && !key_live_outside_state {
-        if hlc_ts >= 0i64 && gc_floor_hlc < 0i64 || (hlc_ts < 0i64) == (gc_floor_hlc < 0i64) && hlc_ts <= gc_floor_hlc {
-            return DirectkvHlcLwwPutGateDecision::RejectStaleOrFloor;
-        }
+    if req.gc_floor_hlc != 0i64 && !req.has_state && !req.key_live_outside_state && (req.hlc_ts >= 0i64 && req.gc_floor_hlc < 0i64 || (req.hlc_ts < 0i64) == (req.gc_floor_hlc < 0i64) && req.hlc_ts <= req.gc_floor_hlc) {
+        return DirectkvHlcLwwPutGateDecision::RejectStaleOrFloor;
     }
     DirectkvHlcLwwPutGateDecision::Allow
 }
 
 pub fn directkv_hlc_lww_decide_nvme_delete(hlc_ts: i64, gc_floor_hlc: i64, has_stored_state: bool, has_live_entry: bool, last_hlc: i64, has_tombstone: bool, tombstone_ts: i64) -> DirectkvHlcLwwNvmeDeleteDecision {
     let has_retained: bool = has_stored_state || has_live_entry;
-    if gc_floor_hlc != 0i64 && !has_retained {
-        if hlc_ts >= 0i64 && gc_floor_hlc < 0i64 || (hlc_ts < 0i64) == (gc_floor_hlc < 0i64) && hlc_ts <= gc_floor_hlc {
-            return DirectkvHlcLwwNvmeDeleteDecision::FloorRejected;
-        }
+    if gc_floor_hlc != 0i64 && !has_retained && (hlc_ts >= 0i64 && gc_floor_hlc < 0i64 || (hlc_ts < 0i64) == (gc_floor_hlc < 0i64) && hlc_ts <= gc_floor_hlc) {
+        return DirectkvHlcLwwNvmeDeleteDecision::FloorRejected;
     }
     if hlc_ts >= 0i64 && last_hlc < 0i64 || (hlc_ts < 0i64) == (last_hlc < 0i64) && hlc_ts < last_hlc {
         return DirectkvHlcLwwNvmeDeleteDecision::Stale;
     }
-    if !has_live_entry && has_tombstone {
-        if hlc_ts >= 0i64 && tombstone_ts < 0i64 || (hlc_ts < 0i64) == (tombstone_ts < 0i64) && hlc_ts <= tombstone_ts {
-            return DirectkvHlcLwwNvmeDeleteDecision::Stale;
-        }
+    if !has_live_entry && has_tombstone && (hlc_ts >= 0i64 && tombstone_ts < 0i64 || (hlc_ts < 0i64) == (tombstone_ts < 0i64) && hlc_ts <= tombstone_ts) {
+        return DirectkvHlcLwwNvmeDeleteDecision::Stale;
     }
     DirectkvHlcLwwNvmeDeleteDecision::DeleteAppend
 }
