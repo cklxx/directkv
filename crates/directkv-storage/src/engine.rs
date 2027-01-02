@@ -845,15 +845,17 @@ impl StorageEngine {
         let live_outside = state.is_none() && floor_hlc > 0 && hlc_ts <= floor_hlc && self.key_live_outside_state(key);
         matches!(
             crate::hlc_lww_verified::directkv_hlc_lww_decide_put_gate(
-                hlc_ts as i64,
-                floor_hlc as i64,
-                pruned_tomb.is_some(),
-                pruned_tomb.unwrap_or(0) as i64,
-                state.is_some(),
-                state.map_or(0, |s| s.last_hlc) as i64,
-                state_tomb.is_some(),
-                state_tomb.unwrap_or(0) as i64,
-                live_outside,
+                crate::hlc_lww_verified::DirectkvHlcLwwPutGateReq {
+                    hlc_ts: hlc_ts as i64,
+                    gc_floor_hlc: floor_hlc as i64,
+                    has_pruned_tomb: pruned_tomb.is_some(),
+                    pruned_tomb_ts: pruned_tomb.unwrap_or(0) as i64,
+                    has_state: state.is_some(),
+                    state_last_hlc: state.map_or(0, |s| s.last_hlc) as i64,
+                    has_state_tomb: state_tomb.is_some(),
+                    state_tomb_ts: state_tomb.unwrap_or(0) as i64,
+                    key_live_outside_state: live_outside,
+                }
             ),
             crate::hlc_lww_verified::DirectkvHlcLwwPutGateDecision::RejectStaleOrFloor
         )
@@ -3786,7 +3788,17 @@ mod tests {
         // Put gate & NVMe delete enforce unsigned order above sign bit
         let hi_tomb = (i64::MAX as u64 + 10) as i64;
         assert_eq!(
-            directkv_hlc_lww_decide_put_gate(i64::MAX, 0, true, hi_tomb, false, 0, false, 0, false),
+            directkv_hlc_lww_decide_put_gate(crate::hlc_lww_verified::DirectkvHlcLwwPutGateReq {
+                hlc_ts: i64::MAX,
+                gc_floor_hlc: 0,
+                has_pruned_tomb: true,
+                pruned_tomb_ts: hi_tomb,
+                has_state: false,
+                state_last_hlc: 0,
+                has_state_tomb: false,
+                state_tomb_ts: 0,
+                key_live_outside_state: false,
+            }),
             DirectkvHlcLwwPutGateDecision::RejectStaleOrFloor
         );
         assert_eq!(
