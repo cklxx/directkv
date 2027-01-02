@@ -46,8 +46,7 @@ impl BlockKey {
         let mut h2: u64 =
             0xD1B5_4A32_D192_ED03 ^ (data.len() as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
 
-        let chunks = data.chunks_exact(16);
-        let rem = chunks.remainder();
+        let (chunks, rem) = data.as_chunks::<16>();
         for c in chunks {
             let k1 = u64::from_le_bytes(c[0..8].try_into().unwrap());
             let k2 = u64::from_le_bytes(c[8..16].try_into().unwrap());

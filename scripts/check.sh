@@ -67,47 +67,107 @@ if failures:
 print("hygiene: OK (no rm -rf, no plaintext secrets)")
 PY
 
-echo "==> [D1.5] Cairn proof SHA-256 & optional cairnc lint"
+echo "==> [D1.5] Cairn manifest SHA-256 verification & optional cairnc proof/lint"
 python3 -I - <<'PY'
 import hashlib, json, os, shutil, subprocess, sys
 from pathlib import Path
 
 root = Path.cwd().resolve()
-mapping = [
-    ("spec/cairn/swim_crdt.ca", "spec/cairn/swim_crdt.proof.json", "crates/directkv-cluster/src/swim_crdt_verified.rs"),
-    ("spec/cairn/hlc_lww.ca", "spec/cairn/hlc_lww.proof.json", "crates/directkv-storage/src/hlc_lww_verified.rs"),
-]
-l0_pair = ("spec/cairn/l0_cache_policy.ca", "spec/cairn/l0_cache_policy.proof.json", "crates/directkv-client/src/l0_cache_verified.rs")
-if (root / l0_pair[1]).is_file():
-    mapping.append(l0_pair)
+manifest_path = root / "cairn.manifest.json"
+if not manifest_path.is_file():
+    print("FAIL: missing cairn.manifest.json at repo root", file=sys.stderr)
+    sys.exit(1)
+
+manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+if manifest.get("schema") != "cairn.manifest.v1":
+    print(f"FAIL: unexpected cairn.manifest.json schema {manifest.get('schema')!r}", file=sys.stderr)
+    sys.exit(1)
+entries = manifest.get("entries")
+if not isinstance(entries, list) or not entries:
+    print("FAIL: cairn.manifest.json must contain a non-empty entries list", file=sys.stderr)
+    sys.exit(1)
+
+ca_files: list[Path] = []
+total_cases = 0
+for entry in entries:
+    name = entry.get("name", "<unnamed>")
+    proof_rel = entry.get("proof")
+    rust_rel = entry.get("rust")
+    src_root = root / entry.get("source_root", ".")
+    if not proof_rel or not rust_rel:
+        print(f"FAIL: manifest entry {name!r} missing proof or rust path", file=sys.stderr)
+        sys.exit(1)
+    proof = json.loads((root / proof_rel).read_text(encoding="utf-8"))
+    sources = proof.get("sources") or []
+    if not sources:
+        print(f"FAIL: {proof_rel} lists no sources", file=sys.stderr)
+        sys.exit(1)
+    for src in sources:
+        ca_path = src_root / src["path"]
+        ca_sha = hashlib.sha256(ca_path.read_bytes()).hexdigest()
+        if src.get("sha256") != ca_sha:
+            print(f"FAIL: {ca_path.relative_to(root)} SHA-256 drift vs {proof_rel}", file=sys.stderr)
+            sys.exit(1)
+        if ca_path not in ca_files:
+            ca_files.append(ca_path)
+    rs_sha = hashlib.sha256((root / rust_rel).read_bytes()).hexdigest()
+    if proof.get("rust_sha256") != rs_sha:
+        print(f"FAIL: {rust_rel} SHA-256 drift vs {proof_rel}", file=sys.stderr)
+        sys.exit(1)
+    if entry.get("strict_targets"):
+        expected_targets = sorted(k for k in ("rust", "go", "ts", "py") if entry.get(k))
+        if sorted(proof.get("emitted_targets") or []) != expected_targets:
+            print(
+                f"FAIL: {proof_rel} emitted_targets {proof.get('emitted_targets')!r} != {expected_targets!r}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    if entry.get("require_real_externs"):
+        if proof.get("extern_policy") != "require_real" or proof.get("extern_stubbed"):
+            print(f"FAIL: {proof_rel} violates require_real_externs", file=sys.stderr)
+            sys.exit(1)
+    total_cases += int(proof.get("verified_cases", 0))
 
 cairnc = shutil.which("cairnc")
 if not cairnc:
-    for cand in (Path("/data00/spawn-toolchain/bin/cairnc"), Path("/data01/cairn-bin/cairnc")):
+    for cand in (
+        Path("/data00/spawn-toolchain/bin/cairnc"),
+        Path.home() / ".local/bin/cairnc",
+        Path("/data01/cairn-bin/cairnc"),
+    ):
         if cand.is_file() and os.access(cand, os.X_OK):
             cairnc = str(cand)
             break
 
-for ca_rel, proof_rel, rs_rel in mapping:
-    proof = json.loads((root / proof_rel).read_text(encoding="utf-8"))
-    ca_bytes = (root / ca_rel).read_bytes()
-    rs_bytes = (root / rs_rel).read_bytes()
-    ca_sha = hashlib.sha256(ca_bytes).hexdigest()
-    rs_sha = hashlib.sha256(rs_bytes).hexdigest()
-    src_name = Path(ca_rel).name
-    src_entry = next((s for s in proof.get("sources", []) if s.get("path") == src_name), None)
-    if not src_entry or src_entry.get("sha256") != ca_sha:
-        print(f"FAIL: {ca_rel} SHA-256 drift vs {proof_rel}", file=sys.stderr)
+if cairnc:
+    r = subprocess.run(
+        [cairnc, "proof", "verify", "--manifest", str(manifest_path), "--strict-targets", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r.returncode != 0:
+        print(f"FAIL: cairnc proof verify --manifest: {r.stdout} {r.stderr}", file=sys.stderr)
         sys.exit(1)
-    if proof.get("rust_sha256") != rs_sha:
-        print(f"FAIL: {rs_rel} SHA-256 drift vs {proof_rel}", file=sys.stderr)
+    report = json.loads(r.stdout)
+    if not report.get("ok") or report.get("verified") != len(entries):
+        print(f"FAIL: cairnc proof verify report mismatch: {r.stdout}", file=sys.stderr)
         sys.exit(1)
-    if cairnc:
-        r = subprocess.run([cairnc, "lint", str(root / ca_rel), "--json"], capture_output=True, text=True, check=False)
-        if r.returncode != 0:
-            print(f"FAIL: cairnc lint {ca_rel}: {r.stdout} {r.stderr}", file=sys.stderr)
+    for ca_path in ca_files:
+        lr = subprocess.run(
+            [cairnc, "lint", str(ca_path), "--check-total-rules", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if lr.returncode != 0:
+            print(f"FAIL: cairnc lint {ca_path.relative_to(root)}: {lr.stdout} {lr.stderr}", file=sys.stderr)
             sys.exit(1)
-print(f"cairn: OK ({len(mapping)} proved kernels verified, lint={'ok' if cairnc else 'skipped'})")
+
+print(
+    f"cairn: OK ({len(entries)} manifest kernels, {total_cases} verified cases, "
+    f"cairnc={'verify+lint ok' if cairnc else 'sha256-only'})"
+)
 PY
 
 echo "==> [D2] PR anti-bloat gate (in-memory rustfmt delta LOC + file caps)"

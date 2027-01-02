@@ -1,0 +1,19 @@
+{
+  "schema": "cairn.proof.v1",
+  "backend": "inproc-eval-smt",
+  "compiler": "inproc-eval-smt-v1",
+  "sources": [
+    {"path": "quorum_repair.ca", "sha256": "889fe476cda741eb77f69aca56485d5cc35dcb3e002012b30a2dd45f27faf1fd"}
+  ],
+  "canonical_ir_sha256": "6cad87347be1fc1cdfd1a169859338070950db881afe89a3f6ae86900e2dc411",
+  "verify_llvm_ir_sha256": "19a553b2ea835be0095032079b7ff2ea717e946767239f95c2b3ec6de9573bf7",
+  "release_llvm_ir_sha256": "71223ddc2a9279f96a199f3f85a1c083145f35ab908b07e59bf50292e754acf8",
+  "header_sha256": "76d934d0f144effdfc8028806a1b3d2633854f2a6f892c24417cd7962203dec8",
+  "emitted_targets": ["rust"],
+  "rust_sha256": "9bf987f33211b5a5fe2616f87e3598107a6a533066186c4b79291f16544d7b6c",
+  "verified_cases": 11332,
+  "extern_policy": "require_real",
+  "extern_stubbed": [],
+  "extern_inputs": [],
+  "extern_bindings": []
+}

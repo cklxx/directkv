@@ -255,14 +255,11 @@ impl L0ClientCache {
         let idx = Self::shard_idx(key);
         {
             let g = self.shards[idx].read();
-            if let Some(entry) = g.map.get(&key) {
-                if !g.is_expired(entry, Instant::now()) {
-                    out.clear();
-                    out.extend_from_slice(&entry.data);
-                    return Some((entry.crc, entry.hlc_ts));
-                }
-            } else {
-                return None;
+            let entry = g.map.get(&key)?;
+            if !g.is_expired(entry, Instant::now()) {
+                out.clear();
+                out.extend_from_slice(&entry.data);
+                return Some((entry.crc, entry.hlc_ts));
             }
         }
         // Expired entry: re-check under the write lock. A concurrent `put`

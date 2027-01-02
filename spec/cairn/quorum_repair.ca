@@ -1,0 +1,325 @@
+// Formally verified client quorum write finalization, wire HLC validation,
+// replica state ranking, and read-repair response decision kernel for
+// `directkv-client` (`crates/directkv-client/src/lib.rs`).
+//
+// Encoded to Rust `crates/directkv-client/src/quorum_repair_verified.rs` and
+// wired live into `is_acceptable_wire_hlc`, `valid_peer_hlc`, `put_with_crc`,
+// and `get_quorum_with_repair`.
+//
+// All HLC values are unsigned `u64` carried as raw two's-complement `i64` bit
+// patterns (`v as i64`, zero truncation across all 64 bits):
+//   0x0i64                    == 0u64        (absent / no exact tombstone)
+//   0xffff_ffff_ffff_fffei64  == u64::MAX-1  (reserved sentinel)
+//   0xffff_ffff_ffff_ffffi64  == u64::MAX    (reserved sentinel)
+
+unit directkv.quorum_repair v1
+
+type PutFinalizeOutcome = FailQuorum | FailStale | OkCacheL0 | OkSkipL0
+
+type PutFinalizeOut = {
+  rollback_hlc: bool,
+  outcome: PutFinalizeOutcome
+}
+
+type ReplicaKind = Missing | Value | Tombstone
+type RankCmp = Less | Equal | Greater
+type WireStatus = Ok | NotFound | Stale | BadRequest | Other
+
+type DeleteRepairAction = CountRepaired | ObserveInvalidateCount | BestEffortSkip | FailBadRequest | FailInvalidData
+
+type DeleteRepairOut = {
+  action: DeleteRepairAction,
+  watermark_hlc: i64
+}
+
+type PutRepairAction = CacheHintCount | BestEffortSkip | ObserveBestEffortSkip | InvalidateBestFailInvalidData | ObserveInvalidateConflictFailInvalidData | InvalidateBestFailBadRequest
+
+type PutRepairOut = {
+  action: PutRepairAction,
+  watermark_hlc: i64
+}
+
+// Saturating unsigned 64-bit addition on raw two's-complement `i64` bit patterns.
+op uadd_sat(a: i64, b: i64) -> i64
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when i64_ult(a + b, a) => out == 0xffff_ffff_ffff_ffffi64
+  rule   when i64_uge(a + b, a) => out == a + b
+  rule   when true => i64_uge(out, a) && i64_uge(out, b)
+{
+  let sum: i64 = a + b;
+  if i64_ult(sum, a) {
+    return 0xffff_ffff_ffff_ffffi64;
+  }
+  return sum;
+}
+
+// 1. Wire mutation HLC acceptance gate: rejects 0, reserved sentinels
+// (u64::MAX - 1, u64::MAX), and timestamps past `now_ns.saturating_add(max_skew_ns)`.
+op is_acceptable_wire_hlc(hlc_ts: i64, now_ns: i64, max_skew_ns: i64) -> bool
+  budget mem <= 0B, steps <= 32
+  trace  forbid io
+  rule   when hlc_ts == 0x0i64 || hlc_ts == 0xffff_ffff_ffff_fffei64 || hlc_ts == 0xffff_ffff_ffff_ffffi64
+           => out == false
+  rule   when hlc_ts != 0x0i64 && hlc_ts != 0xffff_ffff_ffff_fffei64 && hlc_ts != 0xffff_ffff_ffff_ffffi64
+              && i64_ugt(hlc_ts, uadd_sat(now_ns, max_skew_ns))
+           => out == false
+  rule   when hlc_ts != 0x0i64 && hlc_ts != 0xffff_ffff_ffff_fffei64 && hlc_ts != 0xffff_ffff_ffff_ffffi64
+              && i64_ule(hlc_ts, uadd_sat(now_ns, max_skew_ns))
+           => out == true
+{
+  if hlc_ts == 0x0i64 || hlc_ts == 0xffff_ffff_ffff_fffei64 || hlc_ts == 0xffff_ffff_ffff_ffffi64 {
+    return false;
+  }
+  return i64_ule(hlc_ts, uadd_sat(now_ns, max_skew_ns));
+}
+
+// 2. Peer `NotFound` HLC validator: accepts 0 (no exact per-key tombstone) or an acceptable wire HLC.
+op valid_peer_hlc(hlc_ts: i64, now_ns: i64, max_skew_ns: i64) -> bool
+  budget mem <= 0B, steps <= 40
+  trace  forbid io
+  rule   when hlc_ts == 0x0i64 => out == true
+  rule   when hlc_ts != 0x0i64 => out == is_acceptable_wire_hlc(hlc_ts, now_ns, max_skew_ns)
+{
+  if hlc_ts == 0x0i64 {
+    return true;
+  }
+  return is_acceptable_wire_hlc(hlc_ts, now_ns, max_skew_ns);
+}
+
+// 3. Masterless write quorum finalization:
+// - Rolls back the issued HLC iff zero acks, at least one contacted replica, and all returned BadRequest.
+// - Never succeeds if `acks < required_w` or any replica reported `Stale`.
+// - Caches in L0 iff quorum succeeded without stale rejection and HLC is acceptable.
+op finalize_put_quorum(
+  acks: i32,
+  required_w: i32,
+  contacted: i32,
+  all_bad_request: bool,
+  saw_stale: bool,
+  hlc_acceptable: bool
+) -> PutFinalizeOut
+  budget mem <= 16B, steps <= 24
+  trace  forbid io
+  rule   when true => out.rollback_hlc == (acks == 0 && contacted > 0 && all_bad_request)
+  rule   when acks < required_w => out.outcome == PutFinalizeOutcome.FailQuorum
+  rule   when saw_stale => out.outcome != PutFinalizeOutcome.OkCacheL0 && out.outcome != PutFinalizeOutcome.OkSkipL0
+  rule   when acks >= required_w && saw_stale => out.outcome == PutFinalizeOutcome.FailStale
+  rule   when acks >= required_w && !saw_stale && hlc_acceptable => out.outcome == PutFinalizeOutcome.OkCacheL0
+  rule   when acks >= required_w && !saw_stale && !hlc_acceptable => out.outcome == PutFinalizeOutcome.OkSkipL0
+{
+  let rollback_hlc: bool = acks == 0 && contacted > 0 && all_bad_request;
+  if acks < required_w {
+    return PutFinalizeOut { rollback_hlc: rollback_hlc, outcome: PutFinalizeOutcome.FailQuorum };
+  }
+  if saw_stale {
+    return PutFinalizeOut { rollback_hlc: rollback_hlc, outcome: PutFinalizeOutcome.FailStale };
+  }
+  if hlc_acceptable {
+    return PutFinalizeOut { rollback_hlc: rollback_hlc, outcome: PutFinalizeOutcome.OkCacheL0 };
+  }
+  return PutFinalizeOut { rollback_hlc: rollback_hlc, outcome: PutFinalizeOutcome.OkSkipL0 };
+}
+
+op replica_kind_rank(kind: ReplicaKind) -> i32
+  budget mem <= 0B, steps <= 8
+  trace  forbid io
+  rule   when kind == ReplicaKind.Missing => out == 0
+  rule   when kind == ReplicaKind.Value => out == 1
+  rule   when kind == ReplicaKind.Tombstone => out == 2
+{
+  if kind == ReplicaKind.Tombstone {
+    return 2;
+  }
+  if kind == ReplicaKind.Value {
+    return 1;
+  }
+  return 0;
+}
+
+// 4. Order-independent replica state comparison:
+// Unsigned HLC primary order, with `Missing < Value < Tombstone` tie-breaker at equal HLC.
+op compare_replica_state(
+  a_kind: ReplicaKind,
+  a_hlc: i64,
+  b_kind: ReplicaKind,
+  b_hlc: i64
+) -> RankCmp
+  budget mem <= 0B, steps <= 32
+  trace  forbid io
+  rule   when i64_ult(a_hlc, b_hlc) => out == RankCmp.Less
+  rule   when i64_ugt(a_hlc, b_hlc) => out == RankCmp.Greater
+  rule   when a_hlc == b_hlc && replica_kind_rank(a_kind) < replica_kind_rank(b_kind) => out == RankCmp.Less
+  rule   when a_hlc == b_hlc && replica_kind_rank(a_kind) > replica_kind_rank(b_kind) => out == RankCmp.Greater
+  rule   when a_hlc == b_hlc && a_kind == b_kind => out == RankCmp.Equal
+  rule   when a_hlc == b_hlc && a_kind == ReplicaKind.Tombstone && b_kind == ReplicaKind.Value => out == RankCmp.Greater
+  rule   when a_hlc == b_hlc && a_kind == ReplicaKind.Value && b_kind == ReplicaKind.Tombstone => out == RankCmp.Less
+{
+  if i64_ult(a_hlc, b_hlc) {
+    return RankCmp.Less;
+  }
+  if i64_ugt(a_hlc, b_hlc) {
+    return RankCmp.Greater;
+  }
+  let ra: i32 = replica_kind_rank(a_kind);
+  let rb: i32 = replica_kind_rank(b_kind);
+  if ra < rb {
+    return RankCmp.Less;
+  }
+  if ra > rb {
+    return RankCmp.Greater;
+  }
+  return RankCmp.Equal;
+}
+
+// Explicit antisymmetry proof for `compare_replica_state`.
+op verify_compare_antisym(
+  a_kind: ReplicaKind,
+  a_hlc: i64,
+  b_kind: ReplicaKind,
+  b_hlc: i64
+) -> bool
+  budget mem <= 0B, steps <= 80
+  trace  forbid io
+  rule   when true => out == true
+{
+  let ab: RankCmp = compare_replica_state(a_kind, a_hlc, b_kind, b_hlc);
+  let ba: RankCmp = compare_replica_state(b_kind, b_hlc, a_kind, a_hlc);
+  return (ab == RankCmp.Less && ba == RankCmp.Greater)
+    || (ab == RankCmp.Greater && ba == RankCmp.Less)
+    || (ab == RankCmp.Equal && ba == RankCmp.Equal);
+}
+
+// 5. Tombstone read-repair DELETE response decision.
+// Matches `get_quorum_with_repair` tombstone repair loop.
+op decide_delete_repair_resp(
+  status: WireStatus,
+  resp_hlc: i64,
+  best_hlc: i64,
+  now_ns: i64,
+  max_skew_ns: i64
+) -> DeleteRepairOut
+  budget mem <= 16B, steps <= 64
+  trace  forbid io
+  rule   when status == WireStatus.Ok
+           => out.action == DeleteRepairAction.CountRepaired && out.watermark_hlc == 0x0i64
+  rule   when status == WireStatus.NotFound
+              && is_acceptable_wire_hlc(resp_hlc, now_ns, max_skew_ns)
+              && i64_uge(resp_hlc, best_hlc)
+           => out.action == DeleteRepairAction.ObserveInvalidateCount
+              && out.watermark_hlc == resp_hlc
+              && i64_uge(out.watermark_hlc, best_hlc)
+  rule   when status == WireStatus.NotFound
+              && (!is_acceptable_wire_hlc(resp_hlc, now_ns, max_skew_ns) || i64_ult(resp_hlc, best_hlc))
+           => out.action == DeleteRepairAction.BestEffortSkip && out.watermark_hlc == 0x0i64
+  rule   when status == WireStatus.BadRequest
+           => out.action == DeleteRepairAction.FailBadRequest && out.watermark_hlc == 0x0i64
+  rule   when status == WireStatus.Stale || status == WireStatus.Other
+           => out.action == DeleteRepairAction.FailInvalidData && out.watermark_hlc == 0x0i64
+{
+  if status == WireStatus.Ok {
+    return DeleteRepairOut { action: DeleteRepairAction.CountRepaired, watermark_hlc: 0x0i64 };
+  }
+  if status == WireStatus.NotFound {
+    if is_acceptable_wire_hlc(resp_hlc, now_ns, max_skew_ns) && i64_uge(resp_hlc, best_hlc) {
+      return DeleteRepairOut {
+        action: DeleteRepairAction.ObserveInvalidateCount,
+        watermark_hlc: resp_hlc
+      };
+    }
+    return DeleteRepairOut { action: DeleteRepairAction.BestEffortSkip, watermark_hlc: 0x0i64 };
+  }
+  if status == WireStatus.BadRequest {
+    return DeleteRepairOut { action: DeleteRepairAction.FailBadRequest, watermark_hlc: 0x0i64 };
+  }
+  return DeleteRepairOut { action: DeleteRepairAction.FailInvalidData, watermark_hlc: 0x0i64 };
+}
+
+// 6. Value read-repair PUT response decision.
+// Matches `get_quorum_with_repair` value repair loop:
+// - Malformed / out-of-window Stale HLCs fail closed at `best_hlc` without pinning L0.
+// - Global-GC-floor (`resp_hlc == 0`) or strictly-older conflict HLCs are best-effort skips.
+// - Acceptable conflict HLCs `>= best_hlc` observe, invalidate L0 at `resp_hlc`, and fail closed.
+op decide_put_repair_resp(
+  status: WireStatus,
+  crc_matches: bool,
+  resp_hlc: i64,
+  best_hlc: i64,
+  now_ns: i64,
+  max_skew_ns: i64
+) -> PutRepairOut
+  budget mem <= 16B, steps <= 64
+  trace  forbid io
+  rule   when status == WireStatus.Ok && crc_matches
+           => out.action == PutRepairAction.CacheHintCount && out.watermark_hlc == 0x0i64
+  rule   when status == WireStatus.Ok && !crc_matches
+           => out.action == PutRepairAction.InvalidateBestFailInvalidData && out.watermark_hlc == best_hlc
+  rule   when status == WireStatus.Stale && resp_hlc == 0x0i64 && best_hlc != 0x0i64
+           => out.action == PutRepairAction.BestEffortSkip && out.watermark_hlc == 0x0i64
+  rule   when status == WireStatus.Stale && resp_hlc == 0x0i64 && best_hlc == 0x0i64
+           => out.action == PutRepairAction.InvalidateBestFailInvalidData && out.watermark_hlc == best_hlc
+  rule   when status == WireStatus.Stale && resp_hlc != 0x0i64
+              && !is_acceptable_wire_hlc(resp_hlc, now_ns, max_skew_ns)
+           => out.action == PutRepairAction.InvalidateBestFailInvalidData && out.watermark_hlc == best_hlc
+  rule   when status == WireStatus.Stale && resp_hlc != 0x0i64
+              && is_acceptable_wire_hlc(resp_hlc, now_ns, max_skew_ns)
+              && i64_ult(resp_hlc, best_hlc)
+           => out.action == PutRepairAction.ObserveBestEffortSkip && out.watermark_hlc == 0x0i64
+  rule   when status == WireStatus.Stale && resp_hlc != 0x0i64
+              && is_acceptable_wire_hlc(resp_hlc, now_ns, max_skew_ns)
+              && i64_uge(resp_hlc, best_hlc)
+           => out.action == PutRepairAction.ObserveInvalidateConflictFailInvalidData
+              && out.watermark_hlc == resp_hlc
+              && i64_uge(out.watermark_hlc, best_hlc)
+  rule   when status == WireStatus.BadRequest
+           => out.action == PutRepairAction.InvalidateBestFailBadRequest && out.watermark_hlc == best_hlc
+  rule   when status == WireStatus.NotFound || status == WireStatus.Other
+           => out.action == PutRepairAction.InvalidateBestFailInvalidData && out.watermark_hlc == best_hlc
+{
+  if status == WireStatus.Ok {
+    if crc_matches {
+      return PutRepairOut { action: PutRepairAction.CacheHintCount, watermark_hlc: 0x0i64 };
+    }
+    return PutRepairOut {
+      action: PutRepairAction.InvalidateBestFailInvalidData,
+      watermark_hlc: best_hlc
+    };
+  }
+  if status == WireStatus.Stale {
+    if resp_hlc == 0x0i64 {
+      if best_hlc != 0x0i64 {
+        return PutRepairOut { action: PutRepairAction.BestEffortSkip, watermark_hlc: 0x0i64 };
+      }
+      return PutRepairOut {
+        action: PutRepairAction.InvalidateBestFailInvalidData,
+        watermark_hlc: best_hlc
+      };
+    }
+    if !is_acceptable_wire_hlc(resp_hlc, now_ns, max_skew_ns) {
+      return PutRepairOut {
+        action: PutRepairAction.InvalidateBestFailInvalidData,
+        watermark_hlc: best_hlc
+      };
+    }
+    if i64_ult(resp_hlc, best_hlc) {
+      return PutRepairOut {
+        action: PutRepairAction.ObserveBestEffortSkip,
+        watermark_hlc: 0x0i64
+      };
+    }
+    return PutRepairOut {
+      action: PutRepairAction.ObserveInvalidateConflictFailInvalidData,
+      watermark_hlc: resp_hlc
+    };
+  }
+  if status == WireStatus.BadRequest {
+    return PutRepairOut {
+      action: PutRepairAction.InvalidateBestFailBadRequest,
+      watermark_hlc: best_hlc
+    };
+  }
+  return PutRepairOut {
+    action: PutRepairAction.InvalidateBestFailInvalidData,
+    watermark_hlc: best_hlc
+  };
+}

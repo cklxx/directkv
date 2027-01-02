@@ -1,0 +1,37 @@
+{
+  "schema": "cairn.manifest.v1",
+  "entries": [
+    {
+      "name": "swim_crdt",
+      "proof": "spec/cairn/swim_crdt.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/directkv-cluster/src/swim_crdt_verified.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "hlc_lww",
+      "proof": "spec/cairn/hlc_lww.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/directkv-storage/src/hlc_lww_verified.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "l0_cache_policy",
+      "proof": "spec/cairn/l0_cache_policy.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/directkv-client/src/l0_cache_verified.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "quorum_repair",
+      "proof": "spec/cairn/quorum_repair.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/directkv-client/src/quorum_repair_verified.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    }
+  ]
+}
