@@ -1,0 +1,146 @@
+// Formally verified L0 client DRAM cache monotonicity, floor-protection, and
+// invalidation watermark kernel for `directkv-client` (`l0_cache.rs`).
+//
+// Encoded to Rust `crates/directkv-client/src/l0_cache_verified.rs` and wired
+// live into `Shard::insert` and `Shard::remove_at`.
+//
+// All HLC values (and `cost`/`max_bytes`) are unsigned 64-bit values carried as
+// raw two's-complement `i64` bit patterns (`v as i64`, zero truncation).
+//   ULT(a,b) = ((a >= 0i64 && b < 0i64) || ((a < 0i64) == (b < 0i64) && a < b))
+//   ULE(a,b) = ((a >= 0i64 && b < 0i64) || ((a < 0i64) == (b < 0i64) && a <= b))
+//   UGT(a,b) = ((a < 0i64 && b >= 0i64) || ((a < 0i64) == (b < 0i64) && a > b))
+
+unit directkv.l0_cache v1
+
+type L0InsertDecision = Reject | InvalidateOversized | Admit
+
+type L0InsertReq = {
+  hlc_ts: i64,
+  crc: i64,
+  has_floor: bool,
+  floor_hlc: i64,
+  floor_has_crc: bool,
+  floor_crc: i64,
+  has_existing: bool,
+  existing_hlc: i64,
+  existing_crc: i64,
+  cost: i64,
+  max_bytes: i64
+}
+
+type L0RemoveOut = {
+  should_evict: bool,
+  record_tombstone: bool,
+  watermark_hlc: i64
+}
+
+// 1. L0 cache insert admission gate.
+// Guarantees:
+// - Tombstone floor (`has_floor && !floor_has_crc`) strictly rejects `hlc_ts <= floor_hlc`.
+// - Eviction floor (`has_floor && floor_has_crc`) allows same-HLC re-cache ONLY with exact matching CRC.
+// - Equal-HLC CRC conflict against an existing entry is strictly rejected.
+// - Oversized refresh (`max_bytes == 0 || cost > max_bytes`) invalidates stale cached entries instead of leaving them live.
+op decide_l0_insert(req: L0InsertReq) -> L0InsertDecision
+  budget mem <= 0B, steps <= 48
+  trace  forbid io
+  rule   when req.has_floor
+              && (((req.hlc_ts >= 0i64) && (req.floor_hlc < 0i64)) || (((req.hlc_ts < 0i64) == (req.floor_hlc < 0i64)) && (req.hlc_ts < req.floor_hlc)))
+           => out == L0InsertDecision.Reject
+  rule   when req.has_floor && req.hlc_ts == req.floor_hlc && (!req.floor_has_crc || req.floor_crc != req.crc)
+           => out == L0InsertDecision.Reject
+  rule   when req.has_existing
+              && ((((req.existing_hlc < 0i64) && (req.hlc_ts >= 0i64)) || (((req.existing_hlc < 0i64) == (req.hlc_ts < 0i64)) && (req.existing_hlc > req.hlc_ts)))
+                  || (req.existing_hlc == req.hlc_ts && req.existing_crc != req.crc))
+           => out == L0InsertDecision.Reject
+  rule   when !(req.has_floor && (((req.hlc_ts >= 0i64) && (req.floor_hlc < 0i64)) || (((req.hlc_ts < 0i64) == (req.floor_hlc < 0i64)) && (req.hlc_ts < req.floor_hlc))))
+              && !(req.has_floor && req.hlc_ts == req.floor_hlc && (!req.floor_has_crc || req.floor_crc != req.crc))
+              && !(req.has_existing && ((((req.existing_hlc < 0i64) && (req.hlc_ts >= 0i64)) || (((req.existing_hlc < 0i64) == (req.hlc_ts < 0i64)) && (req.existing_hlc > req.hlc_ts))) || (req.existing_hlc == req.hlc_ts && req.existing_crc != req.crc)))
+              && (req.max_bytes == 0i64 || (((req.cost < 0i64) && (req.max_bytes >= 0i64)) || (((req.cost < 0i64) == (req.max_bytes < 0i64)) && (req.cost > req.max_bytes))))
+           => out == L0InsertDecision.InvalidateOversized
+  rule   when !(req.has_floor && (((req.hlc_ts >= 0i64) && (req.floor_hlc < 0i64)) || (((req.hlc_ts < 0i64) == (req.floor_hlc < 0i64)) && (req.hlc_ts < req.floor_hlc))))
+              && !(req.has_floor && req.hlc_ts == req.floor_hlc && (!req.floor_has_crc || req.floor_crc != req.crc))
+              && !(req.has_existing && ((((req.existing_hlc < 0i64) && (req.hlc_ts >= 0i64)) || (((req.existing_hlc < 0i64) == (req.hlc_ts < 0i64)) && (req.existing_hlc > req.hlc_ts))) || (req.existing_hlc == req.hlc_ts && req.existing_crc != req.crc)))
+              && req.max_bytes != 0i64
+              && (((req.cost >= 0i64) && (req.max_bytes < 0i64)) || (((req.cost < 0i64) == (req.max_bytes < 0i64)) && (req.cost <= req.max_bytes)))
+           => out == L0InsertDecision.Admit
+{
+  if req.has_floor {
+    let below_floor: bool = ((req.hlc_ts >= 0i64) && (req.floor_hlc < 0i64)) || (((req.hlc_ts < 0i64) == (req.floor_hlc < 0i64)) && (req.hlc_ts < req.floor_hlc));
+    if below_floor || (req.hlc_ts == req.floor_hlc && (!req.floor_has_crc || req.floor_crc != req.crc)) {
+      return L0InsertDecision.Reject;
+    }
+  }
+  if req.has_existing {
+    let existing_newer: bool = ((req.existing_hlc < 0i64) && (req.hlc_ts >= 0i64)) || (((req.existing_hlc < 0i64) == (req.hlc_ts < 0i64)) && (req.existing_hlc > req.hlc_ts));
+    if existing_newer || (req.existing_hlc == req.hlc_ts && req.existing_crc != req.crc) {
+      return L0InsertDecision.Reject;
+    }
+  }
+  if req.max_bytes == 0i64 || (((req.cost < 0i64) && (req.max_bytes >= 0i64)) || (((req.cost < 0i64) == (req.max_bytes < 0i64)) && (req.cost > req.max_bytes))) {
+    return L0InsertDecision.InvalidateOversized;
+  }
+  return L0InsertDecision.Admit;
+}
+
+// 2. L0 cache remove_at / explicit invalidation decision.
+// Guarantees:
+// - An older removal (`hlc_ts != 0 && existing_hlc > hlc_ts`) NEVER evicts a newer cached entry.
+// - Explicit unconditional removal (`hlc_ts == 0`) always evicts any existing entry and upgrades
+//   an existing eviction floor to a tombstone floor when no entry was evicted.
+op decide_l0_remove(
+  hlc_ts: i64,
+  has_existing: bool,
+  existing_hlc: i64,
+  has_eviction_floor: bool,
+  floor_hlc: i64
+) -> L0RemoveOut
+  budget mem <= 24B, steps <= 32
+  trace  forbid io
+  rule   when !has_existing => !out.should_evict
+  rule   when has_existing && hlc_ts != 0i64
+              && (((existing_hlc < 0i64) && (hlc_ts >= 0i64)) || (((existing_hlc < 0i64) == (hlc_ts < 0i64)) && (existing_hlc > hlc_ts)))
+           => !out.should_evict
+  rule   when has_existing && (hlc_ts == 0i64 || (((existing_hlc >= 0i64) && (hlc_ts < 0i64)) || (((existing_hlc < 0i64) == (hlc_ts < 0i64)) && (existing_hlc <= hlc_ts))))
+           => out.should_evict
+  rule   when hlc_ts == 0i64 && !out.should_evict && has_eviction_floor
+           => out.record_tombstone && out.watermark_hlc == floor_hlc
+  rule   when hlc_ts != 0i64
+           => out.record_tombstone && (((out.watermark_hlc < 0i64) && (hlc_ts >= 0i64)) || (((out.watermark_hlc < 0i64) == (hlc_ts < 0i64)) && (out.watermark_hlc >= hlc_ts)))
+  rule   when !out.record_tombstone => out.watermark_hlc == 0i64
+{
+  let should_evict: bool = false;
+  let entry_hlc: i64 = 0i64;
+  if has_existing {
+    let existing_le: bool = ((existing_hlc >= 0i64) && (hlc_ts < 0i64)) || (((existing_hlc < 0i64) == (hlc_ts < 0i64)) && (existing_hlc <= hlc_ts));
+    if hlc_ts == 0i64 || existing_le {
+      should_evict = true;
+      entry_hlc = existing_hlc;
+    }
+  }
+  let watermark: i64 = entry_hlc;
+  if hlc_ts != 0i64 {
+    let hlc_gt_entry: bool = ((hlc_ts < 0i64) && (entry_hlc >= 0i64)) || (((hlc_ts < 0i64) == (entry_hlc < 0i64)) && (hlc_ts > entry_hlc));
+    if hlc_gt_entry {
+      watermark = hlc_ts;
+    }
+  }
+  if watermark != 0i64 {
+    return L0RemoveOut {
+      should_evict: should_evict,
+      record_tombstone: true,
+      watermark_hlc: watermark
+    };
+  }
+  if hlc_ts == 0i64 && !should_evict && has_eviction_floor {
+    return L0RemoveOut {
+      should_evict: should_evict,
+      record_tombstone: true,
+      watermark_hlc: floor_hlc
+    };
+  }
+  return L0RemoveOut {
+    should_evict: should_evict,
+    record_tombstone: false,
+    watermark_hlc: 0i64
+  };
+}

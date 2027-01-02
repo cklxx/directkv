@@ -11,6 +11,7 @@
 //! - Optional Sharded L0 Client-Side DRAM Cache.
 
 pub mod l0_cache;
+pub mod l0_cache_verified;
 pub mod transport;
 
 use std::collections::{BTreeSet, HashMap, HashSet};

@@ -80,25 +80,32 @@ impl Shard {
     }
 
     fn insert(&mut self, key: BlockKey, data: Vec<u8>, crc: u32, hlc_ts: u64) {
-        // Monotonic by HLC floor: reject stale inserts below the floor and
-        // tile conflicts at the same HLC unless the floor came from an
-        // eviction of the exact same CRC (TTL/LRU re-cache), never a tombstone.
-        if let Some(&(floor_hlc, floor_crc)) = self.floor.get(&key) {
-            if hlc_ts < floor_hlc || (hlc_ts == floor_hlc && floor_crc != Some(crc)) {
-                return;
-            }
-        }
-        if let Some(existing) = self.map.get(&key) {
-            if existing.hlc_ts > hlc_ts || (existing.hlc_ts == hlc_ts && existing.crc != crc) {
-                return;
-            }
-        }
+        let floor = self.floor.get(&key).copied();
+        let existing = self.map.get(&key);
         let cost = entry_cost(data.len());
-        if self.max_bytes == 0 || cost > self.max_bytes {
-            // An oversized refresh must invalidate any stale cached entry for
-            // this key rather than leaving the older value live.
-            self.remove_at(key, hlc_ts);
-            return;
+        match crate::l0_cache_verified::directkv_l0_cache_decide_l0_insert(
+            crate::l0_cache_verified::DirectkvL0CacheL0InsertReq {
+                hlc_ts: hlc_ts as i64,
+                crc: i64::from(crc),
+                has_floor: floor.is_some(),
+                floor_hlc: floor.map_or(0, |(h, _)| h) as i64,
+                floor_has_crc: floor.is_some_and(|(_, c)| c.is_some()),
+                floor_crc: i64::from(floor.and_then(|(_, c)| c).unwrap_or(0)),
+                has_existing: existing.is_some(),
+                existing_hlc: existing.map_or(0, |e| e.hlc_ts) as i64,
+                existing_crc: i64::from(existing.map_or(0, |e| e.crc)),
+                cost: cost as i64,
+                max_bytes: self.max_bytes as i64,
+            },
+        ) {
+            crate::l0_cache_verified::DirectkvL0CacheL0InsertDecision::Reject => return,
+            crate::l0_cache_verified::DirectkvL0CacheL0InsertDecision::InvalidateOversized => {
+                // An oversized refresh must invalidate any stale cached entry for
+                // this key rather than leaving the older value live.
+                self.remove_at(key, hlc_ts);
+                return;
+            }
+            crate::l0_cache_verified::DirectkvL0CacheL0InsertDecision::Admit => {}
         }
         let data = data.into_boxed_slice();
         if let Some(old) = self.map.remove(&key) {
@@ -185,34 +192,25 @@ impl Shard {
     /// unconditional explicit invalidation): an older tombstone/removal must
     /// never evict a newer cached value.
     fn remove_at(&mut self, key: BlockKey, hlc_ts: u64) -> bool {
+        let existing_hlc = self.map.get(&key).map(|old| old.hlc_ts);
+        let evict_floor_hlc = self.floor.get(&key).and_then(|&(fl_hlc, c)| c.map(|_| fl_hlc));
+        let dec = crate::l0_cache_verified::directkv_l0_cache_decide_l0_remove(
+            hlc_ts as i64,
+            existing_hlc.is_some(),
+            existing_hlc.unwrap_or(0) as i64,
+            evict_floor_hlc.is_some(),
+            evict_floor_hlc.unwrap_or(0) as i64,
+        );
         let mut evicted = false;
-        let mut entry_hlc = 0u64;
-        if self
-            .map
-            .get(&key)
-            .is_some_and(|old| hlc_ts == 0 || old.hlc_ts <= hlc_ts)
-        {
+        if dec.should_evict {
             if let Some(old) = self.map.remove(&key) {
                 self.bytes = self.bytes.saturating_sub(entry_cost(old.data.len()));
                 self.prune_order();
-                entry_hlc = old.hlc_ts;
                 evicted = true;
             }
         }
-        let watermark = if hlc_ts == 0 {
-            entry_hlc
-        } else {
-            entry_hlc.max(hlc_ts)
-        };
-        if watermark > 0 {
-            self.record_floor(key, watermark, None);
-        }
-        if hlc_ts == 0 && !evicted {
-            if let Some(&(fl_hlc, Some(_))) = self.floor.get(&key) {
-                // Explicit removal after TTL/LRU eviction upgrades the
-                // eviction floor to a tombstone so re-caching is blocked.
-                self.record_floor(key, fl_hlc, None);
-            }
+        if dec.record_tombstone {
+            self.record_floor(key, dec.watermark_hlc as u64, None);
         }
         evicted
     }
@@ -707,5 +705,34 @@ mod tests {
         );
         cache.put(key, payload.clone(), 0x1234, 778);
         assert_eq!(cache.get(key, &mut out), Some((0x1234, 778)));
+    }
+
+    #[test]
+    fn cairn_l0_cache_u64_sign_bit_and_tombstone_boundaries() {
+        use crate::l0_cache_verified::{
+            directkv_l0_cache_decide_l0_insert, directkv_l0_cache_decide_l0_remove,
+            DirectkvL0CacheL0InsertDecision, DirectkvL0CacheL0InsertReq,
+        };
+        let hi = (i64::MAX as u64 + 10) as i64;
+        assert_eq!(
+            directkv_l0_cache_decide_l0_insert(DirectkvL0CacheL0InsertReq {
+                hlc_ts: i64::MAX,
+                crc: 7,
+                has_floor: true,
+                floor_hlc: hi,
+                floor_has_crc: true,
+                floor_crc: 7,
+                has_existing: false,
+                existing_hlc: 0,
+                existing_crc: 0,
+                cost: 64,
+                max_bytes: 1024,
+            }),
+            DirectkvL0CacheL0InsertDecision::Reject
+        );
+        let rm = directkv_l0_cache_decide_l0_remove(i64::MAX, true, hi, false, 0);
+        assert!(!rm.should_evict && rm.record_tombstone && rm.watermark_hlc == i64::MAX);
+        let up = directkv_l0_cache_decide_l0_remove(0, false, 0, true, hi);
+        assert!(!up.should_evict && up.record_tombstone && up.watermark_hlc == hi);
     }
 }
