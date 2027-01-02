@@ -1,0 +1,212 @@
+// Formally verified HLC clock monotonicity, Engine LWW/GC-floor put gate, and
+// NVMe delete decision kernel for `directkv-storage` and `directkv-client`.
+//
+// Encoded to Rust `crates/directkv-storage/src/hlc_lww_verified.rs` and wired
+// live into `valid_mutation_hlc`, `StorageEngine::put_is_stale_or_floor_blocked`,
+// `NvmeTier::delete_with_outcome`, and `HlcState::{issue, observe, rollback}`.
+//
+// All HLC values are unsigned `u64` carried as raw two's-complement `i64` bit
+// patterns (`hlc as i64`, zero truncation across all 64 bits).
+//   0i64  == 0u64 (no tombstone / no GC floor sentinel)
+//   -3i64 == u64::MAX - 2 (MAX_VALID_HLC)
+//   -2i64 == u64::MAX - 1 (reserved sentinel)
+//   -1i64 == u64::MAX     (reserved sentinel)
+// Unsigned 64-bit order:
+//   ULT(a,b) = ((a >= 0i64 && b < 0i64) || ((a < 0i64) == (b < 0i64) && a < b))
+//   ULE(a,b) = ((a >= 0i64 && b < 0i64) || ((a < 0i64) == (b < 0i64) && a <= b))
+//   UGT(a,b) = ((a < 0i64 && b >= 0i64) || ((a < 0i64) == (b < 0i64) && a > b))
+//   UGE(a,b) = ((a < 0i64 && b >= 0i64) || ((a < 0i64) == (b < 0i64) && a >= b))
+
+unit directkv.hlc_lww v1
+
+type HlcIssueOut = {
+  ok: bool,
+  next_hlc: i64
+}
+
+type PutGateDecision = Allow | RejectStaleOrFloor
+type NvmeDeleteDecision = FloorRejected | Stale | DeleteAppend
+
+// 1. Legal mutation / GC-floor HLC watermark: nonzero and <= u64::MAX - 2 (-3i64).
+op is_valid_mutation_hlc(hlc: i64) -> bool
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when hlc == 0i64 || hlc == -2i64 || hlc == -1i64 => out == false
+  rule   when hlc != 0i64 && hlc != -2i64 && hlc != -1i64 => out == true
+{
+  if hlc == 0i64 || hlc == -2i64 || hlc == -1i64 {
+    return false;
+  }
+  return true;
+}
+
+// 2. Client HLC issue: strictly greater than `issued`, >= `now_ns`, and never
+// enters the reserved sentinel range [u64::MAX - 1, u64::MAX].
+op decide_hlc_issue(issued: i64, now_ns: i64) -> HlcIssueOut
+  budget mem <= 16B, steps <= 32
+  trace  forbid io
+  rule   when issued == -1i64 => out.ok == false && out.next_hlc == 0i64
+  rule   when issued != -1i64 && (issued == -3i64 || issued == -2i64 || now_ns == -2i64 || now_ns == -1i64) => out.ok == false && out.next_hlc == 0i64
+  rule   when issued != -1i64 && issued != -3i64 && issued != -2i64 && now_ns != -2i64 && now_ns != -1i64
+           => out.ok == true
+              && out.next_hlc != 0i64 && out.next_hlc != -2i64 && out.next_hlc != -1i64
+              && (((out.next_hlc < 0i64) && (issued >= 0i64)) || (((out.next_hlc < 0i64) == (issued < 0i64)) && (out.next_hlc > issued)))
+              && (((out.next_hlc < 0i64) && (now_ns >= 0i64)) || (((out.next_hlc < 0i64) == (now_ns < 0i64)) && (out.next_hlc >= now_ns)))
+{
+  if issued == -1i64 || issued == -2i64 || issued == -3i64 {
+    return HlcIssueOut { ok: false, next_hlc: 0i64 };
+  }
+  let next_min: i64 = issued + 1i64;
+  let next: i64 = next_min;
+  if ((now_ns < 0i64) && (next_min >= 0i64)) || (((now_ns < 0i64) == (next_min < 0i64)) && (now_ns > next_min)) {
+    next = now_ns;
+  }
+  if next == -2i64 || next == -1i64 {
+    return HlcIssueOut { ok: false, next_hlc: 0i64 };
+  }
+  return HlcIssueOut { ok: true, next_hlc: next };
+}
+
+// 3. Client HLC observe: ignore invalid sentinels and skew beyond
+// `now_ns.saturating_add(max_skew_ns)`; never regress `issued`.
+op decide_hlc_observe(issued: i64, remote_hlc: i64, now_ns: i64, max_skew_ns: i64) -> i64
+  budget mem <= 0B, steps <= 32
+  trace  forbid io
+  rule   when remote_hlc == 0i64 || remote_hlc == -2i64 || remote_hlc == -1i64 => out == issued
+  rule   when true => ((out < 0i64) && (issued >= 0i64)) || (((out < 0i64) == (issued < 0i64)) && (out >= issued))
+  rule   when out != issued => out == remote_hlc && remote_hlc != 0i64 && remote_hlc != -2i64 && remote_hlc != -1i64
+{
+  if remote_hlc == 0i64 || remote_hlc == -2i64 || remote_hlc == -1i64 {
+    return issued;
+  }
+  let sum: i64 = now_ns + max_skew_ns;
+  let cap: i64 = sum;
+  if ((sum >= 0i64) && (now_ns < 0i64)) || (((sum < 0i64) == (now_ns < 0i64)) && (sum < now_ns)) {
+    cap = -1i64;
+  }
+  if ((remote_hlc < 0i64) && (cap >= 0i64)) || (((remote_hlc < 0i64) == (cap < 0i64)) && (remote_hlc > cap)) {
+    return issued;
+  }
+  if ((remote_hlc < 0i64) && (issued >= 0i64)) || (((remote_hlc < 0i64) == (issued < 0i64)) && (remote_hlc > issued)) {
+    return remote_hlc;
+  }
+  return issued;
+}
+
+// 4. Client HLC rollback: lower `issued` only to max(committed, max_pending),
+// preserving any concurrent `observe` that moved `issued` strictly above `rolled_back`.
+op decide_hlc_rollback(issued: i64, rolled_back: i64, committed: i64, max_pending: i64) -> i64
+  budget mem <= 0B, steps <= 32
+  trace  forbid io
+  rule   when true => ((out < 0i64) && (committed >= 0i64)) || (((out < 0i64) == (committed < 0i64)) && (out >= committed)) || (((issued >= 0i64) && (committed < 0i64)) || (((issued < 0i64) == (committed < 0i64)) && (issued < committed)))
+  rule   when true => ((out >= 0i64) && (issued < 0i64)) || (((out < 0i64) == (issued < 0i64)) && (out <= issued))
+  rule   when ((issued < 0i64) && (rolled_back >= 0i64)) || (((issued < 0i64) == (rolled_back < 0i64)) && (issued > rolled_back)) => out == issued
+{
+  let floor: i64 = committed;
+  if ((max_pending < 0i64) && (floor >= 0i64)) || (((max_pending < 0i64) == (floor < 0i64)) && (max_pending > floor)) {
+    floor = max_pending;
+  }
+  if ((issued < 0i64) && (rolled_back >= 0i64)) || (((issued < 0i64) == (rolled_back < 0i64)) && (issued > rolled_back)) {
+    return issued;
+  }
+  if ((issued < 0i64) && (floor >= 0i64)) || (((issued < 0i64) == (floor < 0i64)) && (issued > floor)) {
+    return floor;
+  }
+  return issued;
+}
+
+// 5. StorageEngine put admission gate (mirrors `put_is_stale_or_floor_blocked`).
+// Guarantees a pruned or active tombstone at/above `hlc_ts`, an older write
+// below `state_last_hlc`, or a pre-floor absent key is strictly rejected.
+op decide_put_gate(
+  hlc_ts: i64,
+  gc_floor_hlc: i64,
+  has_pruned_tomb: bool,
+  pruned_tomb_ts: i64,
+  has_state: bool,
+  state_last_hlc: i64,
+  has_state_tomb: bool,
+  state_tomb_ts: i64,
+  key_live_outside_state: bool
+) -> PutGateDecision
+  budget mem <= 0B, steps <= 48
+  trace  forbid io
+  rule   when has_pruned_tomb && (((hlc_ts >= 0i64) && (pruned_tomb_ts < 0i64)) || (((hlc_ts < 0i64) == (pruned_tomb_ts < 0i64)) && (hlc_ts <= pruned_tomb_ts)))
+           => out == PutGateDecision.RejectStaleOrFloor
+  rule   when has_state && has_state_tomb && (((hlc_ts >= 0i64) && (state_tomb_ts < 0i64)) || (((hlc_ts < 0i64) == (state_tomb_ts < 0i64)) && (hlc_ts <= state_tomb_ts)))
+           => out == PutGateDecision.RejectStaleOrFloor
+  rule   when has_state && (((hlc_ts >= 0i64) && (state_last_hlc < 0i64)) || (((hlc_ts < 0i64) == (state_last_hlc < 0i64)) && (hlc_ts < state_last_hlc)))
+           => out == PutGateDecision.RejectStaleOrFloor
+  rule   when gc_floor_hlc != 0i64 && !has_state && !key_live_outside_state
+              && (((hlc_ts >= 0i64) && (gc_floor_hlc < 0i64)) || (((hlc_ts < 0i64) == (gc_floor_hlc < 0i64)) && (hlc_ts <= gc_floor_hlc)))
+           => out == PutGateDecision.RejectStaleOrFloor
+  rule   when !(has_pruned_tomb && (((hlc_ts >= 0i64) && (pruned_tomb_ts < 0i64)) || (((hlc_ts < 0i64) == (pruned_tomb_ts < 0i64)) && (hlc_ts <= pruned_tomb_ts))))
+              && !(has_state && has_state_tomb && (((hlc_ts >= 0i64) && (state_tomb_ts < 0i64)) || (((hlc_ts < 0i64) == (state_tomb_ts < 0i64)) && (hlc_ts <= state_tomb_ts))))
+              && !(has_state && (((hlc_ts >= 0i64) && (state_last_hlc < 0i64)) || (((hlc_ts < 0i64) == (state_last_hlc < 0i64)) && (hlc_ts < state_last_hlc))))
+              && !(gc_floor_hlc != 0i64 && !has_state && !key_live_outside_state && (((hlc_ts >= 0i64) && (gc_floor_hlc < 0i64)) || (((hlc_ts < 0i64) == (gc_floor_hlc < 0i64)) && (hlc_ts <= gc_floor_hlc))))
+           => out == PutGateDecision.Allow
+{
+  if has_pruned_tomb {
+    if ((hlc_ts >= 0i64) && (pruned_tomb_ts < 0i64)) || (((hlc_ts < 0i64) == (pruned_tomb_ts < 0i64)) && (hlc_ts <= pruned_tomb_ts)) {
+      return PutGateDecision.RejectStaleOrFloor;
+    }
+  }
+  if has_state {
+    if has_state_tomb {
+      if ((hlc_ts >= 0i64) && (state_tomb_ts < 0i64)) || (((hlc_ts < 0i64) == (state_tomb_ts < 0i64)) && (hlc_ts <= state_tomb_ts)) {
+        return PutGateDecision.RejectStaleOrFloor;
+      }
+    }
+    if ((hlc_ts >= 0i64) && (state_last_hlc < 0i64)) || (((hlc_ts < 0i64) == (state_last_hlc < 0i64)) && (hlc_ts < state_last_hlc)) {
+      return PutGateDecision.RejectStaleOrFloor;
+    }
+  }
+  if gc_floor_hlc != 0i64 && !has_state && !key_live_outside_state {
+    if ((hlc_ts >= 0i64) && (gc_floor_hlc < 0i64)) || (((hlc_ts < 0i64) == (gc_floor_hlc < 0i64)) && (hlc_ts <= gc_floor_hlc)) {
+      return PutGateDecision.RejectStaleOrFloor;
+    }
+  }
+  return PutGateDecision.Allow;
+}
+
+// 6. NVMe durable delete decision (mirrors `NvmeTier::delete_with_outcome`).
+op decide_nvme_delete(
+  hlc_ts: i64,
+  gc_floor_hlc: i64,
+  has_stored_state: bool,
+  has_live_entry: bool,
+  last_hlc: i64,
+  has_tombstone: bool,
+  tombstone_ts: i64
+) -> NvmeDeleteDecision
+  budget mem <= 0B, steps <= 48
+  trace  forbid io
+  rule   when gc_floor_hlc != 0i64 && !has_stored_state && !has_live_entry
+              && (((hlc_ts >= 0i64) && (gc_floor_hlc < 0i64)) || (((hlc_ts < 0i64) == (gc_floor_hlc < 0i64)) && (hlc_ts <= gc_floor_hlc)))
+           => out == NvmeDeleteDecision.FloorRejected
+  rule   when !(gc_floor_hlc != 0i64 && !has_stored_state && !has_live_entry
+                && (((hlc_ts >= 0i64) && (gc_floor_hlc < 0i64)) || (((hlc_ts < 0i64) == (gc_floor_hlc < 0i64)) && (hlc_ts <= gc_floor_hlc))))
+              && ((((hlc_ts >= 0i64) && (last_hlc < 0i64)) || (((hlc_ts < 0i64) == (last_hlc < 0i64)) && (hlc_ts < last_hlc)))
+                  || (!has_live_entry && has_tombstone && (((hlc_ts >= 0i64) && (tombstone_ts < 0i64)) || (((hlc_ts < 0i64) == (tombstone_ts < 0i64)) && (hlc_ts <= tombstone_ts)))))
+           => out == NvmeDeleteDecision.Stale
+  rule   when out == NvmeDeleteDecision.DeleteAppend
+           => has_live_entry || !has_tombstone
+              || (((hlc_ts < 0i64) && (tombstone_ts >= 0i64)) || (((hlc_ts < 0i64) == (tombstone_ts < 0i64)) && (hlc_ts > tombstone_ts)))
+              || (((hlc_ts < 0i64) && (last_hlc >= 0i64)) || (((hlc_ts < 0i64) == (last_hlc < 0i64)) && (hlc_ts > last_hlc)))
+{
+  let has_retained: bool = has_stored_state || has_live_entry;
+  if gc_floor_hlc != 0i64 && !has_retained {
+    if ((hlc_ts >= 0i64) && (gc_floor_hlc < 0i64)) || (((hlc_ts < 0i64) == (gc_floor_hlc < 0i64)) && (hlc_ts <= gc_floor_hlc)) {
+      return NvmeDeleteDecision.FloorRejected;
+    }
+  }
+  if ((hlc_ts >= 0i64) && (last_hlc < 0i64)) || (((hlc_ts < 0i64) == (last_hlc < 0i64)) && (hlc_ts < last_hlc)) {
+    return NvmeDeleteDecision.Stale;
+  }
+  if !has_live_entry && has_tombstone {
+    if ((hlc_ts >= 0i64) && (tombstone_ts < 0i64)) || (((hlc_ts < 0i64) == (tombstone_ts < 0i64)) && (hlc_ts <= tombstone_ts)) {
+      return NvmeDeleteDecision.Stale;
+    }
+  }
+  return NvmeDeleteDecision.DeleteAppend;
+}

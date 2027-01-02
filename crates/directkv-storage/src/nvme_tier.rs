@@ -2140,24 +2140,26 @@ impl NvmeTier {
         let floor_hlc = self.gc_floor_hlc.load(Ordering::Acquire);
         let stored_state = lww.get(&key).copied();
         let live_entry = self.index.read().get(&key).copied();
-        let has_retained = stored_state.is_some() || live_entry.is_some();
-        if floor_hlc > 0 && hlc_ts <= floor_hlc && !has_retained {
-            return Ok(NvmeDeleteOutcome::FloorRejected);
-        }
         let state = stored_state.unwrap_or_default();
-        if hlc_ts < state.last_hlc {
-            // Stale delete must not wipe a newer put or newer tombstone.
-            return Ok(NvmeDeleteOutcome::Stale);
-        }
-        if live_entry.is_none() && state.tombstone_ts.is_some_and(|ts| hlc_ts <= ts) {
-            return Ok(NvmeDeleteOutcome::Stale);
-        }
-        let should_append = live_entry.is_some()
-            || state.tombstone_ts.is_none_or(|ts| hlc_ts > ts)
-            || hlc_ts > state.last_hlc;
-        if should_append {
-            let mut rec = IndexRecord::delete_hlc(0, key, hlc_ts);
-            log.append_batch(std::slice::from_mut(&mut rec))?;
+        match crate::hlc_lww_verified::directkv_hlc_lww_decide_nvme_delete(
+            hlc_ts as i64,
+            floor_hlc as i64,
+            stored_state.is_some(),
+            live_entry.is_some(),
+            state.last_hlc as i64,
+            state.tombstone_ts.is_some(),
+            state.tombstone_ts.unwrap_or(0) as i64,
+        ) {
+            crate::hlc_lww_verified::DirectkvHlcLwwNvmeDeleteDecision::FloorRejected => {
+                return Ok(NvmeDeleteOutcome::FloorRejected);
+            }
+            crate::hlc_lww_verified::DirectkvHlcLwwNvmeDeleteDecision::Stale => {
+                return Ok(NvmeDeleteOutcome::Stale);
+            }
+            crate::hlc_lww_verified::DirectkvHlcLwwNvmeDeleteDecision::DeleteAppend => {
+                let mut rec = IndexRecord::delete_hlc(0, key, hlc_ts);
+                log.append_batch(std::slice::from_mut(&mut rec))?;
+            }
         }
         let had_live = live_entry.is_some();
         if had_live {
