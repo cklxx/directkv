@@ -84,10 +84,10 @@ pub fn directkv_l0_cache_decide_l0_remove(hlc_ts: i64, has_existing: bool, exist
         }
     }
     if watermark != 0i64 {
-        return DirectkvL0CacheL0RemoveOut { should_evict: should_evict, record_tombstone: true, watermark_hlc: watermark };
+        return DirectkvL0CacheL0RemoveOut { should_evict, record_tombstone: true, watermark_hlc: watermark };
     }
     if hlc_ts == 0i64 && !should_evict && has_eviction_floor {
-        return DirectkvL0CacheL0RemoveOut { should_evict: should_evict, record_tombstone: true, watermark_hlc: floor_hlc };
+        return DirectkvL0CacheL0RemoveOut { should_evict, record_tombstone: true, watermark_hlc: floor_hlc };
     }
-    DirectkvL0CacheL0RemoveOut { should_evict: should_evict, record_tombstone: false, watermark_hlc: 0i64 }
+    DirectkvL0CacheL0RemoveOut { should_evict, record_tombstone: false, watermark_hlc: 0i64 }
 }

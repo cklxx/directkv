@@ -12,6 +12,7 @@
 
 pub mod l0_cache;
 pub mod l0_cache_verified;
+pub mod quorum_repair_verified;
 pub mod transport;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -35,6 +36,16 @@ use directkv_sys::crc32c_hw;
 use parking_lot::{Mutex, RwLock};
 
 use crate::l0_cache::{L0ClientCache, DEFAULT_L0_TTL};
+use crate::quorum_repair_verified::{
+    directkv_quorum_repair_compare_replica_state, directkv_quorum_repair_decide_delete_repair_resp,
+    directkv_quorum_repair_decide_put_repair_resp, directkv_quorum_repair_finalize_put_quorum,
+    directkv_quorum_repair_is_acceptable_wire_hlc, directkv_quorum_repair_valid_peer_hlc,
+    DirectkvQuorumRepairDeleteRepairAction as DeleteRepairAction,
+    DirectkvQuorumRepairPutFinalizeOutcome as PutFinalizeOutcome,
+    DirectkvQuorumRepairPutRepairAction as PutRepairAction,
+    DirectkvQuorumRepairRankCmp as RankCmp, DirectkvQuorumRepairReplicaKind as ReplicaKind,
+    DirectkvQuorumRepairWireStatus as WireStatus,
+};
 use crate::transport::{ShmRdmaFabric, TcpPool, MAX_IDLE_PER_NODE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,15 +154,33 @@ fn rdma_read_with_retry(
 /// treated as malformed so they cannot pin L0 floors or win quorum ranking.
 #[inline]
 fn is_acceptable_wire_hlc(hlc_ts: u64, now_ns: u64) -> bool {
-    directkv_storage::valid_mutation_hlc(hlc_ts)
-        && hlc_ts <= now_ns.saturating_add(MAX_HLC_OBSERVE_SKEW_NS)
+    directkv_quorum_repair_is_acceptable_wire_hlc(
+        hlc_ts as i64,
+        now_ns as i64,
+        MAX_HLC_OBSERVE_SKEW_NS as i64,
+    )
 }
 
 /// Whether a peer-supplied `NotFound` HLC is structurally valid: either `0`
 /// (no exact per-key tombstone retained) or an acceptable mutation HLC.
 #[inline]
 fn valid_peer_hlc(hlc_ts: u64, now_ns: u64) -> bool {
-    hlc_ts == 0 || is_acceptable_wire_hlc(hlc_ts, now_ns)
+    directkv_quorum_repair_valid_peer_hlc(
+        hlc_ts as i64,
+        now_ns as i64,
+        MAX_HLC_OBSERVE_SKEW_NS as i64,
+    )
+}
+
+#[inline]
+fn wire_status(status: DataStatus) -> WireStatus {
+    match status {
+        DataStatus::Ok => WireStatus::OkCairn,
+        DataStatus::NotFound => WireStatus::NotFound,
+        DataStatus::Stale => WireStatus::Stale,
+        DataStatus::BadRequest => WireStatus::BadRequest,
+        DataStatus::CrcMismatch | DataStatus::StorageErr => WireStatus::Other,
+    }
 }
 
 fn rdma_outcome_hit(outcome: SlabReadOutcome, node_id: u32) -> Option<(u32, ClientReadResult)> {
@@ -797,36 +826,42 @@ impl DirectKvClient {
         // have been applied, so advance the committed watermark instead. The
         // state machine never rolls back below a higher committed or still
         // in-flight HLC, so correcting the clock recovers without wedging.
-        if acks == 0 && contacted > 0 && all_bad_request {
+        let hlc_acceptable =
+            self.l0.is_some() && is_acceptable_wire_hlc(hlc_ts, current_time_ns());
+        let fin = directkv_quorum_repair_finalize_put_quorum(
+            acks as i32,
+            required_w as i32,
+            contacted as i32,
+            all_bad_request,
+            saw_stale,
+            hlc_acceptable,
+        );
+        if fin.rollback_hlc {
             self.rollback_hlc_ts(hlc_ts);
         } else {
             self.commit_hlc_ts(hlc_ts);
         }
-        if acks < required_w {
-            return Err(last_err.unwrap_or_else(|| {
+        match fin.outcome {
+            PutFinalizeOutcome::FailQuorum => Err(last_err.unwrap_or_else(|| {
                 io::Error::other(format!(
                     "write quorum failed: acks={} < W={}",
                     acks, required_w
                 ))
-            }));
-        }
-        // A stale rejection from any replica means this write is older than
-        // durable newer state somewhere: fail closed even if W acks succeeded,
-        // and never cache the payload in L0.
-        if saw_stale {
-            return Err(last_err.unwrap_or_else(|| {
+            })),
+            PutFinalizeOutcome::FailStale => Err(last_err.unwrap_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     "at least one replica rejected stale put (newer state exists)",
                 )
-            }));
-        }
-        if let Some(l0) = &self.l0 {
-            if is_acceptable_wire_hlc(hlc_ts, current_time_ns()) {
-                l0.put(key, payload.to_vec(), payload_crc, hlc_ts);
+            })),
+            PutFinalizeOutcome::OkCacheL0 => {
+                if let Some(l0) = &self.l0 {
+                    l0.put(key, payload.to_vec(), payload_crc, hlc_ts);
+                }
+                Ok(payload_crc)
             }
+            PutFinalizeOutcome::OkSkipL0 => Ok(payload_crc),
         }
-        Ok(payload_crc)
     }
 
     /// 1-Hop Masterless Read with Multi-Path Acceleration & Transparent Failover:
@@ -1197,17 +1232,15 @@ impl DirectKvClient {
         }
 
         // Newest state wins across BOTH values and exact tombstones using an
-        // explicit order-independent rank: tombstone (2) > value (1) >
-        // tombstone-less missing (0), comparing `(hlc_ts, rank)` so a
-        // tombstone always beats a value at the exact same HLC regardless of
-        // replica response order.
-        let rank = |r: &ReplicaResp| -> u8 {
+        // explicit order-independent rank: Tombstone > Value > Missing at
+        // equal HLC, verified by `directkv.quorum_repair`.
+        let replica_kind = |r: &ReplicaResp| -> ReplicaKind {
             if r.tombstone {
-                2
+                ReplicaKind::Tombstone
             } else if r.result.is_some() {
-                1
+                ReplicaKind::Value
             } else {
-                0
+                ReplicaKind::Missing
             }
         };
         let mut best_idx: Option<usize> = None;
@@ -1216,7 +1249,13 @@ impl DirectKvClient {
                 None => best_idx = Some(i),
                 Some(b) => {
                     let cur = &responses[b];
-                    if (r.hlc_ts, rank(r)) > (cur.hlc_ts, rank(cur)) {
+                    if directkv_quorum_repair_compare_replica_state(
+                        replica_kind(r),
+                        r.hlc_ts as i64,
+                        replica_kind(cur),
+                        cur.hlc_ts as i64,
+                    ) == RankCmp::Greater
+                    {
                         best_idx = Some(i);
                     }
                 }
@@ -1246,11 +1285,19 @@ impl DirectKvClient {
                 ));
             }
         }
-        let best_key = (best_hlc, rank(&responses[bi]));
+        let best_kind = replica_kind(&responses[bi]);
         let stale_idx: Vec<usize> = responses
             .iter()
             .enumerate()
-            .filter(|&(i, r)| i != bi && (r.hlc_ts, rank(r)) < best_key)
+            .filter(|&(i, r)| {
+                i != bi
+                    && directkv_quorum_repair_compare_replica_state(
+                        replica_kind(r),
+                        r.hlc_ts as i64,
+                        best_kind,
+                        best_hlc as i64,
+                    ) == RankCmp::Less
+            })
             .map(|(i, _)| i)
             .collect();
         if responses[bi].tombstone {
@@ -1270,51 +1317,47 @@ impl DirectKvClient {
                 let target = &responses[si];
                 let req_id = self.req_id_gen.fetch_add(1, Ordering::Relaxed);
                 match self.tcp.rpc_delete(target.addr, req_id, key, best_hlc) {
-                    Ok(resp) => match DataStatus::from_u16(resp.status) {
-                        DataStatus::Ok => {
-                            self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
-                        }
-                        DataStatus::NotFound => {
-                            if valid_peer_hlc(resp.hlc_ts, current_time_ns())
-                                && directkv_storage::valid_mutation_hlc(resp.hlc_ts)
-                                && resp.hlc_ts >= best_hlc
-                            {
-                                // Delete is idempotent: NotFound carrying a
-                                // matching or newer exact tombstone means the
-                                // target already has the winning tombstone.
+                    Ok(resp) => {
+                        let status = DataStatus::from_u16(resp.status);
+                        let dec = directkv_quorum_repair_decide_delete_repair_resp(
+                            wire_status(status),
+                            resp.hlc_ts as i64,
+                            best_hlc as i64,
+                            current_time_ns() as i64,
+                            MAX_HLC_OBSERVE_SKEW_NS as i64,
+                        );
+                        match dec.action {
+                            DeleteRepairAction::CountRepaired => {
+                                self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
+                            }
+                            DeleteRepairAction::ObserveInvalidateCount => {
                                 self.observe_hlc_ts(resp.hlc_ts);
                                 if let Some(l0) = &self.l0 {
-                                    l0.remove_at(key, resp.hlc_ts.max(best_hlc));
+                                    l0.remove_at(key, dec.watermark_hlc as u64);
                                 }
                                 self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                // Absent replica rejected the delete because of
-                                // a higher durable GC floor (hlc_ts == 0) or
-                                // an older retained per-key state. The quorum
-                                // read is already established: mirror the PUT
-                                // repair path and treat this as a best-effort
-                                // skip without incrementing the repair metric.
+                            }
+                            DeleteRepairAction::BestEffortSkip => {}
+                            DeleteRepairAction::FailBadRequest => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    format!(
+                                        "read-repair delete to replica {} rejected as BadRequest at hlc {}",
+                                        target.node_id, best_hlc
+                                    ),
+                                ));
+                            }
+                            DeleteRepairAction::FailInvalidData => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "read-repair delete to replica {} failed with status {:?} (tombstone hlc {}) at hlc {}",
+                                        target.node_id, status, resp.hlc_ts, best_hlc
+                                    ),
+                                ));
                             }
                         }
-                        DataStatus::BadRequest => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!(
-                                    "read-repair delete to replica {} rejected as BadRequest at hlc {}",
-                                    target.node_id, best_hlc
-                                ),
-                            ));
-                        }
-                        status => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "read-repair delete to replica {} failed with status {:?} (tombstone hlc {}) at hlc {}",
-                                    target.node_id, status, resp.hlc_ts, best_hlc
-                                ),
-                            ));
-                        }
-                    },
+                    }
                     Err(e) => {
                         return Err(io::Error::new(
                             e.kind(),
@@ -1331,11 +1374,6 @@ impl DirectKvClient {
         } else if let Some(best_res) = responses[bi].result {
             let best_data = std::mem::take(&mut responses[bi].data);
             let best_crc = responses[bi].crc;
-            // Repair only replicas whose state is strictly older than best.
-            // A Stale repair carrying `hlc_ts == 0` is a global-GC-floor-only
-            // rejection on an absent key (no exact per-key conflict/tombstone)
-            // and is a best-effort skip; a nonzero rejection HLC indicates an
-            // exact per-key tombstone/newer version and fails closed.
             if directkv_storage::valid_mutation_hlc(best_hlc) {
                 for &si in &stale_idx {
                     let target = &responses[si];
@@ -1344,95 +1382,69 @@ impl DirectKvClient {
                         .tcp
                         .rpc_put(target.addr, req_id, key, &best_data, best_crc, best_hlc)
                     {
-                        Ok(resp) => match DataStatus::from_u16(resp.status) {
-                            DataStatus::Ok => {
-                                if resp.payload_crc32c != best_crc {
+                        Ok(resp) => {
+                            let status = DataStatus::from_u16(resp.status);
+                            let dec = directkv_quorum_repair_decide_put_repair_resp(
+                                wire_status(status),
+                                resp.payload_crc32c == best_crc,
+                                resp.hlc_ts as i64,
+                                best_hlc as i64,
+                                current_time_ns() as i64,
+                                MAX_HLC_OBSERVE_SKEW_NS as i64,
+                            );
+                            match dec.action {
+                                PutRepairAction::CacheHintCount => {
+                                    self.put_hint(
+                                        key,
+                                        target.node_id,
+                                        resp.slot_idx,
+                                        target.num_slots,
+                                    );
+                                    self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
+                                }
+                                PutRepairAction::BestEffortSkip => {}
+                                PutRepairAction::ObserveBestEffortSkip => {
+                                    self.observe_hlc_ts(resp.hlc_ts);
+                                }
+                                PutRepairAction::InvalidateBestFailInvalidData => {
                                     if let Some(l0) = &self.l0 {
-                                        l0.remove_at(key, best_hlc);
+                                        l0.remove_at(key, dec.watermark_hlc as u64);
                                     }
                                     return Err(io::Error::new(
                                         io::ErrorKind::InvalidData,
                                         format!(
-                                            "read-repair put to replica {} echoed payload_crc32c {:#x} != expected {:#x}",
-                                            target.node_id, resp.payload_crc32c, best_crc
+                                            "read-repair put to replica {} failed with status {:?} (crc {:#x}, hlc {}) at hlc {}",
+                                            target.node_id, status, resp.payload_crc32c, resp.hlc_ts, best_hlc
                                         ),
                                     ));
                                 }
-                                self.put_hint(key, target.node_id, resp.slot_idx, target.num_slots);
-                                self.metrics.read_repairs.fetch_add(1, Ordering::Relaxed);
-                            }
-                            DataStatus::Stale => {
-                                let now = current_time_ns();
-                                let conflict_hlc = if resp.hlc_ts == 0 {
-                                    0
-                                } else if is_acceptable_wire_hlc(resp.hlc_ts, now) {
+                                PutRepairAction::ObserveInvalidateConflictFailInvalidData => {
                                     self.observe_hlc_ts(resp.hlc_ts);
-                                    resp.hlc_ts
-                                } else {
-                                    // Out-of-window wire HLC is malformed: fail
-                                    // closed without pinning L0 at an absurd
-                                    // watermark, but still drop superseded data.
                                     if let Some(l0) = &self.l0 {
-                                        l0.remove_at(key, best_hlc);
-                                    }
-                                    return Err(io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        format!(
-                                            "read-repair put to replica {} rejected as stale with invalid conflict hlc {}",
-                                            target.node_id, resp.hlc_ts
-                                        ),
-                                    ));
-                                };
-                                if conflict_hlc < best_hlc {
-                                    // Rejected solely by the replica's global
-                                    // GC floor, or its retained per-key
-                                    // state/tombstone is older than the best
-                                    // HLC we are repairing with. The quorum
-                                    // read is already established: treat this
-                                    // repair as a best-effort skip instead of
-                                    // failing the read or deleting live data.
-                                } else {
-                                    // Exact per-key tombstone/newer version
-                                    // conflict at or above the winning HLC:
-                                    // invalidate the superseded L0 value before
-                                    // failing closed.
-                                    if let Some(l0) = &self.l0 {
-                                        l0.remove_at(key, best_hlc.max(conflict_hlc));
+                                        l0.remove_at(key, dec.watermark_hlc as u64);
                                     }
                                     return Err(io::Error::new(
                                         io::ErrorKind::InvalidData,
                                         format!(
                                             "read-repair put to replica {} rejected as stale (conflict hlc {}) at hlc {}",
-                                            target.node_id, conflict_hlc, best_hlc
+                                            target.node_id, resp.hlc_ts, best_hlc
+                                        ),
+                                    ));
+                                }
+                                PutRepairAction::InvalidateBestFailBadRequest => {
+                                    if let Some(l0) = &self.l0 {
+                                        l0.remove_at(key, dec.watermark_hlc as u64);
+                                    }
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        format!(
+                                            "read-repair put to replica {} rejected as BadRequest at hlc {}",
+                                            target.node_id, best_hlc
                                         ),
                                     ));
                                 }
                             }
-                            DataStatus::BadRequest => {
-                                if let Some(l0) = &self.l0 {
-                                    l0.remove_at(key, best_hlc);
-                                }
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidInput,
-                                    format!(
-                                        "read-repair put to replica {} rejected as BadRequest at hlc {}",
-                                        target.node_id, best_hlc
-                                    ),
-                                ));
-                            }
-                            status => {
-                                if let Some(l0) = &self.l0 {
-                                    l0.remove_at(key, best_hlc);
-                                }
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!(
-                                        "read-repair put to replica {} failed with status {:?} at hlc {}",
-                                        target.node_id, status, best_hlc
-                                    ),
-                                ));
-                            }
-                        },
+                        }
                         Err(e) => {
                             if let Some(l0) = &self.l0 {
                                 l0.remove_at(key, best_hlc);
@@ -4924,5 +4936,87 @@ mod tests {
         );
         assert_eq!(probe, small);
         client.shutdown();
+    }
+
+    #[test]
+    fn cairn_quorum_repair_u64_sign_bit_and_decision_boundaries() {
+        use crate::quorum_repair_verified::directkv_quorum_repair_verify_compare_antisym;
+
+        let hi_a = (1u64 << 63) - 1;
+        let hi_b = 1u64 << 63;
+        let max_valid = u64::MAX - 2;
+        assert!(is_acceptable_wire_hlc(max_valid, max_valid));
+        assert!(!is_acceptable_wire_hlc(0, max_valid));
+        assert!(!is_acceptable_wire_hlc(u64::MAX - 1, max_valid));
+        assert!(!is_acceptable_wire_hlc(u64::MAX, max_valid));
+        assert!(valid_peer_hlc(0, 10));
+        assert!(!valid_peer_hlc(u64::MAX - 1, max_valid));
+        assert!(is_acceptable_wire_hlc(hi_b, hi_a));
+        assert!(!is_acceptable_wire_hlc(hi_b, 100));
+
+        let kinds = [ReplicaKind::Missing, ReplicaKind::Value, ReplicaKind::Tombstone];
+        let hlcs = [0u64, 1, hi_a, hi_b, max_valid];
+        for &ak in &kinds {
+            for &ah in &hlcs {
+                for &bk in &kinds {
+                    for &bh in &hlcs {
+                        assert!(directkv_quorum_repair_verify_compare_antisym(
+                            ak, ah as i64, bk, bh as i64
+                        ));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            directkv_quorum_repair_compare_replica_state(
+                ReplicaKind::Tombstone,
+                hi_b as i64,
+                ReplicaKind::Value,
+                hi_b as i64
+            ),
+            RankCmp::Greater
+        );
+        assert_eq!(
+            directkv_quorum_repair_compare_replica_state(
+                ReplicaKind::Value,
+                hi_a as i64,
+                ReplicaKind::Value,
+                hi_b as i64
+            ),
+            RankCmp::Less
+        );
+
+        let rb = directkv_quorum_repair_finalize_put_quorum(0, 2, 2, true, false, true);
+        assert!(rb.rollback_hlc && rb.outcome == PutFinalizeOutcome::FailQuorum);
+        let st = directkv_quorum_repair_finalize_put_quorum(2, 2, 2, false, true, true);
+        assert!(!st.rollback_hlc && st.outcome == PutFinalizeOutcome::FailStale);
+        let ok_l0 = directkv_quorum_repair_finalize_put_quorum(2, 2, 2, false, false, true);
+        assert!(!ok_l0.rollback_hlc && ok_l0.outcome == PutFinalizeOutcome::OkCacheL0);
+        let ok_skip = directkv_quorum_repair_finalize_put_quorum(2, 2, 2, false, false, false);
+        assert!(!ok_skip.rollback_hlc && ok_skip.outcome == PutFinalizeOutcome::OkSkipL0);
+
+        let del_nf = directkv_quorum_repair_decide_delete_repair_resp(
+            WireStatus::NotFound,
+            hi_b as i64,
+            hi_a as i64,
+            hi_b as i64,
+            100,
+        );
+        assert_eq!(del_nf.action, DeleteRepairAction::ObserveInvalidateCount);
+        assert_eq!(del_nf.watermark_hlc as u64, hi_b);
+
+        let put_bad_conflict = directkv_quorum_repair_decide_put_repair_resp(
+            WireStatus::Stale,
+            true,
+            u64::MAX as i64,
+            hi_a as i64,
+            hi_a as i64,
+            100,
+        );
+        assert_eq!(
+            put_bad_conflict.action,
+            PutRepairAction::InvalidateBestFailInvalidData
+        );
+        assert_eq!(put_bad_conflict.watermark_hlc as u64, hi_a);
     }
 }
