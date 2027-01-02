@@ -364,21 +364,19 @@ struct HlcState {
 
 impl HlcState {
     fn issue(&mut self, now_ns: u64) -> io::Result<u64> {
-        let next = match self.issued.checked_add(1) {
-            Some(next_min) => now_ns.max(next_min),
-            None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "client HLC clock exhausted: reserved sentinel range",
-                ))
-            }
-        };
-        if next > directkv_storage::MAX_VALID_HLC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "client HLC clock exhausted: timestamp would use reserved sentinel",
-            ));
+        let out = directkv_storage::hlc_lww_verified::directkv_hlc_lww_decide_hlc_issue(
+            self.issued as i64,
+            now_ns as i64,
+        );
+        if !out.ok {
+            let msg = if self.issued == u64::MAX {
+                "client HLC clock exhausted: reserved sentinel range"
+            } else {
+                "client HLC clock exhausted: timestamp would use reserved sentinel"
+            };
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
         }
+        let next = out.next_hlc as u64;
         self.issued = next;
         self.pending.insert(next);
         Ok(next)
@@ -401,16 +399,13 @@ impl HlcState {
     /// watermark.
     fn rollback(&mut self, issued: u64) {
         self.pending.remove(&issued);
-        // A concurrent observe that advanced `issued` past the rolled-back
-        // timestamp must be preserved so the clock never regresses below it.
-        let observed_after_issue = if self.issued > issued { self.issued } else { 0 };
-        let floor = self
-            .committed
-            .max(self.pending.iter().next_back().copied().unwrap_or(0))
-            .max(observed_after_issue);
-        if self.issued > floor {
-            self.issued = floor;
-        }
+        let max_pending = self.pending.iter().next_back().copied().unwrap_or(0);
+        self.issued = directkv_storage::hlc_lww_verified::directkv_hlc_lww_decide_hlc_rollback(
+            self.issued as i64,
+            issued as i64,
+            self.committed as i64,
+            max_pending as i64,
+        ) as u64;
     }
 
     /// Advance `issued` past a valid remote HLC observed in a response,
@@ -418,12 +413,12 @@ impl HlcState {
     /// `committed` is deliberately left untouched so an all-`BadRequest`
     /// rollback can recover instead of staying pinned at an observed value.
     fn observe(&mut self, hlc: u64, now_ns: u64, max_skew_ns: u64) {
-        if !directkv_storage::valid_mutation_hlc(hlc) || hlc > now_ns.saturating_add(max_skew_ns) {
-            return;
-        }
-        if hlc > self.issued {
-            self.issued = hlc;
-        }
+        self.issued = directkv_storage::hlc_lww_verified::directkv_hlc_lww_decide_hlc_observe(
+            self.issued as i64,
+            hlc as i64,
+            now_ns as i64,
+            max_skew_ns as i64,
+        ) as u64;
     }
 }
 

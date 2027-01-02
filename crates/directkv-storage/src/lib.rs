@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod hlc_lww_verified;
 pub mod index_log;
 pub mod nvme_tier;
 pub mod striped;
@@ -22,5 +23,5 @@ pub const MAX_VALID_HLC: u64 = u64::MAX - 2;
 /// True when `hlc` is a legal mutation timestamp / GC floor watermark.
 #[inline]
 pub fn valid_mutation_hlc(hlc: u64) -> bool {
-    hlc != 0 && hlc <= MAX_VALID_HLC
+    hlc_lww_verified::directkv_hlc_lww_is_valid_mutation_hlc(hlc as i64)
 }
